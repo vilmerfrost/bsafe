@@ -52,6 +52,36 @@ test "fence: credential files" {
               "LOCAL.SETTINGS.JSON", "service-account.json", "service-account-prod.json", "my_service_account_key.json"] { assert denied(p) }
 }
 
+test "fence: check both the requested path and the path after parent traversal" {
+    for p in [".kube/cache/../config", ".docker/x/../config.json", "a/b/../../.ssh/id_rsa",
+              "a\\.KUBE\\.\\x\\y\\..\\..\\config", ".aws/../README.md", ".env/../notes"] { assert denied(p) }
+    let policy = denying(["private/data", "tmp/cache"])
+    for p in ["private/x/../data", "tmp/cache/../../public", "x/y/../../private/./data"] {
+        assert !bsafe.fence.check_path(policy, p).is_allowed()
+    }
+    let exact = bsafe.fence.FencePolicy { allow_exact_paths: [".kube/config", "README.md"] }
+    assert !bsafe.fence.check_path(exact, ".kube/cache/../config").is_allowed()
+    assert !bsafe.fence.check_path(exact, ".aws/../README.md").is_allowed()
+    assert !denied("docs/./draft/../README.md")
+    assert !denied(std.text.repeat("a/../", 4000))
+}
+
+test "fence: distinguish credential data from source and documentation" {
+    for p in ["credentials", ".aws/credentials", "credentials.json", "credentials.yaml", "app-credentials.SQLITE3",
+              "credentials.properties.bak", "credentials.old"] { assert denied(p) }
+    for p in ["src/credentials.ts", "docs/credentials.md", "lib/credentials.blood", "pkg/credentials.go",
+              "src/credentials.test.tsx", "docs/credentials.rst", "credentials-helper", "credentials.unknown"] { assert !denied(p) }
+}
+
+test "fence: cloud credentials and Terraform files" {
+    for p in [".config/gh/hosts.yml", "home/.CONFIG/gh/cache/../hosts.yml", ".azure/profile", "a/.azure/cache/entries",
+              ".dockercfg", "terraform.tfstate", "infra/terraform.tfstate.backup", "terraform.tfstate.123",
+              "prod.tfvars", "dev.auto.tfvars", "prod.tfvars.json", "vars.auto.tfvars.json"] { assert denied(p) }
+    for p in ["gh/hosts.yml", ".config/gh/config.yml", ".azure-docs/setup", "terraform.tfstateful", "vars.tfvars.example"] {
+        assert !denied(p)
+    }
+}
+
 test "fence: other spellings of a fenced name" {
     for p in ["client.pem.bak", "server.key~", ".env~", "client.pem.old.bak", ".client.pem.swp", "client.pem.", "client.pem ", "client.pem::$$DATA",
               "client.pem. . ", "client.pem/..namedfork/rsrc", ".\u{17F}\u{17F}h/work", ".\u{DF}h/work", "server.\u{212A}ey", ".e\u{200B}nv", "local.\u{17F}ettings.json",
@@ -315,11 +345,12 @@ test "redact: passwords in URLs" {
 test "redact: known token shapes" {
     let tail = "aB3dE5gH7jK9mN1pQ3sT"
     for t in ["AKIAIOSFODNN7EXAMPLE", "ghp_$tail", "gho_$tail", "ghu_$tail", "ghs_$tail", "ghr_$tail", "github_pat_$tail", "sk-$tail", "sk-proj-ab_$tail", "xoxb-1-$tail",
-              "xoxp-1-$tail", "AIza$tail", "eyJ$tail.$tail.$tail"] {
+              "xoxp-1-$tail", "xoxc-1-$tail", "xoxd-$tail", "AIza$tail", "eyJ$tail.$tail.$tail"] {
         expect("got $t, then", "got [REDACTED], then")
         expect("\"$t\"", "\"[REDACTED]\"")
         expect("a\\n$t\\nb", "a\\n[REDACTED]\\nb")
     }
+    same("comment=ok author_id=123 token_count=4")
     expect("Bearer $tail", "Bearer [REDACTED]")
     expect("sent bearer abc.def-ghi== ok", "sent bearer [REDACTED] ok")
     for text in ["Bearer token", "Bearer authentication is on", "WWW-Bearer realm=\"x\"", "sk-button-primary-large-wide", "task-force", "disk-usage-of-the-host", "AKIA", "ghp_", "npm_config_registry_url_and_more_words"] { same(text) }

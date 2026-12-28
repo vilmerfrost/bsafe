@@ -55,22 +55,31 @@ pub fn FenceVerdict.is_allowed(v: FenceVerdict) -> bool
 pub fn check_path(policy: FencePolicy, rel_path: str) -> FenceVerdict
 ```
 
-`check_path` looks at the name only. It tests every segment, ignores case, and takes `/` and `\` as separators.
+`check_path` looks at the name only. It ignores case, takes `/` and `\` as separators and skips empty segments and `.`.
+It applies the built-in rules and extra deny patterns both before and after resolving `..` lexically. This keeps
+`.aws/../notes` fenced and catches `.kube/cache/../config`. Use `resolve_safe` to check containment and links.
 
 - **Environment:** `.env`, `.env.*`, `*.env`, `.envrc`. `allow_env_examples` lets files named `.env.example`,
   `.env.sample` and `.env.template` through.
 - **Keys and bundles:** `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.p8`, `*.jks`, `*.keystore`, `*.keytab`, `*.kdbx`, `*.ppk`,
   `*.gpg`, `*.asc` and similar, and `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`. `id_rsa.pub` passes. An `.asc` file
   may be a public signature; its name does not tell, so it is refused.
-- **Credentials:** `*credentials*`, `secrets.{json,yaml,yml,toml}`, `*.secret`, `*.secrets`, `.netrc`, `.npmrc`, `.pypirc`,
-  `.pgpass`, `.my.cnf`, `kubeconfig`, `.kube/config`, `.docker/config.json`, `local.settings.json`, service account JSON,
-  and everything in `.ssh`, `.aws` and `.gnupg`. `*.pub` in `.ssh` passes, and `.ssh/config` with `allow_ssh_config`.
+- **Credential filenames:** `credentials`, `.git-credentials` and filenames containing `credentials` that end in
+  `.json`, `.yaml`, `.yml`, `.toml`, `.ini`, `.cfg`, `.conf`, `.xml`, `.txt`, `.properties`, `.csv`, `.plist`, `.db`,
+  `.sqlite`, `.sqlite3`, `.bak` or `.old`. Other rules still cover `.env`, `.pem`, `.key` and `.secret`.
+  `src/credentials.ts` and `docs/credentials.md` pass.
+- **Other secrets:** `secrets.{json,yaml,yml,toml}`, `*.secret`, `*.secrets`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`,
+  `.my.cnf`, `kubeconfig`, `.kube/config`, `.docker/config.json`, `.dockercfg`, `.config/gh/hosts.yml`, `local.settings.json`,
+  service account JSON, and everything in `.ssh`, `.aws`, `.azure` and `.gnupg`. `*.pub` in `.ssh` passes, and `.ssh/config`
+  with `allow_ssh_config`.
+- **Terraform:** `terraform.tfstate`, `terraform.tfstate.*`, `*.tfvars` and `*.tfvars.json`, including auto-loaded files.
 - **Copies and other spellings:** `client.pem.bak`, `.env~`, `client.pem::$DATA`, `client.pem.`, and letters that macOS
   takes for ASCII ones.
 
 In `extra_deny_globs`, `*` and `?` stay in one segment and `**` crosses segments. A pattern without `/` is held against each
 segment, one with `/` against the path from the root. A pattern that matches a folder refuses what is below it.
-`allow_exact_paths` is exact, case included, and wins over every other rule.
+`allow_exact_paths` wins over deny rules. It matches the requested path with case and `..` preserved, ignoring
+separator differences, empty segments and `.`.
 
 ## `bsafe.pinned`
 
@@ -132,8 +141,9 @@ must be seen whole. `Redactor` replaces a line over its limit as a whole; `redac
 
 - **Private keys:** PEM and PGP blocks, also without their end, without their beginning, in a diff, or in one JSON string.
 - **URLs:** the password in `scheme://user:password@host`, up to the last `@`.
-- **Tokens:** AWS, GitHub, GitLab, OpenAI and Anthropic, Slack, Stripe, Google, npm, PyPI and Hugging Face shapes, JWTs,
-  and `Bearer <token>`.
+- **Tokens:** AWS, GitHub, GitLab, OpenAI and Anthropic, Stripe, Google, npm, PyPI and Hugging Face shapes, JWTs,
+  and `Bearer <token>`. Slack prefixes include `xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `xoxs-`, `xoxc-`, `xoxd-`, `xoxe-`,
+  `xoxe.` and `xapp-` with at least eight token characters after the prefix.
 - **Values under a secret name:** `.env`, YAML with blocks, JSON (also escaped), XML, command-line flags, query strings,
   HTTP headers, and `name: DB_PASSWORD` followed by `value: ...`.
 

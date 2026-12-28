@@ -36,13 +36,18 @@ const KEY_SUFFIXES: [str; 18] = [
     ".kdbx", ".ppk", ".gpg", ".asc", ".pgp", ".agekey",
 ]
 const SSH_KEYS: [str; 4] = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
-const SECRET_FILES: [str; 18] = [
+const SECRET_FILES: [str; 20] = [
     "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml", "secret.json", "secret.yaml", "secret.yml",
     "secret.toml", ".netrc", "_netrc", ".npmrc", ".pypirc", ".pgpass", ".my.cnf", "kubeconfig",
-    "local.settings.json", ".vault-token", ".htpasswd",
+    "local.settings.json", ".vault-token", ".htpasswd", ".git-credentials", ".dockercfg",
+]
+/// Additional data suffixes for credential files. Key, environment and secret suffixes apply to all names.
+const CREDENTIAL_SUFFIXES: [str; 17] = [
+    ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".xml", ".txt", ".properties",
+    ".csv", ".plist", ".db", ".sqlite", ".sqlite3", ".bak", ".old",
 ]
 /// Folders that hold credentials under any name.
-const SECRET_FOLDERS: [str; 3] = [".ssh", ".aws", ".gnupg"]
+const SECRET_FOLDERS: [str; 4] = [".ssh", ".aws", ".gnupg", ".azure"]
 /// Copies of a secret are secrets.
 const COPY_SUFFIXES: [str; 9] = ["~", ".bak", ".backup", ".old", ".orig", ".save", ".copy", ".tmp", ".swp"]
 const ENV_EXAMPLES: [str; 3] = [".env.example", ".env.sample", ".env.template"]
@@ -93,9 +98,14 @@ priv fn secret_name(name: str, leaf: bool) -> Option<str> {
         if next == '.' || next == '_' || next == '-' { return .Some("SSH private key") }
     }
     if name.ends_with(".secret") || name.ends_with(".secrets") { return .Some("secrets file") }
+    if name == "terraform.tfstate" || name.starts_with("terraform.tfstate.") ||
+       name.ends_with(".tfvars") || name.ends_with(".tfvars.json") { return .Some("Terraform state or variables") }
     for file in SECRET_FILES { if name == file { return .Some("credential file") } }
     if !leaf { return .None }
-    if name.contains("credentials") { return .Some("credential file") }
+    if name == "credentials" { return .Some("credential file") }
+    if name.contains("credentials") {
+        for end in CREDENTIAL_SUFFIXES { if name.ends_with(end) { return .Some("credential file") } }
+    }
     if name.ends_with(".json") && (name.contains("service-account") || name.contains("service_account")) {
         return .Some("service account key")
     }
@@ -128,6 +138,7 @@ priv fn in_secret_folder(policy: FencePolicy, names: Vec<str>, at: u64) -> bool 
     let last = names.len() - 1
     if at + 1 == last && name == ".kube" && names[last] == "config" { return true }
     if at + 1 == last && name == ".docker" && names[last] == "config.json" { return true }
+    if at + 2 == last && name == ".config" && names[at + 1] == "gh" && names[last] == "hosts.yml" { return true }
     let known = false
     for folder in SECRET_FOLDERS { if name == folder { known = true } }
     if !known { return false }
@@ -207,16 +218,8 @@ priv fn denied_by_glob(pattern: str, names: Vec<str>) -> bool {
     false
 }
 
-/// Whether the file or folder at `rel_path` may be shown, by its name alone. This does not prove that the
-/// path stays inside a root, and it does not follow links: `bsafe.pinned.read_file_safe` does both.
-pub fn check_path(policy: FencePolicy, rel_path: str) -> FenceVerdict {
-    if rel_path.len() == 0 { return .Deny { reason: "empty path" } }
-    if has_nul(rel_path) { return .Deny { reason: "NUL byte in path" } }
-    let raw = segments(rel_path)
-    if raw.len() == 0 { return .Allow }
-    let plain = std.text.join(raw, "/")
-    for path in policy.allow_exact_paths { if std.text.join(segments(path), "/") == plain { return .Allow } }
-    let names = [fold(name) for name in raw]
+priv fn check_segments(policy: FencePolicy, parts: Vec<str>) -> FenceVerdict {
+    let names = [fold(name) for name in parts]
     for pattern in policy.extra_deny_globs {
         if denied_by_glob(pattern, names) { return .Deny { reason: "matches an extra deny pattern" } }
     }
@@ -231,4 +234,19 @@ pub fn check_path(policy: FencePolicy, rel_path: str) -> FenceVerdict {
         if secret_spelling(names[i], leaf) is .Some(why) { return .Deny { reason: why.clone() } }
     }
     .Allow
+}
+
+/// Whether the file or folder at `rel_path` may be shown, by its name alone. This does not prove that the
+/// path stays inside a root, and it does not follow links: `bsafe.pinned.read_file_safe` does both.
+pub fn check_path(policy: FencePolicy, rel_path: str) -> FenceVerdict {
+    if rel_path.len() == 0 { return .Deny { reason: "empty path" } }
+    if has_nul(rel_path) { return .Deny { reason: "NUL byte in path" } }
+    let raw = segments(rel_path)
+    if raw.len() == 0 { return .Allow }
+    let plain = std.text.join(raw, "/")
+    for path in policy.allow_exact_paths { if std.text.join(segments(path), "/") == plain { return .Allow } }
+    // Keep denials for folders removed by "..". Only the original request can claim an exact exception.
+    let verdict = check_segments(policy, raw)
+    if !verdict.is_allowed() || !raw.contains("..") { return verdict }
+    check_segments(policy, segments(std.path.normalize(plain)))
 }

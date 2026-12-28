@@ -396,7 +396,7 @@ priv fn url_password(s: [u8], start: u64, end: u64, at: u64, line_at: u64, web: 
 /// A known beginning, the least number of characters behind it, and whether they must look random.
 priv struct Shape { head: str, least: u64, random: bool }
 
-const SHAPES: [Shape; 26] = [
+const SHAPES: [Shape; 28] = [
     Shape { head: "ghp_", least: 8, random: false }, Shape { head: "gho_", least: 8, random: false },
     Shape { head: "ghu_", least: 8, random: false }, Shape { head: "ghs_", least: 8, random: false },
     Shape { head: "ghr_", least: 8, random: false }, Shape { head: "github_pat_", least: 8, random: false },
@@ -406,6 +406,7 @@ const SHAPES: [Shape; 26] = [
     Shape { head: "whsec_", least: 12, random: false }, Shape { head: "xoxb-", least: 8, random: false },
     Shape { head: "xoxp-", least: 8, random: false }, Shape { head: "xoxa-", least: 8, random: false },
     Shape { head: "xoxr-", least: 8, random: false }, Shape { head: "xoxs-", least: 8, random: false },
+    Shape { head: "xoxc-", least: 8, random: false }, Shape { head: "xoxd-", least: 8, random: false },
     Shape { head: "xoxe-", least: 8, random: false }, Shape { head: "xoxe.", least: 8, random: false },
     Shape { head: "xapp-", least: 8, random: false }, Shape { head: "AIza", least: 20, random: false },
     Shape { head: "npm_", least: 30, random: true }, Shape { head: "hf_", least: 24, random: true },
