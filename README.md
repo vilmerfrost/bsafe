@@ -36,10 +36,10 @@ Workspace { members: ["app", "bsafe"] }
 Dep { name: "bsafe", source: .Path { path: "../bsafe" }, caps: [.Fs] }
 ```
 
-A package on its own names a commit instead. This also works with a local clone. Run `blood pkg lock` afterwards.
+A package on its own names a commit instead. Run `blood pkg lock` afterwards.
 
 ```blood
-Dep { name: "bsafe", source: .Git { url: "file:///path/to/bsafe", rev: "<40-digit commit>" }, caps: [.Fs] }
+Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "<40-digit commit>" }, caps: [.Fs] }
 ```
 
 ## `bsafe.fence`
