@@ -1,0 +1,234 @@
+namespace bsafe.fence
+
+// The secret-name fence. It reads names only, never content: a path is refused when any of its segments
+// is the name of a secret, in any case, with `/` or `\` between the segments.
+
+/// What the fence refuses on top of its built-in names, and what it lets through.
+/// Write only the fields you change: `FencePolicy { allow_env_examples: true }`.
+pub struct FencePolicy {
+    /// Extra names to refuse. `*` and `?` stay inside one segment, `**` crosses segments, every other
+    /// character stands for itself, and case never counts. A pattern without `/` is held against each
+    /// segment, one with `/` against the path from the root. A pattern that matches a folder refuses
+    /// everything below it.
+    pub extra_deny_globs: Vec<str> = [],
+    /// Root-relative paths that pass although their name is fenced. Exact, case included. They win over
+    /// `extra_deny_globs` too.
+    pub allow_exact_paths: Vec<str> = [],
+    /// Lets files named `.env.example`, `.env.sample` and `.env.template` through.
+    pub allow_env_examples: bool = false,
+    /// Lets `.ssh/config` through. Keys beside it stay refused.
+    pub allow_ssh_config: bool = false,
+    /// Makes `bsafe.pinned.read_file_safe` refuse a file with a second hard link, because that link may
+    /// have a fenced name. The fence itself does not look at links.
+    pub reject_hardlinks: bool = true,
+}
+
+/// The strict policy: every built-in name refused, no exceptions.
+pub fn FencePolicy.default() -> FencePolicy { FencePolicy {} }
+
+@derive(Eq, Show)
+pub enum FenceVerdict { Allow, Deny { reason: str } }
+
+pub fn FenceVerdict.is_allowed(v: FenceVerdict) -> bool { v is .Allow }
+
+const KEY_SUFFIXES: [str; 18] = [
+    ".pem", ".key", ".p12", ".pfx", ".pkcs12", ".p8", ".pk8", ".jks", ".jceks", ".bks", ".keystore", ".keytab",
+    ".kdbx", ".ppk", ".gpg", ".asc", ".pgp", ".agekey",
+]
+const SSH_KEYS: [str; 4] = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+const SECRET_FILES: [str; 18] = [
+    "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml", "secret.json", "secret.yaml", "secret.yml",
+    "secret.toml", ".netrc", "_netrc", ".npmrc", ".pypirc", ".pgpass", ".my.cnf", "kubeconfig",
+    "local.settings.json", ".vault-token", ".htpasswd",
+]
+/// Folders that hold credentials under any name.
+const SECRET_FOLDERS: [str; 3] = [".ssh", ".aws", ".gnupg"]
+/// Copies of a secret are secrets.
+const COPY_SUFFIXES: [str; 9] = ["~", ".bak", ".backup", ".old", ".orig", ".save", ".copy", ".tmp", ".swp"]
+const ENV_EXAMPLES: [str; 3] = [".env.example", ".env.sample", ".env.template"]
+
+/// Letters outside ASCII that a case-insensitive file system can take for ASCII ones in a name.
+const LOOKALIKES: [(str, str); 11] = [
+    ("\u{DF}", "ss"), ("\u{1E9E}", "ss"), ("\u{17F}", "s"), ("\u{212A}", "k"), ("\u{FB00}", "ff"), ("\u{FB01}", "fi"),
+    ("\u{FB02}", "fl"), ("\u{FB03}", "ffi"), ("\u{FB04}", "ffl"), ("\u{FB05}", "st"), ("\u{FB06}", "st"),
+]
+
+/// Characters that are not visible and that some file systems skip in a name.
+priv fn invisible(c: u32) -> bool {
+    (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF
+}
+
+priv fn fold(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c < 128 { out.push_byte(std.text.ascii_lower(c.to_u8())); continue }
+        if invisible(c) { continue }
+        let one = std.text.from_scalar(c)
+        let plain = false
+        for pair in LOOKALIKES { if one == pair.0 { out.push(pair.1); plain = true } }
+        if !plain { out.push(one) }
+    }
+    out
+}
+
+/// The segments of a path, without empty ones and `.`.
+priv fn segments(path: str) -> Vec<str> {
+    [part.clone() for part in path.replace("\\", "/").split("/") if part.len() > 0 && part != "."]
+}
+
+priv fn has_nul(path: str) -> bool {
+    for b in std.bytes.of_str(path) { if b == 0 { return true } }
+    false
+}
+
+/// Why a folded name is secret, if it is.
+priv fn secret_name(name: str, leaf: bool) -> Option<str> {
+    if name == ".env" || name == ".envrc" || name.ends_with(".env") { return .Some("environment file") }
+    for start in [".env.", ".env-", ".env_"] { if name.starts_with(start) { return .Some("environment file") } }
+    for end in KEY_SUFFIXES { if name.ends_with(end) { return .Some("private key or certificate bundle") } }
+    for base in SSH_KEYS {
+        if !name.starts_with(base) || name.ends_with(".pub") { continue }
+        if name.len() == base.len() { return .Some("SSH private key") }
+        let next = name.byte(base.len())
+        if next == '.' || next == '_' || next == '-' { return .Some("SSH private key") }
+    }
+    if name.ends_with(".secret") || name.ends_with(".secrets") { return .Some("secrets file") }
+    for file in SECRET_FILES { if name == file { return .Some("credential file") } }
+    if !leaf { return .None }
+    if name.contains("credentials") { return .Some("credential file") }
+    if name.ends_with(".json") && (name.contains("service-account") || name.contains("service_account")) {
+        return .Some("service account key")
+    }
+    .None
+}
+
+/// `secret_name` for a name and for what it is a copy of: `client.pem.bak`, `.env~`, and the spellings
+/// `client.pem.`, `client.pem ` and `client.pem::$DATA` that Windows opens as `client.pem`.
+priv fn secret_spelling(name: str, leaf: bool) -> Option<str> {
+    if secret_name(name, leaf) is .Some(why) { return .Some(why.clone()) }
+    let cut = name.find(":") ?? name.len()
+    if cut < name.len() {
+        let before = name[0..cut].clone()
+        if secret_spelling(before, leaf) is .Some(why) { return .Some(why.clone()) }
+    }
+    let rest = name.clone()
+    loop {
+        let shorter = std.text.trim_matches(rest, " ")
+        while shorter.ends_with(".") || shorter.ends_with(" ") { shorter = shorter[0..shorter.len() - 1].clone() }
+        for end in COPY_SUFFIXES { if shorter.ends_with(end) { shorter = shorter[0..shorter.len() - end.len()].clone() } }
+        if shorter.len() == rest.len() || shorter.len() == 0 { return .None }
+        if secret_name(shorter, leaf) is .Some(why) { return .Some(why.clone()) }
+        rest = shorter
+    }
+}
+
+/// Whether the folder at `at` holds credentials whatever the names below it are.
+priv fn in_secret_folder(policy: FencePolicy, names: Vec<str>, at: u64) -> bool {
+    let name = names[at].clone()
+    let last = names.len() - 1
+    if at + 1 == last && name == ".kube" && names[last] == "config" { return true }
+    if at + 1 == last && name == ".docker" && names[last] == "config.json" { return true }
+    let known = false
+    for folder in SECRET_FOLDERS { if name == folder { known = true } }
+    if !known { return false }
+    if name == ".ssh" && at + 1 == last {
+        if names[last].ends_with(".pub") { return false }
+        if policy.allow_ssh_config && names[last] == "config" { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+enum Glob { Byte { b: u8 }, One, Star, Deep, DeepSlash }
+
+priv fn compile_glob(pattern: str) -> Vec<Glob> {
+    let out: Vec<Glob> = []
+    let i: u64 = 0
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if b == '?' { out.push(.One); i += 1; continue }
+        if b != '*' { out.push(Glob.Byte { b }); i += 1; continue }
+        let from = i
+        while i < pattern.len() && pattern.byte(i) == '*' { i += 1 }
+        if i - from == 1 { out.push(.Star); continue }
+        if i < pattern.len() && pattern.byte(i) == '/' { out.push(.DeepSlash); i += 1 } else { out.push(.Deep) }
+    }
+    out
+}
+
+/// Marks state `at` and every state behind it that needs no input.
+priv fn enter(glob: Vec<Glob>, mut on: Vec<bool>, at: u64) {
+    let i = at
+    loop {
+        on[i] = true
+        if i == glob.len() || !(glob[i] is .Star | .Deep | .DeepSlash) { return }
+        i += 1
+    }
+}
+
+/// Whether the whole of `text` matches. All states run side by side, so time is at most pattern times text.
+priv fn glob_matches(glob: Vec<Glob>, text: str) -> bool {
+    let n = glob.len()
+    let on = Vec.filled<bool>(n + 1, false)
+    enter(glob, mut on, 0)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let next = Vec.filled<bool>(n + 1, false)
+        // The rest of a character that `?` has taken.
+        let inside = b >= 0x80 && b < 0xC0
+        for s in 0..=n {
+            if !on[s] { continue }
+            if inside && s > 0 && glob[s - 1] is .One { enter(glob, mut next, s) }
+            if s == n { continue }
+            match glob[s] {
+                .Byte { b: want } => if b == want { enter(glob, mut next, s + 1) },
+                .One => if b != '/' && !inside { enter(glob, mut next, s + 1) },
+                .Star => if b != '/' { enter(glob, mut next, s) },
+                .Deep => enter(glob, mut next, s),
+                .DeepSlash => { next[s] = true; if b == '/' { enter(glob, mut next, s + 1) } },
+            }
+        }
+        on = next
+    }
+    on[n]
+}
+
+priv fn denied_by_glob(pattern: str, names: Vec<str>) -> bool {
+    let parts = segments(fold(pattern))
+    if parts.len() == 0 { return false }
+    let glob = compile_glob(std.text.join(parts, "/"))
+    let whole: str = ""
+    for name in names {
+        if parts.len() == 1 && !pattern.contains("**") { if glob_matches(glob, name) { return true }; continue }
+        if whole.len() > 0 { whole.push("/") }
+        whole.push(name)
+        if glob_matches(glob, whole) { return true }
+    }
+    false
+}
+
+/// Whether the file or folder at `rel_path` may be shown, by its name alone. This does not prove that the
+/// path stays inside a root, and it does not follow links: `bsafe.pinned.read_file_safe` does both.
+pub fn check_path(policy: FencePolicy, rel_path: str) -> FenceVerdict {
+    if rel_path.len() == 0 { return .Deny { reason: "empty path" } }
+    if has_nul(rel_path) { return .Deny { reason: "NUL byte in path" } }
+    let raw = segments(rel_path)
+    if raw.len() == 0 { return .Allow }
+    let plain = std.text.join(raw, "/")
+    for path in policy.allow_exact_paths { if std.text.join(segments(path), "/") == plain { return .Allow } }
+    let names = [fold(name) for name in raw]
+    for pattern in policy.extra_deny_globs {
+        if denied_by_glob(pattern, names) { return .Deny { reason: "matches an extra deny pattern" } }
+    }
+    for i in 0..names.len() {
+        let leaf = i + 1 == names.len()
+        if in_secret_folder(policy, names, i) { return .Deny { reason: "credential folder" } }
+        if leaf && policy.allow_env_examples {
+            let example = false
+            for name in ENV_EXAMPLES { if names[i] == name { example = true } }
+            if example { continue }
+        }
+        if secret_spelling(names[i], leaf) is .Some(why) { return .Deny { reason: why.clone() } }
+    }
+    .Allow
+}

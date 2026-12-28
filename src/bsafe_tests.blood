@@ -1,0 +1,480 @@
+namespace bsafe.tests
+
+// Every secret in this file is made up.
+
+fn denied(path: str) -> bool { !bsafe.fence.check_path(.default(), path).is_allowed() }
+
+fn refusal(policy: bsafe.fence.FencePolicy, root: str, path: str, max: u64) -> Option<bsafe.pinned.PinnedError> needs { std.sys.Fs } {
+    try { bsafe.pinned.read_file_safe(policy, root, path, max)?; Option.None } catch { e => .Some(e) }
+}
+
+fn is_fenced(e: Option<bsafe.pinned.PinnedError>) -> bool { e is .Some(.Fenced { reason: _ }) }
+
+/// `text` redacted has to be `want`, in one piece and cut after every byte, and redacting it again changes nothing.
+fn expect(text: str, want: str) needs { std.test.Asserts } {
+    let got = bsafe.redact.redact(text)
+    std.test.assert_eq(text, got, want)
+    let r = bsafe.redact.Redactor.new()
+    let out = std.bytes.Bytes.new()
+    let raw = std.bytes.of_str(text)
+    for i in 0..raw.len() { r.feed(raw[i..i + 1], mut out) }
+    r.finish(mut out)
+    std.test.assert_eq("byte by byte: $text", std.text.from_utf8_lossy(out), want)
+    std.test.assert_eq("twice: $text", bsafe.redact.redact(got), want)
+}
+
+fn same(text: str) needs { std.test.Asserts } { expect(text, text) }
+
+/// No part of the secret may be left. For values whose exact cut does not matter.
+fn gone(text: str, parts: [str]) needs { std.test.Asserts } {
+    let got = bsafe.redact.redact(text)
+    for part in parts { if got.contains(part) { std.test.assert_eq("left in: $text", got, "no $part") } }
+    assert got.contains(bsafe.redact.MARK)
+}
+
+// ---- Fence
+
+test "fence: environment files" {
+    for p in [".env", ".env.local", ".env.production", "prod.env", "a/b/staging.env", ".ENV", "app/.Env.Local", ".envrc", ".env-prod",
+              ".env.example", ".env.sample", ".env.template", ".env/readme.md", "a\\.env", "a\\b\\prod.env", "./.env", "a//.env", ".env/"] { assert denied(p) }
+}
+
+test "fence: keys and certificate bundles" {
+    for p in ["client.pem", "CLIENT.PEM", "server.key", "bundle.p12", "store.pfx", "trust.jks", "app.keystore", "vault.kdbx", "putty.ppk",
+              "backup.gpg", "key.asc", "AuthKey.p8", "x/y/client.pem", "certs.pem/readme.md",
+              "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "ID_RSA", "keys/id_ed25519", "id_ed25519_work", "id_rsa.old", "id_ecdsa_sk"] { assert denied(p) }
+}
+
+test "fence: credential files" {
+    for p in ["credentials.json", "aws-credentials.txt", ".git-credentials", "Credentials", "app.secret", "app.secrets", "secrets.json", "secrets.yaml",
+              "secrets.yml", "secrets.toml", ".netrc", ".npmrc", ".pypirc", ".pgpass", ".my.cnf", "kubeconfig", ".kube/config", ".docker/config.json",
+              ".aws/credentials", ".aws/config", ".aws/sso/cache/x.json", ".ssh/config", ".ssh/work", ".ssh", ".gnupg/x", "sub/local.settings.json",
+              "LOCAL.SETTINGS.JSON", "service-account.json", "service-account-prod.json", "my_service_account_key.json"] { assert denied(p) }
+}
+
+test "fence: other spellings of a fenced name" {
+    for p in ["client.pem.bak", "server.key~", ".env~", "client.pem.old.bak", ".client.pem.swp", "client.pem.", "client.pem ", "client.pem::$$DATA",
+              "client.pem. . ", "client.pem/..namedfork/rsrc", ".\u{17F}\u{17F}h/work", ".\u{DF}h/work", "server.\u{212A}ey", ".e\u{200B}nv", "local.\u{17F}ettings.json",
+              "x/../.env", ".env\0.txt", "a\0b", ""] { assert denied(p) }
+}
+
+test "fence: ordinary names pass" {
+    for p in ["README.md", "main.blood", "comment.txt", "id_ed25519.pub", "keys/id_rsa.pub", ".ssh/id_ed25519.pub", ".ssh/work.pub", "environment.ts", "env.ts",
+              "src/environment/index.ts", "keyboard.rs", "monkey.txt", "pem.md", "keys.md", "secretary.md", "secrets.md", "credentials/index.ts",
+              "service.json", "account.json", "id_rsassa.md", ".github/workflows/ci.yml", ".gitignore", "config", "ssh/config", "stra\u{DF}e/caf\u{E9}.md", ".", "a:b"] {
+        assert !denied(p)
+    }
+}
+
+test "fence: options" {
+    let examples = bsafe.fence.FencePolicy { allow_env_examples: true }
+    for p in [".env.example", "a/.env.sample", ".ENV.TEMPLATE"] { assert bsafe.fence.check_path(examples, p) is .Allow }
+    for p in [".env", ".env.local", ".env.example.bak", ".env.example/x", ".env.examples"] { assert bsafe.fence.check_path(examples, p) is .Deny { reason: _ } }
+
+    let ssh = bsafe.fence.FencePolicy { allow_ssh_config: true }
+    assert bsafe.fence.check_path(ssh, ".ssh/config").is_allowed()
+    assert !bsafe.fence.check_path(ssh, ".ssh/id_rsa").is_allowed() && !bsafe.fence.check_path(ssh, ".ssh/work").is_allowed()
+
+    let exact = bsafe.fence.FencePolicy { allow_exact_paths: ["tests/fake.pem", ""], extra_deny_globs: ["fake.*"] }
+    assert bsafe.fence.check_path(exact, "tests/fake.pem").is_allowed() && bsafe.fence.check_path(exact, "./tests//fake.pem").is_allowed()
+    for p in ["fake.pem", "a/tests/fake.pem", "tests/fake.pem/x", "Tests/fake.pem", "tests/fake.pem.bak", ""] { assert !bsafe.fence.check_path(exact, p).is_allowed() }
+}
+
+fn denying(move globs: Vec<str>) -> bsafe.fence.FencePolicy { bsafe.fence.FencePolicy { extra_deny_globs: globs } }
+
+test "fence: extra patterns" {
+    let on = denying(["*.sqlite", "private", "build/*/out", "logs/**/*.log", "**/deep.txt", "a?c", "/top.txt", "win\\dir"])
+    for p in ["x.sqlite", "a/B.SQLITE", "private", "x/private/y/z", "build/a/out", "build/a/out/x", "logs/a.log", "logs/a/b/c.log", "deep.txt", "x/y/deep.txt",
+              "abc", "x/a\u{E9}c", "win/dir/x"] { assert !bsafe.fence.check_path(on, p).is_allowed() }
+    for p in ["x.sqlite3", "privates", "build/a/b/out", "logs/a.txt", "x/logs/a.log", "xdeep.txt", "ac", "abbc", "x/win/dir"] { assert bsafe.fence.check_path(on, p).is_allowed() }
+    // Many stars take time in proportion to the pattern times the name.
+    let slow = denying([std.text.concat(std.text.repeat("*a", 40), "b")])
+    assert bsafe.fence.check_path(slow, std.text.repeat("a", 4000)).is_allowed()
+}
+
+// ---- Pinned read
+
+test "pinned: reads and refuses on the real file system" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsafe")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let top = tmp.path()
+        let root = "$top/root"
+        std.sys.Fs.make_dir_all("$root/dir/deep")?
+        std.sys.Fs.make_dir_all("$top/root-other")?
+        std.sys.Fs.write("$root/safe.md", b"hello")?
+        std.sys.Fs.write("$root/empty", b"")?
+        std.sys.Fs.write("$root/dir/deep/f.txt", b"deep")?
+        std.sys.Fs.write("$root/.env", b"A=1")?
+        std.sys.Fs.write("$root/dir/client.pem", b"key")?
+        std.sys.Fs.write("$top/root-other/f.txt", b"outside")?
+        std.sys.Fs.write("$top/outside.txt", b"outside")?
+        let policy = bsafe.fence.FencePolicy.default()
+
+        let got = bsafe.pinned.read_file_safe(policy, root, "safe.md", 5)?
+        assert std.text.from_utf8(got.bytes)? == "hello" && got.rel == "safe.md" && got.stat.len == 5
+        assert got.pin == (if std.os.linux() { bsafe.pinned.PinKind.ProcFd } else { .VolumeId })
+        assert bsafe.pinned.read_file_safe(policy, root, "dir/../dir/./deep//f.txt", 100)?.rel == "dir/deep/f.txt"
+        assert bsafe.pinned.read_file_safe(policy, root, "empty", 0)?.bytes.len() == 0
+        assert bsafe.pinned.resolve_contained(root, ".")?.rel == ""
+
+        // Out of the root.
+        for p in ["../outside.txt", "dir/../../outside.txt", "..", "../root/safe.md", "none/../../x", "../.env"] { assert refusal(policy, root, p, 100) == Option.Some(.Escapes) }
+        for p in ["/etc/passwd", "", "safe.md\0.txt", "dir\\deep\\f.txt", "..\\outside.txt"] { assert refusal(policy, root, p, 100) is .Some(.BadPath { why: _ }) }
+        // By name.
+        for p in [".env", "dir/client.pem", "none/.env"] { assert is_fenced(refusal(policy, root, p, 100)) }
+        // Not a file, too large, not there.
+        assert refusal(policy, root, "dir", 100) == Option.Some(.NotRegular) && refusal(policy, root, ".", 100) == Option.Some(.NotRegular)
+        assert refusal(policy, root, "safe.md", 4) == Option.Some(.TooLarge { size: 5, limit: 4 })
+        assert refusal(policy, root, "none", 100) == Option.Some(.NotFound) && refusal(policy, root, "safe.md/x", 100) == Option.Some(.Io { kind: .NotDir })
+        assert refusal(policy, "$top/none", "x", 100) == Option.Some(.BadRoot) && refusal(policy, "$root/safe.md", "x", 100) == Option.Some(.BadRoot)
+        assert refusal(policy, "", "x", 100) == Option.Some(.BadRoot)
+    }
+}
+
+test "pinned: symbolic links" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsafe")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let top = std.sys.Fs.resolve(tmp.path())?
+        let root = "$top/root"
+        std.sys.Fs.make_dir_all("$root/dir")?
+        std.sys.Fs.make_dir_all("$top/root-other")?
+        std.sys.Fs.write("$root/safe.md", b"hello")?
+        std.sys.Fs.write("$root/.env", b"A=1")?
+        std.sys.Fs.write("$root/dir/client.pem", b"key")?
+        std.sys.Fs.write("$root/dir/f.txt", b"in")?
+        std.sys.Fs.write("$top/root-other/f.txt", b"outside")?
+        for link in [("/etc/passwd", "passwd.txt"), ("../root-other/f.txt", "out.txt"), ("../root-other", "outdir"), ("$top/none", "dangling-out"), ("passwd.txt", "chain.txt"),
+                     (".env", "notes.txt"), ("dir/client.pem", "cert.txt"), ("dir", "dir_link"), ("$root/safe.md", "absolute.md"), ("dir/f.txt", "in.txt"),
+                     ("none", "dangling-in"), ("loop-b", "loop-a"), ("loop-a", "loop-b"), ("safe.md", "x.env")] {
+            std.sys.Fs.symlink(link.0, "$root/${link.1}")?
+        }
+        std.sys.Fs.symlink(root, "$top/root-link")?
+        let policy = bsafe.fence.FencePolicy.default()
+        for p in ["passwd.txt", "out.txt", "outdir/f.txt", "outdir", "dangling-out", "chain.txt", "outdir/../safe.md"] { assert refusal(policy, root, p, 100) == Option.Some(.Escapes) }
+        // To a secret, through a file or a folder, and a fenced name that leads to a harmless file.
+        for p in ["notes.txt", "cert.txt", "dir_link/client.pem", "x.env"] { assert is_fenced(refusal(policy, root, p, 100)) }
+        assert refusal(policy, root, "dangling-in", 100) == Option.Some(.NotFound)
+        assert refusal(policy, root, "loop-a", 100) is .Some(.Io { kind: _ })
+        // Links that stay inside are followed, and the answer names the real place.
+        for p in [("dir_link/f.txt", "dir/f.txt"), ("in.txt", "dir/f.txt"), ("absolute.md", "safe.md"), ("dir_link/../safe.md", "safe.md")] {
+            assert bsafe.pinned.read_file_safe(policy, root, p.0, 100)?.rel == p.1
+            assert bsafe.pinned.read_file_safe(policy, "$top/root-link", p.0, 100)?.rel == p.1
+        }
+        assert is_fenced(refusal(policy, "$top/root-link", "notes.txt", 100))
+        // An allowance for one path does not open a link to another secret.
+        let allow = bsafe.fence.FencePolicy { allow_exact_paths: ["x.env", "cert.txt"] }
+        assert bsafe.pinned.read_file_safe(allow, root, "x.env", 100)?.rel == "safe.md"
+        assert is_fenced(refusal(allow, root, "cert.txt", 100))
+    }
+}
+
+test "pinned: hard links and special files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsafe")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.write("$root/.env", b"A=1")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$root/.env"), std.path.OsPath.from_str("$root/notes.txt"))?
+        assert refusal(.default(), root, "notes.txt", 100) == Option.Some(.HardLinked { links: 2 })
+        let loose = bsafe.fence.FencePolicy { reject_hardlinks: false }
+        assert bsafe.pinned.read_file_safe(loose, root, "notes.txt", 100)?.bytes.len() == 3
+        // A FIFO without a writer must not make the call wait.
+        std.sys.Process.run(std.sys.argv_command(["mkfifo", "$root/pipe"]))?
+        assert refusal(.default(), root, "pipe", 100) == Option.Some(.NotRegular)
+        assert refusal(.default(), "/dev", "null", 100) == Option.Some(.NotRegular)
+    }
+}
+
+/// Plays the attacker: right before `open`, after every check of the path, the file or its folder is swapped.
+layer SwapBeforeOpen(from: str, to: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.exchange(from, to)?
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "pinned: a swap between the check and the open gives no outside bytes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsafe")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        // The folder for a link to one outside, the file for a link to one outside, the file for the outside file.
+        for swap in [("a", "root/dir", "dirswap"), ("b", "root/dir/f.txt", "fileswap"), ("c", "root/dir/f.txt", "evil/f.txt")] {
+            let top = "$base/${swap.0}"
+            std.sys.Fs.make_dir_all("$top/root/dir")?
+            std.sys.Fs.make_dir_all("$top/evil")?
+            std.sys.Fs.write("$top/root/dir/f.txt", b"inside")?
+            std.sys.Fs.write("$top/evil/f.txt", b"outside")?
+            std.sys.Fs.symlink("$top/evil", "$top/dirswap")?
+            std.sys.Fs.symlink("$top/evil/f.txt", "$top/fileswap")?
+            provide { SwapBeforeOpen("$top/${swap.1}", "$top/${swap.2}") } {
+                let got = try { Option.Some(bsafe.pinned.read_file_safe(.default(), "$top/root", "dir/f.txt", 100)?.bytes) } catch { bsafe.pinned.PinnedError.Changed | bsafe.pinned.PinnedError.Escapes => .None, _ => ? }
+                if got is .Some(bytes) { assert std.text.from_utf8(bytes)? == "inside" && swap.0 == "a" }
+            }
+        }
+    }
+}
+
+test "pinned: without /.vol and /proc the weaker proof is named" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/a")?
+        std.sys.Fs.write("/r/a/f.txt", b"hello")?
+        std.sys.Fs.symlink("/r/a/f.txt", "/r/.env")?
+        let got = bsafe.pinned.read_file_safe(.default(), "/r", "a/f.txt", 100)?
+        assert got.pin is .PathId && got.bytes.len() == 5
+        assert is_fenced(refusal(.default(), "/r", ".env", 100))
+        assert bsafe.pinned.resolve_contained("/", "r/a")?.rel == "r/a"
+    }
+}
+
+test "pinned: messages never hold the path" {
+    assert bsafe.pinned.PinnedError.TooLarge { size: 5, limit: 4 }.message() == "the file has 5 bytes, the limit is 4"
+    assert bsafe.pinned.PinnedError.Escapes.message() == "the path leads out of the root"
+}
+
+// ---- Redactor
+
+test "redact: values under a secret name" {
+    expect("DB_PASSWORD=hunter2", "DB_PASSWORD=[REDACTED]")
+    expect("DB_PASSWORD=hunter two = 3, x\nHOST=db\n", "DB_PASSWORD=[REDACTED]\nHOST=db\n")
+    expect("AZURE_CLIENT_SECRET=a~b.c(d)e", "AZURE_CLIENT_SECRET=[REDACTED]")
+    expect("  POSTGRES_PASSWORD: my pass word\r\n  user: bob\r\n", "  POSTGRES_PASSWORD: [REDACTED]\r\n  user: bob\r\n")
+    expect("export API_KEY=\"abc def\" # note", "export API_KEY=\"[REDACTED]\" # note")
+    expect("TOKEN=abc", "TOKEN=[REDACTED]")
+    expect("SECRET='a\"b'", "SECRET='[REDACTED]'")
+    expect("PRIVATE_KEY=abc", "PRIVATE_KEY=[REDACTED]")
+    expect("+DB_PASSWORD=a b x=1\n-  password: old one\n", "+DB_PASSWORD=[REDACTED]\n-  password: [REDACTED]\n")
+    expect("12:DB_PASSWORD=a b x=1", "12:DB_PASSWORD=[REDACTED]")
+    expect("PASSWORD='it'\\''s me' rest", "PASSWORD=[REDACTED]")
+    expect("password = \"abc\" + \"def\"", "password = \"[REDACTED]\"")
+    for key in ["PGPASSWORD", "MYSQL_PWD", "SMTP_PASS", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "client_secret", "clientSecret", "apiKey", "APIKey", "x-api-key", "AccountKey",
+                "STRIPE_API_KEY_LIVE", "SECRET_KEY_BASE", "DB_PASSWORD2", "API_KEY_1", "VAULT_SECRET_ID", "encryption_key", "refresh_token", "spring.datasource.password",
+                "passphrase", "JWT_SECRET", "_authToken", "_auth", "db_password_mysql"] {
+        expect("$key=s3cr3t", "$key=[REDACTED]")
+        expect("$key: s3cr3t", "$key: [REDACTED]")
+    }
+}
+
+test "redact: values inside a line" {
+    expect("connect user=bob password=abc host=db", "connect user=bob password=[REDACTED] host=db")
+    expect("{\"password\": \"a\\\"b\", \"user\": \"bob\"}", "{\"password\": \"[REDACTED]\", \"user\": \"bob\"}")
+    expect("{\"token\":12345,\"comment\":\"x\"}", "{\"token\":[REDACTED],\"comment\":\"x\"}")
+    expect("{\\\"password\\\":\\\"abc\\\",\\\"user\\\":\\\"bob\\\"}", "{\\\"password\\\":\\\"[REDACTED]\\\",\\\"user\\\":\\\"bob\\\"}")
+    expect("[\"DB_PASSWORD=a,b\", \"HOST=db\"]", "[\"DB_PASSWORD=[REDACTED]\", \"HOST=db\"]")
+    expect("\"passwords\": [\"a\", \"b]\"], \"n\": 1", "\"passwords\": [REDACTED], \"n\": 1")
+    expect("run --password hunter2 --host db", "run --password [REDACTED] --host db")
+    expect("run --token=abc --host db", "run --token=[REDACTED] --host db")
+    expect("GET /x?token=abc&user=bob HTTP/1.1", "GET /x?token=[REDACTED]&user=bob HTTP/1.1")
+    expect("/blob?sv=1&sig=a%2Fb&se=2", "/blob?sv=1&sig=[REDACTED]&se=2")
+    expect("<password>abc</password><user>bob</user>", "<password>[REDACTED]</password><user>bob</user>")
+    expect("config[\"password\"] = \"abc\"", "config[\"password\"] = \"[REDACTED]\"")
+    expect("curl -H \"Authorization: Basic YWJj ZGVm\" https://x.dev", "curl -H \"Authorization: [REDACTED]\" https://x.dev")
+    expect("Authorization: Digest username=\"a\", response=\"b\"", "Authorization: [REDACTED]")
+    expect("Set-Cookie: sid=abc; Path=/", "Set-Cookie: [REDACTED]")
+    expect("DB_PASSWORD\u{1B}[0m=\u{1B}[32mabc", "DB_PASSWORD\u{1B}[0m=\u{1B}[32m[REDACTED]")
+    expect("- name: DB_PASSWORD\n  value: abc\n- name: HOST\n  value: db\n", "- name: DB_PASSWORD\n  value: [REDACTED]\n- name: HOST\n  value: db\n")
+    expect("<add key=\"DbPassword\" value=\"abc\"/>", "<add key=\"DbPassword\" value=\"[REDACTED]\"/>")
+    gone("Server=h;Password=a;b\"c;User Id=x", ["a;b", "\"c"])
+    gone("password={a;b}", ["a;b"])
+    // An apostrophe earlier in the line does not make the quote a closing one.
+    expect("don't use password='abc' here", "don't use password='[REDACTED]' here")
+    expect("connect(\"user=x pass=abc\")", "connect(\"user=x pass=[REDACTED]\")")
+    expect("pass: abc", "pass: [REDACTED]")
+    expect("  PASS: abc", "  PASS: [REDACTED]")
+    expect("{\"PASS\": \"abc\"}", "{\"PASS\": \"[REDACTED]\"}")
+    gone("PASSWORD=$${X:-abc}", ["abc"])
+}
+
+test "redact: values over several lines" {
+    expect("password: |\n  one\n\n  two\nuser: bob\n", "password: [REDACTED]\nuser: bob\n")
+    expect("+  secret: >-\n+    one\n+  user: bob\n", "+  secret: [REDACTED]\n+  user: bob\n")
+    expect("SECRET=\"one\ntwo\nthree\"\nHOST=db\n", "SECRET=[REDACTED]\nHOST=db\n")
+    expect("token = \"\"\"\none\n\"\"\"\nx = 1\n", "token = [REDACTED]\nx = 1\n")
+}
+
+test "redact: passwords in URLs" {
+    expect("DATABASE_URL=postgres://user:pa)ss@w@host:5432/db", "DATABASE_URL=postgres://user:[REDACTED]@host:5432/db")
+    for pw in ["abc", "a@b", "a)b", "a:b", "a?b", "a#b", "a/b", "@a@/b@", "a?b#c@d/e:f)", "123/abc", "/abc", "a\"b", "a'b", "a,b;c", "12345", "@"] {
+        expect("see postgres://user:$pw@host/db now", "see postgres://user:[REDACTED]@host/db now")
+        expect("{\"url\":\"mysql://user:$pw@host/db\",\"n\":\"a@b.c\"}", "{\"url\":\"mysql://user:[REDACTED]@host/db\",\"n\":\"a@b.c\"}")
+        expect("redis://:$pw@host", "redis://:[REDACTED]@host")
+    }
+    expect("(https://user:a)b@c@host/x)", "(https://user:[REDACTED]@host/x)")
+    expect("https://abc123@host/x", "https://[REDACTED]@host/x")
+    expect("postgres://bob@server:abc@host", "postgres://bob@server:[REDACTED]@host")
+    expect("postgres://user:my pass@host/db", "postgres://user:[REDACTED]@host/db")
+    expect("postgres://user:cut-off", "postgres://user:[REDACTED]")
+    expect("postgres://u:a@h1 mysql://u:b@h2", "postgres://u:[REDACTED]@h1 mysql://u:[REDACTED]@h2")
+    for url in ["https://host:8080/@scope/pkg", "https://x.dev/@user/a?mail=a@b.c", "ssh://git@host/x", "http://localhost:3000", "http://[::1]:3000/@vite", "file:///a/b@c",
+                "mongodb://a:1,b:2/db", "postgres://localhost:5432/db", "std::path://"] { same("see $url now") }
+}
+
+test "redact: known token shapes" {
+    let tail = "aB3dE5gH7jK9mN1pQ3sT"
+    for t in ["AKIAIOSFODNN7EXAMPLE", "ghp_$tail", "gho_$tail", "ghu_$tail", "ghs_$tail", "ghr_$tail", "github_pat_$tail", "sk-$tail", "sk-proj-ab_$tail", "xoxb-1-$tail",
+              "xoxp-1-$tail", "AIza$tail", "eyJ$tail.$tail.$tail"] {
+        expect("got $t, then", "got [REDACTED], then")
+        expect("\"$t\"", "\"[REDACTED]\"")
+        expect("a\\n$t\\nb", "a\\n[REDACTED]\\nb")
+    }
+    expect("Bearer $tail", "Bearer [REDACTED]")
+    expect("sent bearer abc.def-ghi== ok", "sent bearer [REDACTED] ok")
+    for text in ["Bearer token", "Bearer authentication is on", "WWW-Bearer realm=\"x\"", "sk-button-primary-large-wide", "task-force", "disk-usage-of-the-host", "AKIA", "ghp_", "npm_config_registry_url_and_more_words"] { same(text) }
+}
+
+test "redact: private keys" {
+    let body = "MIIEowIBAAKCAQEA0fakefakefakefakefakefakefakefakefakefakefake/+a"
+    for kind in ["", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED "] {
+        let open = "-----BEGIN ${kind}PRIVATE KEY-----"
+        let close = "-----END ${kind}PRIVATE KEY-----"
+        expect("a\n$open\n$body\n$body\nZw==\n$close\nb\n", "a\n[REDACTED]\nb\n")
+        expect("a\n$open\r\n$body\r\nZw==", "a\n[REDACTED]\r\n")
+        expect("{\"private_key\": \"$open\\n$body\\n$close\\n\", \"id\": 1}", "{\"private_key\": \"[REDACTED]\", \"id\": 1}")
+        expect("KEY=\"$open\n$body\n$close\"\nHOST=db\n", "KEY=\"[REDACTED]\n\"\nHOST=db\n")
+        expect("PRIVATE_KEY=\"$open\n$body\n$close\"\nHOST=db\n", "PRIVATE_KEY=[REDACTED]\nHOST=db\n")
+        expect("key: |\n  $open\n  $body\n  Zw==\n  $close\nuser: bob\n", "key: |\n  [REDACTED]\nuser: bob\n")
+        // Not closed: nothing of the body shows, not as a "name" either, and later settings come back.
+        expect("$open\n$body\nZw==", "[REDACTED]\n")
+        expect("$open\n$body\nabcd=\nDB_HOST=db\n", "[REDACTED]\nDB_HOST=db\n")
+        expect("+$open\n+$body\n+abcd\n@@ -1,3 +1,4 @@ fn\n x\n", "+[REDACTED]\n@@ -1,3 +1,4 @@ fn\n x\n")
+        // Only the end is there.
+        expect("x = 1;\n$body\nZw==\n$close\ny\n", "x = 1;\n[REDACTED]\ny\n")
+        expect("x: $open$body$close y", "x: [REDACTED] y")
+    }
+    expect("-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOY\n=abcd\n-----END PGP PRIVATE KEY BLOCK-----\nb", "[REDACTED]\nb")
+    gone("-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,AB12\n\n$body\n", ["MIIE", "AB12"])
+    gone("BEGIN RSA PRIVATE KEY-----\n$body\n", ["MIIE"])
+    same("-----BEGIN PUBLIC KEY-----\n$body\n-----END PUBLIC KEY-----\n")
+    same("-----BEGIN CERTIFICATE-----\n$body\n-----END CERTIFICATE-----\n")
+}
+
+test "redact: ordinary text comes back as it is" {
+    for key in ["comment", "author_id", "public_key", "token_count", "max_tokens", "tokenCount", "maxTokens", "total_tokens", "author", "primary_key", "foreign_key", "cache_key", "key",
+                "password_reset_url", "secret_name", "token_type", "compiler_pass", "bypass", "compass", "tokenizer", "secretary", "monkey", "OLDPWD", "keyboard", "passenger"] {
+        same("$key=some value")
+        same("$key: some value")
+        same("{\"$key\": \"some value\", \"x\": 1}")
+        assert !bsafe.redact.is_secret_key(key)
+    }
+    same("PWD=/work/dir")
+    same("pass: 12\npass: 3, fail: 0\n")
+    same("password: null\ntoken: \"\"\nsecret:\n  name: x\nAPI_KEY=$${API_KEY}\ntoken: $${{ secrets.TOKEN }}\n")
+    same("struct Login { password: str, token: string }")
+    same("--- PASS: TestLogin (0.00s)\n    --- PASS: TestLogin/ok (0.00s)\nPASS\n")
+    same("say(\"token:\") || x.starts_with(\"--- PASS:\")\nprint('password: ', x)\nlet a = \"DB_PASSWORD=\"\n")
+    same("tests pass=$${report.passed} fail=1")
+    same("secrets: { name: \"x\" }")
+    same("std.Token::new(password)\nfn token() {}\nreturn\n}\n\n")
+    same("caf\u{E9} \u{1F512} = 5\n\n\r\n")
+    same("")
+}
+
+test "redact: a stream with a line over the limit loses that line only" {
+    let r = bsafe.redact.Redactor.with_max_line(16)
+    let out = std.bytes.Bytes.new()
+    r.feed("first\n0123456789", mut out)
+    r.feed("0123456789 password=abc", mut out)
+    r.feed(" more\nlast = f(x);\n", mut out)
+    r.finish(mut out)
+    assert out.to_str()? == "first\n[REDACTED]\nlast = f(x);\n"
+    // A finished redactor starts anew.
+    out.clear()
+    r.feed("-----BEGIN PRIVATE KEY-----\n", mut out)
+    r.finish(mut out)
+    r.feed("plain", mut out)
+    r.finish(mut out)
+    assert out.to_str()? == "[REDACTED]\nplain"
+}
+
+test "redact: bytes that are not UTF-8 are kept" {
+    let got = bsafe.redact.redact_bytes([0xFF, 'a', '\n', 0xC3])
+    assert got == [0xFFu8, 'a', '\n', 0xC3]
+}
+
+test "redact: any input ends, and a planted secret never shows" (seed: u64, mut t: std.Tape) {
+    let pieces = ["\"", "'", "\\", " ", "\n", "=", ": ", "password", "TOKEN", "://", "@", "u:p", "[", "]", "{", "|", "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", "MIIE", "value", "name",
+                  "Bearer ", "sk-", "+", "- ", "<", ">", "&", "?", "--", "\u{E9}", "\r", ",", "\"\"\"", "`", "1", "$${", "}"]
+    let text: str = ""
+    for _ in 0..t.pick(30) { text.push(pieces[t.pick(pieces.len())]) }
+    text.push("\nghp_aB3dE5gH7jK9mN1pQ3sT\n")
+    assert !bsafe.redact.redact(text).contains("aB3dE5gH7jK9mN1pQ3sT")
+}
+
+test "redact: hostile lines take time in proportion to their length" {
+    // At quadratic time, which some of these once took, this test would run for minutes.
+    for piece in ["1:", "a://b:c ", "a://b@c ", "x://a@", "http://a@b ", "?token=$${&", "\\", "password ", "[\\", "'key' ", "name: token ", "\"token:\", ", "PRIVATE KEY ", "a\u{1B}[1;", "eyJa.", "Bearer a "] {
+        let text = std.text.repeat(piece, 200_000 / piece.len())
+        assert bsafe.redact.redact(text).len() > 0
+        assert bsafe.redact.redact("password: [$text").contains(bsafe.redact.MARK)
+    }
+}
+
+/// Printable ASCII from the tape,the awkward characters more often, with `Q7` at both ends to look for.
+fn nasty(mut t: std.Tape, spaces: bool) -> str {
+    let hard = "@:/?#)('\"\\&=;,]}[{<>`$$|+-_%!*~^."
+    let out: str = "Q7"
+    for _ in 0..t.pick(14) {
+        let kind = t.pick(8)
+        if kind == 0 && spaces { out.push(" "); continue }
+        if kind < 5 { out.push_byte(hard.byte(t.pick(hard.len())) & 127) } else { out.push_byte(('a' + t.pick(26).to_u8()) & 127) }
+    }
+    out.push("Q7")
+    out
+}
+
+test "redact: no part of a random value on its own line shows" (seed: u64, mut t: std.Tape) {
+    let value = nasty(mut t, true)
+    for head in ["DB_PASSWORD=", "+DB_PASSWORD=", "  password: ", "export API_KEY=", "Authorization: Token "] { assert !bsafe.redact.redact("$head$value\nHOST=db").contains("Q7") }
+}
+
+test "redact: no part of a random URL password shows" (seed: u64, mut t: std.Tape) {
+    let value = nasty(mut t, false).replace("<", "x")
+    // A quote before `,` or its like ends the URL by design, as in JSON.
+    if value.contains("\"") || value.contains("'") || value.contains("`") { return }
+    for scheme in ["postgres", "https", "redis"] { assert !bsafe.redact.redact("x $scheme://user:$value@host/db y").contains("Q7") }
+}
+
+test "redact: no part of a private key shows, wherever it is cut" (seed: u64, mut t: std.Tape) {
+    let digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let prefix = ["", "+", "-", "  ", "> ", "\t", "12:"][t.pick(7)].clone()
+    let text = "$prefix-----BEGIN RSA PRIVATE KEY-----\n"
+    let lines: Vec<str> = []
+    for _ in 0..1 + t.pick(5) {
+        let line: str = "Q7"
+        for _ in 0..t.pick(62) { line.push_byte(digits.byte(t.pick(64)) & 127) }
+        lines.push(line)
+    }
+    for line in lines { text.push("$prefix$line\n") }
+    let whole = "$text$prefix-----END RSA PRIVATE KEY-----\nafter = f(x);\n"
+    let got = bsafe.redact.redact(whole)
+    assert !got.contains("Q7") && got.ends_with("\nafter = f(x);\n")
+    let start = text.find("-----B")? + 31
+    assert !bsafe.redact.redact(whole[0..start + t.pick(text.len() - start + 1)]).contains("Q7")
+    // Only the tail and the footer are there, as in a diff hunk.
+    assert !bsafe.redact.redact(whole[text.find("\n")? + 1..]).contains("Q7")
+}
+
+/// Plays a writer that appends to the file at `victim` whenever somebody reads from it.
+layer AppendOnRead(victim: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let own = std.sys.Fs.open(victim, .Append)?
+        defer std.sys.Fs.close_quiet(move own)
+        std.sys.Fs.write_all(own, "more")?
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "pinned: a file that is written during the read is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsafe")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.write("$root/f.txt", b"hello")?
+        provide { AppendOnRead("$root/f.txt") } { assert refusal(.default(), root, "f.txt", 100) == Option.Some(.Changed) }
+        assert bsafe.pinned.read_file_safe(.default(), root, "f.txt", 100)?.bytes.len() == 17
+    }
+}

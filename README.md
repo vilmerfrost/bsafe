@@ -1,0 +1,162 @@
+# bsafe
+
+The security library that the Blood tools share. Pure Blood `0.0.25`, no dependencies, no program, and one
+capability: `.Fs`. It answers three questions:
+
+| Module | Question |
+|---|---|
+| `bsafe.fence` | Is this path the name of a secret? |
+| `bsafe.pinned` | Does this path stay inside the root, and is the file I opened the one I checked? |
+| `bsafe.redact` | Which parts of this text must nobody see? |
+
+```blood
+namespace app
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let policy = bsafe.fence.FencePolicy.default()
+        let file = try { bsafe.pinned.read_file_safe(policy, ".", "docs/setup.md", 1_000_000)? } catch {
+            e => { std.sys.Stdio.eprintln(e.message()); return }
+        }
+        std.sys.Stdio.write_out(bsafe.redact.redact_bytes(file.bytes))?
+    }
+}
+```
+
+## Add it to a package
+
+A `.Path` dependency resolves only inside one workspace, so both packages need a `workspace.blood` in a folder above
+them:
+
+```blood
+Workspace { members: ["app", "bsafe"] }
+```
+
+```blood
+Dep { name: "bsafe", source: .Path { path: "../bsafe" }, caps: [.Fs] }
+```
+
+A package on its own names a commit instead. This also works with a local clone. Run `blood pkg lock` afterwards.
+
+```blood
+Dep { name: "bsafe", source: .Git { url: "file:///path/to/bsafe", rev: "<40-digit commit>" }, caps: [.Fs] }
+```
+
+## `bsafe.fence`
+
+```blood
+pub struct FencePolicy {
+    extra_deny_globs: Vec<str> = [], allow_exact_paths: Vec<str> = [],
+    allow_env_examples: bool = false, allow_ssh_config: bool = false, reject_hardlinks: bool = true,
+}
+pub fn FencePolicy.default() -> FencePolicy
+pub enum FenceVerdict { Allow, Deny { reason: str } }
+pub fn FenceVerdict.is_allowed(v: FenceVerdict) -> bool
+pub fn check_path(policy: FencePolicy, rel_path: str) -> FenceVerdict
+```
+
+`check_path` looks at the name only. It tests every segment, ignores case, and takes `/` and `\` as separators.
+
+- **Environment:** `.env`, `.env.*`, `*.env`, `.envrc`. `allow_env_examples` lets files named `.env.example`,
+  `.env.sample` and `.env.template` through.
+- **Keys and bundles:** `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.p8`, `*.jks`, `*.keystore`, `*.keytab`, `*.kdbx`, `*.ppk`,
+  `*.gpg`, `*.asc` and similar, and `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`. `id_rsa.pub` passes. An `.asc` file
+  may be a public signature; its name does not tell, so it is refused.
+- **Credentials:** `*credentials*`, `secrets.{json,yaml,yml,toml}`, `*.secret`, `*.secrets`, `.netrc`, `.npmrc`, `.pypirc`,
+  `.pgpass`, `.my.cnf`, `kubeconfig`, `.kube/config`, `.docker/config.json`, `local.settings.json`, service account JSON,
+  and everything in `.ssh`, `.aws` and `.gnupg`. `*.pub` in `.ssh` passes, and `.ssh/config` with `allow_ssh_config`.
+- **Copies and other spellings:** `client.pem.bak`, `.env~`, `client.pem::$DATA`, `client.pem.`, and letters that macOS
+  takes for ASCII ones.
+
+In `extra_deny_globs`, `*` and `?` stay in one segment and `**` crosses segments. A pattern without `/` is held against each
+segment, one with `/` against the path from the root. A pattern that matches a folder refuses what is below it.
+`allow_exact_paths` is exact, case included, and wins over every other rule.
+
+## `bsafe.pinned`
+
+```blood
+pub fn resolve_contained(root: str, rel_path: str) -> Contained needs { std.sys.Fs } fails { PinnedError }
+pub fn resolve_safe(policy: FencePolicy, root: str, rel_path: str) -> Contained needs { std.sys.Fs } fails { PinnedError }
+pub fn read_file_safe(policy: FencePolicy, root: str, rel_path: str, max_bytes: u64) -> SafeFile needs { std.sys.Fs } fails { PinnedError }
+
+pub struct Contained { root: str, path: str, rel: str, stat: std.sys.Stat }
+pub struct SafeFile { bytes: Vec<u8>, path: str, rel: str, stat: std.sys.Stat, pin: PinKind }
+pub enum PinKind { VolumeId, ProcFd, PathId }
+pub enum PinnedError {
+    BadPath { why: str }, BadRoot, Escapes, Fenced { reason: str }, NotFound, NotRegular,
+    HardLinked { links: u64 }, TooLarge { size: u64, limit: u64 }, Changed, Io { kind: std.sys.IoKind },
+}
+pub fn PinnedError.message(e: PinnedError) -> str
+```
+
+`resolve_contained` follows the path one segment at a time and refuses `..` and links that leave the root. Links that stay
+inside are followed. `resolve_safe` adds the fence, for the path as asked for and for the path it leads to, so
+`notes.txt -> .env` is refused. `read_file_safe` then opens the file and proves that it is the one that was checked. No
+error holds the path. A failure never comes with bytes.
+
+### What the proof is worth
+
+Blood `0.0.25` has no `openat` behind `.Fs`. `SafeFile.pin` says what stood in for it:
+
+- **`VolumeId` (macOS):** the file is opened as `/.vol/<device>/<inode of its folder>/<name>`, after one lookup for each
+  folder from `/` on. Nobody can lead the open elsewhere by swapping a folder for a link.
+- **`ProcFd` (Linux):** `/proc/self/fd` names the open file, and that has to be the checked path. **This branch has not
+  been run on Linux yet.**
+- **`PathId` (neither is there):** the path is resolved again after the read and still has to lead to the open file.
+  Someone who swaps a folder at both moments goes unseen. Refuse this value if that matters to you.
+
+In all three cases the open does not follow a link, the descriptor has to be the regular file that was checked, and its
+size, times and link count must not move during the read. A file that is replaced meanwhile is tried again, three times in
+all, and then fails `Changed`. Two things stay out of reach: a write that keeps the size and puts both times back, and what
+happens after the call returns. `resolve_contained` and `resolve_safe` hold for the moment of the call only.
+
+A second hard link may have a fenced name, so files with one are refused. Package managers that link files into place need
+`reject_hardlinks: false`. Windows is not supported.
+
+## `bsafe.redact`
+
+```blood
+pub const MARK: str = "[REDACTED]"
+pub const MAX_LINE: u64 = 8_388_608
+pub fn redact(text: str) -> str
+pub fn redact_bytes(text: [u8]) -> Vec<u8>
+pub fn is_secret_key(name: str) -> bool
+pub fn Redactor.new() -> Redactor
+pub fn Redactor.with_max_line(bytes: u64) -> Redactor
+pub fn Redactor.feed(mut r: Redactor, chunk: [u8], mut out: std.bytes.Bytes)
+pub fn Redactor.finish(mut r: Redactor, mut out: std.bytes.Bytes)
+```
+
+For a stream, `feed` takes chunks cut anywhere and `finish` ends it. Output comes one line late or more, because a secret
+must be seen whole. `Redactor` replaces a line over its limit as a whole; `redact` has no limit.
+
+- **Private keys:** PEM and PGP blocks, also without their end, without their beginning, in a diff, or in one JSON string.
+- **URLs:** the password in `scheme://user:password@host`, up to the last `@`.
+- **Tokens:** AWS, GitHub, GitLab, OpenAI and Anthropic, Slack, Stripe, Google, npm, PyPI and Hugging Face shapes, JWTs,
+  and `Bearer <token>`.
+- **Values under a secret name:** `.env`, YAML with blocks, JSON (also escaped), XML, command-line flags, query strings,
+  HTTP headers, and `name: DB_PASSWORD` followed by `value: ...`.
+
+Names are judged by their words, so `comment`, `author_id`, `public_key`, `token_count` and `max_tokens` stay.
+
+### Limits
+
+When the end of a secret is not clear, the rest of the line goes. Expect too much rather than too little: in source code,
+`let token = next()` loses its right side. Redacted text is for reading, not for parsing or writing back.
+
+It does not find:
+
+- a secret with no known shape and no telling name, such as `x = "hunter2"`, `setenv("DB_PASSWORD", "x")` or `curl -u me:x`
+- the later lines of a list or an unquoted YAML value that goes on over several lines
+- values with harmless names inside a secret map: `secrets: { db: "x" }`
+- encoded text, such as a base64 Kubernetes secret under a harmless name
+
+## Develop
+
+```sh
+blood check && blood lint && blood test
+blood test --seeds 3000 -k "redact: no part"   # random passwords and keys cut anywhere
+bsynth scan --repo . --json
+```
+
+MIT license.

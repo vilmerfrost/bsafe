@@ -1,0 +1,252 @@
+namespace bsafe.pinned
+
+// Reads one file below a root. `resolve_contained` proves where a path leads; `read_file_safe` then opens
+// that very file, and proves with the open descriptor that nothing was swapped in between.
+
+/// Why a path or a file was refused. No variant repeats the path, so an error is safe to print.
+@derive(Eq)
+pub enum PinnedError {
+    /// The path is empty, absolute, or holds a NUL byte or a backslash.
+    BadPath { why: str },
+    /// The root does not exist or is no folder.
+    BadRoot,
+    /// `..` or a symbolic link leads out of the root.
+    Escapes,
+    /// The fence refused the path as asked for, or the path it leads to.
+    Fenced { reason: str },
+    NotFound,
+    /// A folder, FIFO, socket or device.
+    NotRegular,
+    HardLinked { links: u64 },
+    TooLarge { size: u64, limit: u64 },
+    /// The file or a folder above it changed during the call, on every attempt.
+    Changed,
+    Io { kind: std.sys.IoKind },
+}
+
+/// One line for a user or a log.
+pub fn PinnedError.message(e: PinnedError) -> str {
+    match e {
+        .BadPath { why } => "bad path: $why",
+        .BadRoot => "the root is not a folder",
+        .Escapes => "the path leads out of the root",
+        .Fenced { reason } => "refused: $reason",
+        .NotFound => "not found",
+        .NotRegular => "not a regular file",
+        .HardLinked { links } => "the file has $links hard links",
+        .TooLarge { size, limit } => "the file has $size bytes, the limit is $limit",
+        .Changed => "the file changed while it was read",
+        .Io { kind: _ } => "the file cannot be read",
+    }
+}
+
+/// Where a path leads: no link is left in `root`, `path` or `rel`.
+pub struct Contained {
+    pub root: str,
+    pub path: str,
+    /// `path` below `root`; empty for the root itself.
+    pub rel: str,
+    pub stat: std.sys.Stat,
+}
+
+/// How `read_file_safe` proved that the open file is the contained one.
+@derive(Copy, Eq, Show)
+pub enum PinKind {
+    /// macOS: opened by its name below the identity of its folder (`/.vol/<device>/<inode>/<name>`), after
+    /// one lookup for each folder from `/` on. No link can be followed, whenever a folder is swapped.
+    VolumeId,
+    /// Linux: `/proc/self/fd` names the open descriptor, and that name is the contained path.
+    ProcFd,
+    /// Neither is there (a virtual file system, a network volume, Linux without `/proc`): the path was
+    /// resolved again after the read and still led to the open file. Weaker: someone who swaps a folder at
+    /// both moments goes unseen.
+    PathId,
+}
+
+pub struct SafeFile {
+    pub bytes: Vec<u8>,
+    pub path: str,
+    pub rel: str,
+    pub stat: std.sys.Stat,
+    pub pin: PinKind,
+}
+
+const VOLUMES: str = "/.vol"
+const ATTEMPTS: u64 = 3
+
+priv fn failure(kind: std.sys.IoKind) -> PinnedError {
+    if kind is .NotFound { .NotFound } else { PinnedError.Io { kind } }
+}
+
+priv fn look(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { PinnedError } {
+    try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { path: _, kind } => fail failure(kind) }
+}
+
+priv fn canonical(path: str) -> str needs { std.sys.Fs } fails { PinnedError } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { path: _, kind } => fail failure(kind) }
+}
+
+priv fn below(folder: str, name: str) -> str { if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" } }
+
+priv fn is_under(root: str, path: str) -> bool { path == root || path.starts_with(below(root, "")) }
+
+priv fn has_byte(s: str, byte: u8) -> bool { std.text.find_byte_in(s, 0, s.len(), byte) < s.len() }
+
+/// The segments of a relative path that never climbs above its start.
+priv fn safe_parts(rel_path: str) -> Vec<str> fails { PinnedError } {
+    if rel_path.len() == 0 { fail .BadPath { why: "empty path" } }
+    if has_byte(rel_path, 0) { fail .BadPath { why: "NUL byte" } }
+    if has_byte(rel_path, '\\') { fail .BadPath { why: "backslash" } }
+    if rel_path.starts_with("/") { fail .BadPath { why: "absolute path" } }
+    let parts = [part.clone() for part in rel_path.split("/") if part.len() > 0 && part != "."]
+    let depth: u64 = 0
+    for part in parts {
+        if part != ".." { depth += 1; continue }
+        if depth == 0 { fail .Escapes }
+        depth -= 1
+    }
+    parts
+}
+
+/// Follows `rel_path` from `root` one segment at a time. Every segment is looked up without following it; a
+/// link is resolved, and has to lead to `root` or below. A link that points out and back in by its text is
+/// fine: only where it ends counts. Fails `NotFound` when nothing is there.
+///
+/// The answer holds for the moment of the call. To read the file, use `read_file_safe`.
+pub fn resolve_contained(root: str, rel_path: str) -> Contained needs { std.sys.Fs } fails { PinnedError } {
+    let parts = safe_parts(rel_path)?
+    if root.len() == 0 || has_byte(root, 0) { fail .BadRoot }
+    let top = try { canonical(root)? } catch { PinnedError.NotFound => fail .BadRoot, _ => ? }
+    let cur = top.clone()
+    let st = try { look(top)? } catch { PinnedError.NotFound => fail .BadRoot, _ => ? }
+    if !(st.kind is .Dir) { fail .BadRoot }
+    for part in parts {
+        if !(st.kind is .Dir) { fail .Io { kind: .NotDir } }
+        if part == ".." {
+            if cur == top { fail .Escapes }
+            cur = std.path.parent(cur) ?? "/"
+            st = look(cur)?
+        } else {
+            cur = below(cur, part)
+            st = look(cur)?
+            if st.kind is .Symlink {
+                cur = canonical(cur)?
+                if !is_under(top, cur) { fail .Escapes }
+                st = look(cur)?
+            }
+        }
+        if !is_under(top, cur) { fail .Escapes }
+    }
+    if canonical(cur)? != cur || st.kind is .Symlink { fail .Changed }
+    let skip = below(top, "").len()
+    let rel: str = if cur == top { "" } else { cur[skip..].clone() }
+    Contained { root: top, path: cur, rel, stat: st }
+}
+
+priv fn check(policy: bsafe.fence.FencePolicy, rel: str) fails { PinnedError } {
+    if bsafe.fence.check_path(policy, rel) is .Deny { reason } { fail .Fenced { reason: reason.clone() } }
+}
+
+/// `resolve_contained`, with the fence held against the path as asked for and against the path it leads to:
+/// `notes.txt -> .env` is refused. For a caller that lists or describes a path without reading it.
+pub fn resolve_safe(policy: bsafe.fence.FencePolicy, root: str, rel_path: str) -> Contained needs { std.sys.Fs } fails { PinnedError } {
+    // The shape first, so that `../.env` says that it leaves the root.
+    let _ = safe_parts(rel_path)?
+    check(policy, rel_path)?
+    let at = resolve_contained(root, rel_path)?
+    if at.rel.len() > 0 { check(policy, at.rel)? }
+    at
+}
+
+priv fn same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool { a.file_id() == b.file_id() }
+
+/// Same file and, as far as size and times tell, same bytes.
+priv fn same_version(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    same_file(a, b) && a.len == b.len && a.modified == b.modified && a.changed == b.changed
+}
+
+/// `path` as a name below the identity of its folder. Each folder is looked up by name in the one before it
+/// and has to be a folder, not a link. `.None` where the system or a volume has no such names.
+priv fn volume_way(path: str) -> Option<str> needs { std.sys.Fs } fails { PinnedError } {
+    if std.os.linux() || !path.starts_with("/") { return .None }
+    let at: str = "/"
+    let from: u64 = 1
+    let known: Option<u64> = .None
+    loop {
+        let st = try { look(at)? } catch { PinnedError.NotFound => fail .Changed, _ => ? }
+        if !(st.kind is .Dir) { fail .Changed }
+        let folder = "$VOLUMES/${st.dev}/${st.inode}"
+        if known != Option.Some(st.dev) {
+            let named = try { same_file(look(folder)?, st) } catch { PinnedError.NotFound | PinnedError.Io { .. } => false, _ => ? }
+            if !named { return .None }
+            known = .Some(st.dev)
+        }
+        let end = std.text.find_byte_in(path, from, path.len(), '/')
+        at = "$folder/${path[from..end]}"
+        if end == path.len() { return .Some(at) }
+        from = end + 1
+    }
+}
+
+/// The path of the open descriptor as Linux tells it; `.None` without `/proc`.
+priv fn proc_path(fd: std.os.Fd) -> Option<str> needs { std.sys.Fs } {
+    let raw = fd.borrow().raw_fd()
+    try { Option.Some(std.sys.Fs.read_link("/proc/self/fd/$raw")?) } catch { std.sys.IoError { path: _, kind: _ } => .None }
+}
+
+priv fn read_all(fd: std.os.Fd, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { PinnedError } {
+    let out = std.bytes.Bytes.new()
+    try {
+        while out.len() < len {
+            let at = out.len()
+            if std.sys.Fs.read_at(fd, at, len - at, mut out)? == 0 { break }
+        }
+    } catch { std.sys.IoError { path: _, kind } => fail failure(kind) }
+    if out.len() != len { fail .Changed }
+    out
+}
+
+priv fn read_once(policy: bsafe.fence.FencePolicy, root: str, rel_path: str, max_bytes: u64) -> SafeFile needs { std.sys.Fs } fails { PinnedError } {
+    let at = resolve_safe(policy, root, rel_path)?
+    // Before the open, because opening a device can already do something.
+    if !(at.stat.kind is .File) { fail .NotRegular }
+    let volume = volume_way(at.path)?
+    let way = if volume is .Some(v) { v.clone() } else { at.path.clone() }
+    let fd = try { std.sys.Fs.open(way, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { path: _, kind } => fail match kind {
+            .Denied | .NotPermitted => failure(kind),
+            .NotFound => PinnedError.Changed,
+            // A link in the last place is refused by the open itself; look again to tell it from a real failure.
+            _ => if same_file(look(at.path)?, at.stat) { failure(kind) } else { PinnedError.Changed },
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { path: _, kind } => fail failure(kind) }
+    if !same_file(st, at.stat) { fail .Changed }
+    if !(st.kind is .File) { fail .NotRegular }
+    let proc: Option<str> = if volume is .Some(_) { .None } else { proc_path(fd) }
+    if proc is .Some(p) && p != at.path { fail .Changed }
+    if policy.reject_hardlinks && st.nlink != 1 { fail .HardLinked { links: st.nlink } }
+    if st.len > max_bytes { fail .TooLarge { size: st.len, limit: max_bytes } }
+    let bytes = read_all(fd, st.len)?
+    let after = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { path: _, kind } => fail failure(kind) }
+    if !same_version(st, after) || after.nlink != st.nlink { fail .Changed }
+    let pin: PinKind = if volume is .Some(_) { .VolumeId } else if proc is .Some(_) { .ProcFd } else { .PathId }
+    if pin is .PathId {
+        let again = resolve_contained(root, rel_path)?
+        if again.path != at.path || !same_file(again.stat, st) { fail .Changed }
+    }
+    SafeFile { bytes: bytes.into_vec(), path: at.path.clone(), rel: at.rel.clone(), stat: st, pin }
+}
+
+/// Reads the regular file at `rel_path` below `root`, at most `max_bytes` long, or fails and gives no bytes.
+/// The fence is held against the path as asked for and the path it leads to, and the open descriptor has to
+/// be the file that was checked, unchanged from the first look to the last byte. A file that is replaced
+/// meanwhile is tried again, three times in all. `SafeFile.pin` says how strong the proof is.
+pub fn read_file_safe(policy: bsafe.fence.FencePolicy, root: str, rel_path: str, max_bytes: u64) -> SafeFile needs { std.sys.Fs } fails { PinnedError } {
+    for _ in 1..ATTEMPTS {
+        let got = try { Option.Some(read_once(policy, root, rel_path, max_bytes)?) } catch { PinnedError.Changed => .None, _ => ? }
+        if got is .Some(_) { let .Some(file) = move got else { fail .Changed }; return file }
+    }
+    read_once(policy, root, rel_path, max_bytes)?
+}

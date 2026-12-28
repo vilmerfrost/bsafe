@@ -1,0 +1,105 @@
+namespace bsafe.redact
+
+// Tells the name of a secret (`DB_PASSWORD`, `apiKey`, `x-auth-token`) from a name that only sounds like
+// one (`token_count`, `max_tokens`, `public_key`, `author_id`). The name is cut into words and the words decide,
+// so `comment` or `author` can never match by a part of themselves. An unknown ending counts as secret.
+
+const NOUNS: [str; 16] = [
+    "password", "passwords", "passwd", "passphrase", "passcode", "secret", "secrets", "credential", "credentials",
+    "token", "jwt", "bearer", "authorization", "apikey", "pgpass", "connectionpassword",
+]
+/// Nouns that are also written as the end of one long word: `PGPASSWORD`, `authtoken`.
+const NOUN_ENDS: [str; 11] = [
+    "password", "passwd", "passphrase", "secret", "apikey", "secretkey", "accesskey", "privatekey", "authtoken",
+    "accesstoken", "refreshtoken",
+]
+/// `<word>_key` that is a secret. `public_key`, `primary_key`, `cache_key` and the rest are not.
+const KEY_KINDS: [str; 32] = [
+    "api", "access", "private", "secret", "encryption", "encrypt", "decryption", "signing", "sign", "master", "auth",
+    "account", "storage", "shared", "session", "service", "subscription", "ssh", "deploy", "webhook", "hmac", "aes",
+    "rsa", "jwt", "cipher", "crypto", "admin", "client", "app", "license", "consumer", "functions",
+]
+const PASS_OWNERS: [str; 28] = [
+    "db", "database", "sql", "mysql", "pg", "postgres", "mongo", "redis", "rabbitmq", "amqp", "ldap", "smtp", "imap", "mail",
+    "email", "ftp", "sftp", "ssh", "http", "proxy", "user", "admin", "root", "auth", "login", "key", "keystore", "app",
+]
+const TOKENS_OWNERS: [str; 7] = ["auth", "access", "api", "refresh", "bearer", "session", "secret"]
+/// Last words that make a name harmless: it tells about a secret and does not hold one.
+const HARMLESS_ENDS: [str; 73] = [
+    "count", "counts", "counter", "length", "len", "size", "min", "max", "limit", "limits", "name", "names", "id", "ids",
+    "type", "types", "kind", "url", "uri", "endpoint", "path", "file", "dir", "expiry", "expires", "expiration", "ttl",
+    "at", "age", "policy", "field", "fields", "label", "hint", "enabled", "disabled", "required", "reset", "usage",
+    "used", "budget", "index", "idx", "pos", "position", "offset", "start", "end", "version", "algorithm", "alg",
+    "rotation", "status", "scope", "scopes", "placeholder", "regex", "pattern", "format", "class", "column", "table",
+    "error", "errors", "manager", "provider", "arn", "rate", "cost", "price", "total", "stats", "strength",
+]
+
+priv fn one_of(word: str, list: [str]) -> bool {
+    for x in list { if word == x { return true } }
+    false
+}
+
+/// `dbPassword`, `DB_PASSWORD2`, `db-password` -> `db`, `password`. Digits at the end of a word and words of
+/// digits alone are dropped.
+priv fn words(name: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for i in 0..=name.len() {
+        let b: u8 = if i < name.len() { name[i] } else { '_' }
+        let split = b == '_' || b == '-'
+        if !split && word.len() > 0 && std.text.is_ascii_upper(b) {
+            let before = name[i - 1]
+            let small_next = i + 1 < name.len() && std.text.is_ascii_lower(name[i + 1])
+            split = !std.text.is_ascii_upper(before) || small_next
+        }
+        if split && word.len() > 0 {
+            let cut = word.len()
+            while cut > 0 && std.text.is_ascii_digit(word.byte(cut - 1)) { cut -= 1 }
+            if cut > 0 { out.push(word[0..cut].clone()) }
+            word = ""
+        }
+        if b != '_' && b != '-' && b < 128 { word.push_byte(std.text.ascii_lower(b)) }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum KeyClass {
+    Plain,
+    Secret,
+    /// The value is a whole header, with spaces and quotes in it: `Authorization`, `Cookie`.
+    Header,
+}
+
+priv fn classify_words(all: Vec<str>) -> KeyClass {
+    let n = all.len()
+    if n == 0 { return .Plain }
+    let last = all[n - 1].clone()
+    let before: str = if n > 1 { all[n - 2].clone() } else { "" }
+    if last == "authorization" { return .Header }
+    if last == "cookie" && (n == 1 || (n == 2 && before == "set")) { return .Header }
+    // `VAULT_SECRET_ID` is the secret half of a login.
+    if last == "id" && before == "secret" { return .Secret }
+    if one_of(last, HARMLESS_ENDS) { return .Plain }
+    if last == "pass" { return if n == 1 || one_of(before, PASS_OWNERS) { .Secret } else { .Plain } }
+    if last == "pwd" { return .Secret }
+    if last == "signature" && n > 1 && all[0] == "x" { return .Secret }
+    for i in 0..n {
+        let word = all[i].clone()
+        if one_of(word, NOUNS) { return .Secret }
+        for end in NOUN_ENDS { if word.ends_with(end) { return .Secret } }
+        if i == 0 { continue }
+        if word == "key" && one_of(all[i - 1], KEY_KINDS) { return .Secret }
+        if word == "tokens" && one_of(all[i - 1], TOKENS_OWNERS) { return .Secret }
+    }
+    .Plain
+}
+
+/// What the value of the key `name` is.
+priv fn classify(name: [u8]) -> KeyClass {
+    if std.bytes.eq(name, "_auth") { return .Secret }
+    classify_words(words(name))
+}
+
+/// Whether a value under this name is redacted: `is_secret_key("DB_PASSWORD")`, not `is_secret_key("token_count")`.
+pub fn is_secret_key(name: str) -> bool { classify(std.bytes.of_str(name)) != KeyClass.Plain }

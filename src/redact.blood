@@ -1,0 +1,803 @@
+namespace bsafe.redact
+
+// Takes secrets out of text before a person, a log or a model sees it. The text goes through line by line,
+// so a secret is never cut in two by the end of a chunk. Each line runs through four steps, in this order:
+// PEM private keys, passwords in URLs, known token shapes, and values under a secret name. When a step cannot
+// tell where a secret ends, it takes the rest of the line: too much is lost rather than too little.
+
+/// What stands in the place of a secret.
+pub const MARK: str = "[REDACTED]"
+/// The longest line a `Redactor` keeps in memory unless told otherwise.
+pub const MAX_LINE: u64 = 8_388_608
+/// The most text held back while it may turn out to be the end of a private key.
+const MAX_HELD: u64 = 262_144
+
+/// How a quoted value closes.
+@derive(Copy, Eq)
+priv struct Quote { ch: u8, escapes: u64, triple: bool }
+
+/// Redacts a stream. Pass chunks to `feed` as they come, cut anywhere, then call `finish` once.
+pub struct Redactor {
+    priv line: std.bytes.Bytes,
+    priv max_line: u64,
+    /// Inside a line that was longer than `max_line`.
+    priv dropping: bool,
+    /// Lines that look like base64, until it is known whether they end in a private key footer.
+    priv held: std.bytes.Bytes,
+    priv pem: bool,
+    priv quote: Option<Quote>,
+    /// Inside a YAML block (`key: |`): the column of its key.
+    priv block: Option<u64>,
+    /// How many more lines may bring the `value:` of a `name: DB_PASSWORD`.
+    priv named: u64,
+}
+
+pub fn Redactor.new() -> Redactor { Redactor.with_max_line(MAX_LINE) }
+
+/// A line longer than `bytes` is replaced as a whole, because a secret in it could not be seen in full.
+pub fn Redactor.with_max_line(bytes: u64) -> Redactor {
+    Redactor { line: std.bytes.Bytes.new(), max_line: bytes, dropping: false, held: std.bytes.Bytes.new(), pem: false, quote: .None, block: .None, named: 0 }
+}
+
+/// Takes the next chunk and appends to `out` what is safe to show by now. The last line stays inside until its
+/// end arrives.
+pub fn Redactor.feed(mut r: Redactor, chunk: [u8], mut out: std.bytes.Bytes) {
+    let from: u64 = 0
+    while from < chunk.len() {
+        let end = std.bytes.find_byte(chunk, from, chunk.len(), '\n')
+        if !r.dropping {
+            if r.line.len() + (end - from) > r.max_line {
+                flush_held(mut r, mut out)
+                out.push_str(MARK)
+                r.line.clear()
+                r.dropping = true
+                // A key may have begun in the part that nobody looked at.
+                r.pem = true
+                r.block = .None
+            } else {
+                r.line.push_bytes(chunk[from..end])
+            }
+        }
+        if end == chunk.len() { return }
+        if r.dropping { out.push_byte('\n'); r.dropping = false } else {
+            let line = std.mem.take(mut r.line)
+            take_line(mut r, line, true, mut out)
+        }
+        from = end + 1
+    }
+}
+
+/// Appends the rest and makes the redactor new again.
+pub fn Redactor.finish(mut r: Redactor, mut out: std.bytes.Bytes) {
+    let line = std.mem.take(mut r.line)
+    if line.len() > 0 { take_line(mut r, line, false, mut out) }
+    flush_held(mut r, mut out)
+    r.dropping = false
+    r.pem = false
+    r.quote = .None
+    r.block = .None
+    r.named = 0
+}
+
+/// Redacts a whole text, however long its lines are.
+pub fn redact(text: str) -> str { std.text.from_utf8_lossy(redact_bytes(text)) }
+
+/// `redact` for text that may not be UTF-8. Bytes that are no secret come back as they are.
+pub fn redact_bytes(text: [u8]) -> Vec<u8> {
+    let r = Redactor.with_max_line(std.u64.MAX)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    r.feed(text, mut out)
+    r.finish(mut out)
+    out.into_vec()
+}
+
+// ---- Bytes
+
+priv fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+priv fn is_space(b: u8) -> bool { is_blank(b) || b == '\r' || b == '\n' || b == 11 || b == 12 }
+priv fn is_quote(b: u8) -> bool { b == '"' || b == '\'' || b == '`' }
+priv fn is_base64(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '+' || b == '/' || b == '=' }
+
+priv fn has_at(s: [u8], at: u64, needle: [u8]) -> bool {
+    at + needle.len() <= s.len() && std.bytes.eq(s[at..at + needle.len()], needle)
+}
+
+priv fn same_word(a: [u8], b: str) -> bool { std.bytes.eq_ignore_ascii_case(a, 0, a.len(), b) }
+
+priv fn skip_blanks(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_blank(s[i]) { i += 1 }
+    i
+}
+
+/// Past the terminal colour codes at `from`, as `grep --color` puts them around a match.
+priv fn skip_colour(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 1 < s.len() && s[i] == 27 && s[i + 1] == '[' {
+        i += 2
+        while i < s.len() && s[i] < 0x40 { i += 1 }
+        if i < s.len() { i += 1 }
+    }
+    i
+}
+
+/// Where a value may end after a quote: `"abc", ...`. A backslash counts only at the end of the line and in a
+/// written `\n` or its like, because after `\'` a shell goes on with the same word.
+priv fn ends_value(s: [u8], at: u64) -> bool {
+    if at >= s.len() || is_space(s[at]) { return true }
+    let b = s[at]
+    if b == '\\' { return at + 1 == s.len() || s[at + 1] == 'n' || s[at + 1] == 'r' || s[at + 1] == 't' }
+    if b == '/' { return at + 1 < s.len() && s[at + 1] == '>' }
+    b == ',' || b == ';' || b == ')' || b == ']' || b == '}' || b == '>' || b == ':' || b == '&' || b == 27
+}
+
+/// The column where the text of a line begins, behind indentation, diff signs, list dashes and line numbers.
+priv fn lead(s: [u8]) -> u64 {
+    let i: u64 = 0
+    loop {
+        while i < s.len() && (is_blank(s[i]) || s[i] == '+' || s[i] == '-' || s[i] == '>' || s[i] == '|') { i += 1 }
+        let j = i
+        while j < s.len() && std.text.is_ascii_digit(s[j]) { j += 1 }
+        if j == i || j >= s.len() || !(s[j] == ':' || s[j] == '\t' || s[j] == '|') { return i }
+        i = j + 1
+    }
+}
+
+// ---- Lines
+
+priv fn take_line(mut r: Redactor, line: [u8], ended: bool, mut out: std.bytes.Bytes) {
+    let quiet = !r.pem && r.quote is .None && r.block is .None
+    if quiet && base64_only(line) {
+        if r.held.len() + line.len() > MAX_HELD { flush_held(mut r, mut out) }
+        r.held.push_bytes(line)
+        if ended { r.held.push_byte('\n') }
+        return
+    }
+    if quiet && r.held.len() > 0 {
+        if pem_edge(line, 0, "END ") is .Some(edge) {
+            // The end of a key whose beginning is not in this text.
+            r.held.clear()
+            out.push_str(MARK)
+            show_line(mut r, line[edge.to..], ended, mut out)
+            return
+        }
+        flush_held(mut r, mut out)
+    }
+    one_line(mut r, line, ended, mut out)
+}
+
+priv fn flush_held(mut r: Redactor, mut out: std.bytes.Bytes) {
+    let held = std.mem.take(mut r.held)
+    let from: u64 = 0
+    while from < held.len() {
+        let end = std.bytes.find_byte(held, from, held.len(), '\n')
+        one_line(mut r, held.view_range(from, end), end < held.len(), mut out)
+        from = end + 1
+    }
+}
+
+/// One line, after what is still open from the lines before it. A line that is secret as a whole leaves nothing,
+/// not even its end: the mark stands where the secret began.
+priv fn one_line(mut r: Redactor, line: [u8], ended: bool, mut out: std.bytes.Bytes) {
+    let from: u64 = 0
+    if r.block is .Some(column) {
+        let text = lead(line)
+        if text >= line.len() || is_space(line[text]) || text > column { return }
+        r.block = .None
+    }
+    if r.pem {
+        if pem_edge(line, 0, "END ") is .Some(edge) {
+            r.pem = false
+            from = edge.to
+            if skip_blanks(line, from) == line.len() { return }
+        } else if leaves_pem(line) { r.pem = false } else { return }
+    }
+    if r.quote is .Some(q) {
+        let .Some(close) = find_close(line, from, q) else { return }
+        r.quote = .None
+        from = close + quote_len(q)
+        if from >= line.len() { return }
+        // What sticks to the closing quote is still the value.
+        if !ends_value(line, from) { from = value_run(line, from) }
+    }
+    show_line(mut r, line[from..], ended, mut out)
+}
+
+priv fn show_line(mut r: Redactor, line: [u8], ended: bool, mut out: std.bytes.Bytes) {
+    let end = if line.len() > 0 && line[line.len() - 1] == '\r' { line.len() - 1 } else { line.len() }
+    r.named = std.num.max(r.named, 1) - 1
+    let a = hide_pem(mut r, line[0..end])
+    let b = hide_urls(a)
+    let c = hide_tokens(b)
+    hide_values(mut r, c, mut out)
+    out.push_bytes(line[end..])
+    if ended { out.push_byte('\n') }
+}
+
+// ---- PEM
+
+@derive(Copy)
+priv struct Edge { at: u64, to: u64 }
+
+/// The next `-----BEGIN ... PRIVATE KEY-----` or `-----END ... PRIVATE KEY-----`, by `word`. One side may have lost its
+/// dashes. PGP writes `PRIVATE KEY BLOCK`.
+priv fn pem_edge(s: [u8], from: u64, word: str) -> Option<Edge> {
+    let i = from
+    while i < s.len() {
+        let key = std.bytes.find(s, i, s.len(), "PRIVATE KEY")
+        if key == s.len() { return .None }
+        i = key + 11
+        let to = if has_at(s, i, " BLOCK") { i + 6 } else { i }
+        let dashes = to
+        while dashes < s.len() && s[dashes] == '-' { dashes += 1 }
+        let back = key
+        while back > from && key - back < 48 && (std.text.is_ascii_upper(s[back - 1]) || std.text.is_ascii_digit(s[back - 1]) || s[back - 1] == ' ') { back -= 1 }
+        // The word itself, looked for from the right, so that `END` of another block does not count.
+        let at = key
+        while at > back && !has_at(s, at, word) { at -= 1 }
+        if !has_at(s, at, word) { continue }
+        let start = at
+        while start > from && s[start - 1] == '-' { start -= 1 }
+        if start < at || dashes > to { return .Some(Edge { at: start, to: dashes }) }
+    }
+    .None
+}
+
+priv fn hide_pem(mut r: Redactor, s: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let from: u64 = 0
+    while pem_edge(s, from, "BEGIN ") is .Some(open) {
+        out.push_bytes(s[from..open.at])
+        out.push_str(MARK)
+        let close = pem_edge(s, open.to, "END ")
+        if close is .Some(edge) { from = edge.to } else { r.pem = true; from = s.len() }
+    }
+    out.push_bytes(s[from..])
+    out.into_vec()
+}
+
+/// Whether a line is one run of base64, apart from indentation, diff signs, quotes, commas and a written `\n`.
+priv fn base64_only(s: [u8]) -> bool {
+    let from = lead(s)
+    // A line of `+` and `/` alone is base64 too.
+    if from >= s.len() { return false }
+    while from < s.len() && is_quote(s[from]) { from += 1 }
+    let to = s.len()
+    loop {
+        if to >= from + 2 && s[to - 2] == '\\' && (s[to - 1] == 'n' || s[to - 1] == 'r') { to -= 2; continue }
+        if to > from && (is_space(s[to - 1]) || is_quote(s[to - 1]) || s[to - 1] == ',' || s[to - 1] == ';' || s[to - 1] == '\\') { to -= 1; continue }
+        break
+    }
+    if to <= from { return false }
+    for b in s[from..to] { if !is_base64(b) { return false } }
+    !holds_assignment(s[from..to])
+}
+
+/// Whether a line inside an unfinished key can no longer belong to it. This needs a character that neither
+/// base64 nor the usual line decoration has, no long run of base64, and a last word that is not base64.
+priv fn leaves_pem(s: [u8]) -> bool {
+    if s.len() == 0 || base64_only(s) { return false }
+    let foreign = false
+    let run: u64 = 0
+    let longest: u64 = 0
+    for i in 0..s.len() {
+        let b = s[i]
+        if is_base64(b) { run += 1; longest = std.num.max(longest, run) } else { run = 0 }
+        if b == '_' || b == '(' || b == ')' || b == '{' || b == '}' || b == '[' || b == ']' || b == ';' || b == '@' || b == '#' || b == '$'
+            || b == '%' || b == '&' || b == '*' || b == '!' || b == '?' || b == '<' || b == '^' || b == '~' || b == '`' { foreign = true }
+        if b == '=' && i > 0 && std.text.is_ascii_alnum(s[i - 1]) && i + 1 < s.len() && std.text.is_ascii_alnum(s[i + 1]) { foreign = true }
+    }
+    if !foreign || longest >= 24 { return false }
+    let to = s.len()
+    while to > 0 && (is_space(s[to - 1]) || is_quote(s[to - 1]) || s[to - 1] == ',') { to -= 1 }
+    let at = to
+    while at > 0 && is_base64(s[at - 1]) { at -= 1 }
+    let whole = at == 0 || is_blank(s[at - 1])
+    !(whole && to > at && (to - at) % 4 == 0 && !holds_assignment(s[at..to]))
+}
+
+/// `PORT=5432` is not base64: padding stands at the end only. PGP begins its checksum line with `=`.
+priv fn holds_assignment(s: [u8]) -> bool {
+    let i: u64 = 2
+    while i < s.len() { if s[i - 1] == '=' && s[i] != '=' { return true }; i += 1 }
+    false
+}
+
+// ---- URLs
+
+/// Replaces the password in every `scheme://user:password@host`. The password reaches to the last `@` before a
+/// space or a closing quote, so `@`, `:`, `/`, `?`, `#` and `)` in it do not end it early.
+priv fn hide_urls(s: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let from: u64 = 0
+    let i: u64 = 0
+    let run_end: u64 = 0
+    let last_at: Option<u64> = .None
+    // Past the last `@` of the whole line, found once, so that many URLs do not each search the line.
+    let line_at = s.len()
+    while line_at > 0 && s[line_at - 1] != '@' { line_at -= 1 }
+    loop {
+        let colon = std.bytes.find(s, i, s.len(), "://")
+        if colon == s.len() { break }
+        let start = colon + 3
+        i = start
+        if colon == 0 || !std.text.is_ascii_alnum(s[colon - 1]) { continue }
+        if start >= run_end {
+            run_end = start
+            last_at = .None
+            while run_end < s.len() && !is_space(s[run_end]) && !(is_quote(s[run_end]) && ends_value(s, run_end + 1)) && s[run_end] != '<' {
+                if s[run_end] == '@' { last_at = .Some(run_end) }
+                run_end += 1
+            }
+        }
+        let name = colon
+        while name > 0 && (std.text.is_ascii_alnum(s[name - 1]) || s[name - 1] == '+' || s[name - 1] == '.' || s[name - 1] == '-') { name -= 1 }
+        let web = has_at(s, name, "http") || has_at(s, name, "ws")
+        let at: u64 = if last_at is .Some(a) && a >= start { a } else { s.len() }
+        let secret = url_password(s, start, run_end, at, line_at, web, has_at(s, name, "file"))
+        let .Some(hit) = secret else { continue }
+        out.push_bytes(s[from..hit.at])
+        out.push_str(MARK)
+        from = hit.to
+        i = std.num.max(i, hit.to)
+    }
+    out.push_bytes(s[from..])
+    out.into_vec()
+}
+
+/// `a:1,b:2,c`
+priv fn is_host_list(s: [u8]) -> bool {
+    let commas: u64 = 0
+    let port = false
+    for b in s {
+        if b == ',' { commas += 1; port = false }
+        else if b == ':' { if port { return false }; port = true }
+        else if port && !std.text.is_ascii_digit(b) { return false }
+    }
+    commas > 0
+}
+
+/// The password in the URL whose authority begins at `start`, if it has one. `at` is its last `@`, or the length of `s`;
+/// no `@` stands at `line_at` or behind it.
+priv fn url_password(s: [u8], start: u64, end: u64, at: u64, line_at: u64, web: bool, file: bool) -> Option<Edge> {
+    // The first `:`, `@` and `/` (or `?`, `#`) as far as they decide.
+    let i = start
+    let colon: Option<u64> = .None
+    while i < end && s[i] != '@' && s[i] != '/' && s[i] != '?' && s[i] != '#' {
+        if s[i] == ':' && colon is .None && s[start] != '[' { colon = .Some(i) }
+        i += 1
+    }
+    let user_ends = i < end && s[i] == '@'
+    let .Some(c) = colon else {
+        if !user_ends { return .None }
+        // `user@server:password@host`, as Azure databases have it.
+        let later = std.bytes.find_byte(s, i, at, ':')
+        if later < at { return .Some(Edge { at: later + 1, to: at }) }
+        // A token in place of a user name. `ssh://git@host` has no secret.
+        if !web { return .None }
+        for b in s[start..i] { if !(is_word(b) || b == '.' || b == '%' || b == '~' || b == '+' || b == '=') { return .None } }
+        return .Some(Edge { at: start, to: i })
+    }
+    if user_ends { return .Some(Edge { at: c + 1, to: at }) }
+    // `host:8080/@scope/x` or a password with a `/` in it.
+    let port = true
+    for b in s[c + 1..i] { if !std.text.is_ascii_digit(b) && b != ',' { port = false } }
+    if file || (port && (web || at == s.len())) { return .None }
+    if at < s.len() { return .Some(Edge { at: c + 1, to: at }) }
+    // No `@` before the space: a password with a space in it, or a URL that was cut off.
+    if is_host_list(s[start..i]) { return .None }
+    let next = if end < line_at { std.bytes.find_byte(s, end, s.len(), '@') } else { s.len() }
+    .Some(Edge { at: c + 1, to: if next < s.len() { next } else { end } })
+}
+
+// ---- Tokens
+
+/// A known beginning, the least number of characters behind it, and whether they must look random.
+priv struct Shape { head: str, least: u64, random: bool }
+
+const SHAPES: [Shape; 26] = [
+    Shape { head: "ghp_", least: 8, random: false }, Shape { head: "gho_", least: 8, random: false },
+    Shape { head: "ghu_", least: 8, random: false }, Shape { head: "ghs_", least: 8, random: false },
+    Shape { head: "ghr_", least: 8, random: false }, Shape { head: "github_pat_", least: 8, random: false },
+    Shape { head: "glpat-", least: 12, random: false }, Shape { head: "sk-", least: 16, random: true },
+    Shape { head: "sk_live_", least: 8, random: false }, Shape { head: "sk_test_", least: 8, random: false },
+    Shape { head: "rk_live_", least: 8, random: false }, Shape { head: "rk_test_", least: 8, random: false },
+    Shape { head: "whsec_", least: 12, random: false }, Shape { head: "xoxb-", least: 8, random: false },
+    Shape { head: "xoxp-", least: 8, random: false }, Shape { head: "xoxa-", least: 8, random: false },
+    Shape { head: "xoxr-", least: 8, random: false }, Shape { head: "xoxs-", least: 8, random: false },
+    Shape { head: "xoxe-", least: 8, random: false }, Shape { head: "xoxe.", least: 8, random: false },
+    Shape { head: "xapp-", least: 8, random: false }, Shape { head: "AIza", least: 20, random: false },
+    Shape { head: "npm_", least: 30, random: true }, Shape { head: "hf_", least: 24, random: true },
+    Shape { head: "pypi-", least: 24, random: true }, Shape { head: "eyJ", least: 16, random: true },
+]
+/// What follows `Bearer` in a sentence about bearer tokens.
+const BEARER_PROSE: [str; 14] = [
+    "token", "tokens", "auth", "authentication", "authorization", "scheme", "schemes", "header", "headers", "format",
+    "credentials", "realm", "is", "of",
+]
+
+/// Past the characters of a token. A dot counts only between two of them.
+priv fn token_run(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (is_word(s[i]) || (s[i] == '.' && i > from && i + 1 < s.len() && is_word(s[i + 1]))) { i += 1 }
+    i
+}
+
+/// Whether text is unlikely to be plain words with hyphens, such as the class name `sk-button-primary-large`.
+priv fn looks_random(s: [u8]) -> bool {
+    let joined = true
+    for b in s {
+        if std.text.is_ascii_digit(b) || std.text.is_ascii_upper(b) { return true }
+        if b == '-' || b == '_' || b == '.' { joined = false }
+    }
+    joined
+}
+
+/// Where the token that begins at `i` ends, if one does.
+priv fn token_at(s: [u8], i: u64) -> Option<Edge> {
+    let b = s[i]
+    if b == 'A' && (has_at(s, i, "AKIA") || has_at(s, i, "ASIA")) {
+        let end = i
+        while end < s.len() && (std.text.is_ascii_upper(s[end]) || std.text.is_ascii_digit(s[end])) { end += 1 }
+        return if end - i >= 20 { .Some(Edge { at: i, to: end }) } else { .None }
+    }
+    if (b == 'b' || b == 'B') && i + 7 < s.len() && same_word(s[i..i + 6], "bearer") && is_blank(s[i + 6]) {
+        let from = skip_blanks(s, i + 6)
+        let end = from
+        while end < s.len() && (is_word(s[end]) || s[end] == '.' || s[end] == '~' || s[end] == '+' || s[end] == '/' || s[end] == '=') { end += 1 }
+        let word = from
+        while word < end && std.text.is_ascii_alpha(s[word]) { word += 1 }
+        let dot = end > from && s[end - 1] == '.'
+        if word == end || s[word] == '=' || (dot && word + 1 == end) {
+            for prose in BEARER_PROSE { if same_word(s[from..word], prose) { return .None } }
+        }
+        return if end > from { .Some(Edge { at: from, to: end }) } else { .None }
+    }
+    for shape in SHAPES {
+        if b != shape.head.byte(0) || !has_at(s, i, shape.head) { continue }
+        let from = i + shape.head.len()
+        let end = token_run(s, from)
+        if end - from >= shape.least && (!shape.random || looks_random(s[from..end])) { return .Some(Edge { at: i, to: end }) }
+    }
+    .None
+}
+
+priv fn hide_tokens(s: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        // A token begins where a word does. `\n` written out in JSON also ends a word.
+        let fresh = i == 0 || !std.text.is_ascii_alnum(s[i - 1]) || (i > 1 && s[i - 2] == '\\')
+        if fresh && token_at(s, i) is .Some(hit) {
+            out.push_bytes(s[from..hit.at])
+            out.push_str(MARK)
+            from = hit.to
+            i = hit.to
+            continue
+        }
+        i += 1
+    }
+    out.push_bytes(s[from..])
+    out.into_vec()
+}
+
+// ---- Values under a secret name
+
+/// How a value is tied to its key, which decides where a value without quotes ends.
+@derive(Copy, Eq)
+priv enum Tie {
+    /// `KEY=value` on a line of its own, `key: value` in YAML: the rest of the line.
+    Whole,
+    /// `... key=value ...` inside a line.
+    Inside,
+    /// `--key value`: up to the next space.
+    Flag,
+    /// `?key=value&...`
+    Query,
+    /// `<key>value</key>`
+    Element,
+    /// `"key": value`
+    Json,
+}
+
+@derive(Copy)
+priv struct Bond { tie: Tie, colon: bool, value: u64 }
+
+/// Whether the key at `start..end` has a value on this line, and where it begins. `column` is `lead(s)`.
+priv fn bond(s: [u8], column: u64, start: u64, end: u64) -> Option<Bond> {
+    let before: u8 = if start > 0 { s[start - 1] } else { 0 }
+    if before == '<' && end + 1 < s.len() && s[end] == '>' { return .Some(Bond { tie: .Element, colon: false, value: end + 1 }) }
+    let i = skip_colour(s, end)
+    let quoted = false
+    let steps: u64 = 0
+    while i < s.len() && steps < 8 && (is_quote(s[i]) || s[i] == '\\' || s[i] == ']' || (s[i] == '?' && i + 1 < s.len() && s[i + 1] == ':')) {
+        if is_quote(s[i]) { quoted = true }
+        i += 1
+        steps += 1
+    }
+    i = skip_colour(s, i)
+    let op = skip_colour(s, skip_blanks(s, i))
+    let flag = has_at(s, start, "--") || (has_at(s, start, "-") && (start == 0 || is_blank(before)))
+    if op >= s.len() { return .None }
+    let b = s[op]
+    let next: u8 = if op + 1 < s.len() { s[op + 1] } else { 0 }
+    let past = op
+    if b == ':' && next != ':' && !has_at(s, op, "://") { past = if next == '=' { op + 2 } else { op + 1 } }
+    else if b == '=' || ((b == '!' || b == '+' || b == '?') && next == '=') {
+        past = op + 1
+        while past < s.len() && past < op + 3 && (s[past] == '=' || s[past] == '>') { past += 1 }
+    }
+    if past == op {
+        if !flag || op == end || quoted || b == '-' { return .None }
+        return .Some(Bond { tie: .Flag, colon: false, value: op })
+    }
+    let value = skip_blanks(s, skip_colour(s, skip_blanks(s, past)))
+    if value >= s.len() { return .None }
+    let colon = b == ':' && past == op + 1
+    let tie: Tie = if before == '?' || before == '&' { .Query }
+        else if has_at(s, start, "--") && !colon { .Flag }
+        else if quoted && colon { .Json }
+        else if on_own_line(s, column, start) { .Whole }
+        else { .Inside }
+    .Some(Bond { tie, colon, value })
+}
+
+const DECLARATIONS: [str; 6] = ["export", "set", "setx", "env", "arg", "declare"]
+
+/// Whether nothing but indentation or a shell or Dockerfile keyword stands before the key.
+priv fn on_own_line(s: [u8], column: u64, start: u64) -> bool {
+    let i = column
+    if i >= start { return true }
+    let to = i
+    // No declaration is longer than 8 letters.
+    while to < start && to < i + 9 && std.text.is_ascii_alpha(s[to]) { to += 1 }
+    if skip_blanks(s, to) != start { return false }
+    for word in DECLARATIONS { if same_word(s[i..to], word) { return true } }
+    false
+}
+
+priv fn quote_len(q: Quote) -> u64 { if q.triple { 3 } else { q.escapes + 1 } }
+
+/// The quote that opens at `at`, also when it is written `\"` inside another string.
+priv fn quote_at(s: [u8], at: u64) -> Option<Quote> {
+    let i = at
+    while i < s.len() && s[i] == '\\' { i += 1 }
+    if i >= s.len() || !is_quote(s[i]) { return .None }
+    let ch = s[i]
+    let triple = i == at && i + 2 < s.len() && s[i + 1] == ch && s[i + 2] == ch
+    .Some(Quote { ch, escapes: i - at, triple })
+}
+
+/// Where the closing quote begins, its backslashes included.
+priv fn find_close(s: [u8], from: u64, q: Quote) -> Option<u64> {
+    let i = from
+    let slashes: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' { slashes += 1; i += 1; continue }
+        if s[i] == q.ch {
+            if q.triple {
+                if i + 2 < s.len() && s[i + 1] == q.ch && s[i + 2] == q.ch { return .Some(i) }
+            } else if q.escapes == 0 {
+                if slashes % 2 == 0 { return .Some(i) }
+            } else if slashes <= q.escapes { return .Some(i - slashes) }
+        }
+        slashes = 0
+        i += 1
+    }
+    .None
+}
+
+/// Past the characters that stick to a value.
+priv fn value_run(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && !is_space(s[i]) { i += 1 }
+    i
+}
+
+const EMPTY_WORDS: [str; 9] = ["null", "none", "nil", "undefined", "true", "false", "yes", "no", "~"]
+const TYPE_WORDS: [str; 13] = ["str", "string", "bytes", "int", "integer", "number", "bool", "boolean", "text", "varchar", "u64", "any", "object"]
+
+/// Whether a value holds nothing to hide: empty, already redacted, `null`, a type name, or only a reference such as
+/// `${DB_PASSWORD}` or `${{ secrets.TOKEN }}`. `${DB_PASSWORD:-abc}` has a default in it and is hidden.
+priv fn is_harmless(v: [u8], colon: bool) -> bool {
+    if v.len() == 0 || std.bytes.eq(v, MARK) { return true }
+    for word in EMPTY_WORDS { if same_word(v, word) { return true } }
+    if colon { for word in TYPE_WORDS { if same_word(v, word) { return true } } }
+    if v.len() < 4 || !has_at(v, 0, "$${") || v[v.len() - 1] != '}' { return false }
+    let from: u64 = 2
+    let to = v.len() - 1
+    if v[from] == '{' && to > from + 1 && v[to - 1] == '}' { from += 1; to -= 1 }
+    for b in v[from..to] { if !(is_word(b) || b == '.' || b == ' ') { return false } }
+    true
+}
+
+/// The end of the harmless value at `from`, if one stands there on its own.
+priv fn harmless_end(s: [u8], from: u64, tie: Tie, colon: bool) -> Option<u64> {
+    let end = from
+    if has_at(s, from, MARK) { end = from + MARK.len() }
+    else if has_at(s, from, "$${") { end += 2; while end < s.len() && (is_word(s[end]) || s[end] == '.' || s[end] == ' ' || s[end] == '{') { end += 1 }; while end < s.len() && s[end] == '}' { end += 1 } }
+    else { while end < s.len() && (std.text.is_ascii_alnum(s[end]) || s[end] == '~') { end += 1 } }
+    if end == from || !is_harmless(s[from..end], colon) { return .None }
+    let next = skip_blanks(s, end)
+    if next == s.len() { return .Some(end) }
+    let reference = s[from] == '$' && tie is .Inside
+    let split = (tie is .Flag || reference) && next > end || tie is .Query && s[end] == '&' || tie is .Element && s[end] == '<'
+    let list = s[next] == ',' || s[next] == ';' || s[next] == ')' || s[next] == ']' || s[next] == '}' || s[next] == '"' || s[next] == '\''
+    // In `KEY=none,x` the comma belongs to the value.
+    if split || (list && !(tie is .Whole && !colon)) { .Some(end) } else { .None }
+}
+
+/// Whether `word=` stands at `from`.
+priv fn next_pair(s: [u8], from: u64) -> bool {
+    let i = from
+    while i < s.len() && (is_word(s[i]) || s[i] == '.') { i += 1 }
+    i > from && i < s.len() && s[i] == '='
+}
+
+/// The end of a value without quotes.
+priv fn bare_end(s: [u8], from: u64, tie: Tie, enclosing: u8) -> u64 {
+    if tie is .Whole { return s.len() }
+    let i = from
+    let slashes: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if tie is .Element && b == '<' { return i }
+        if tie is .Query && (b == '&' || b == '#') { return i }
+        if is_blank(b) && (tie is .Flag | .Query || (tie is .Inside && next_pair(s, skip_blanks(s, i)))) { return i }
+        let closes = if enclosing != 0 { b == enclosing } else { is_quote(b) }
+        if closes && slashes % 2 == 0 && ends_value(s, i + 1) { return i }
+        slashes = if b == '\\' { slashes + 1 } else { 0 }
+        i += 1
+    }
+    i
+}
+
+/// Past the `]` that closes the list at `from`, or the end of the line.
+priv fn list_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    let depth: u64 = 0
+    while i < s.len() {
+        if quote_at(s, i) is .Some(q) {
+            let .Some(close) = find_close(s, i + quote_len(q), q) else { return s.len() }
+            i = close + quote_len(q)
+            continue
+        }
+        if s[i] == '\\' { while i < s.len() && s[i] == '\\' { i += 1 }; continue }
+        if s[i] == '[' { depth += 1 }
+        if s[i] == ']' { depth -= 1; if depth == 0 { return i + 1 } }
+        i += 1
+    }
+    i
+}
+
+/// Past the number at `from` when it is a whole JSON value.
+priv fn number_end(s: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() && (std.text.is_ascii_digit(s[i]) || s[i] == '-' || s[i] == '.' || s[i] == 'e' || s[i] == 'E') { i += 1 }
+    let next = skip_blanks(s, i)
+    if i > from && next < s.len() && (s[next] == ',' || s[next] == '}' || s[next] == ']') { .Some(i) } else { .None }
+}
+
+/// Whether a YAML value is only the head of a block: `|`, `>-`, `|2+ # note`.
+priv fn opens_block(s: [u8], from: u64) -> bool {
+    if s[from] != '|' && s[from] != '>' { return false }
+    let i = from + 1
+    while i < s.len() && (s[i] == '+' || s[i] == '-' || std.text.is_ascii_digit(s[i])) { i += 1 }
+    let rest = skip_blanks(s, i)
+    rest == s.len() || (rest > i && s[rest] == '#')
+}
+
+/// Which quotes are open at `at`, when each one before it opens or closes a string.
+@derive(Copy)
+priv struct Quotes { at: u64, double: bool, single: bool, back: bool }
+
+/// Goes on to `to`. It never goes back, so a line with many keys is read once.
+priv fn Quotes.advance(mut q: Quotes, s: [u8], to: u64) {
+    while q.at < to {
+        let b = s[q.at]
+        if q.at == 0 || s[q.at - 1] != '\\' {
+            if b == '"' { q.double = !q.double }
+            if b == '\'' { q.single = !q.single }
+            if b == '`' { q.back = !q.back }
+        }
+        q.at += 1
+    }
+}
+
+/// Whether the quote at `at` ends the string that the key stands in, as in `print("token:")`.
+priv fn Quotes.closes(q: Quotes, s: [u8], at: u64) -> bool {
+    let open = (s[at] == '"' && q.double) || (s[at] == '\'' && q.single) || (s[at] == '`' && q.back)
+    open && ends_value(s, at + 1)
+}
+
+/// Hides the value at `b.value` and answers where to go on. Copies everything from `from` to there into `out`.
+priv fn hide_value(mut r: Redactor, s: [u8], from: u64, start: u64, class: KeyClass, b: Bond, open: Quotes, mut out: std.bytes.Bytes) -> u64 {
+    let v = b.value
+    out.push_bytes(s[from..v])
+    if !(b.tie is .Json) && open.closes(s, v) { return v }
+    if harmless_end(s, v, b.tie, b.colon) is .Some(end) { out.push_bytes(s[v..end]); return end }
+    // A map: its own keys are looked at one by one.
+    if b.colon && s[v] == '{' { return v }
+    if b.colon && opens_block(s, v) { r.block = .Some(start); out.push_str(MARK); return s.len() }
+    if quote_at(s, v) is .Some(q) {
+        let inner = v + quote_len(q)
+        let closed = find_close(s, inner, q)
+        let .Some(close) = closed else {
+            r.quote = .Some(q)
+            // Without the quote: its other half goes too, and a second pass would look for it.
+            out.push_str(MARK)
+            return s.len()
+        }
+        let end = close + quote_len(q)
+        if ends_value(s, end) {
+            let more = skip_blanks(s, end)
+            // `"abc" + "def"`: the rest is part of the value.
+            let joined = more < s.len() && s[more] == '+'
+            if !joined && is_harmless(s[inner..close], b.colon) { out.push_bytes(s[v..end]); return end }
+            out.push_bytes(s[v..inner])
+            out.push_str(MARK)
+            out.push_bytes(s[close..end])
+            return if joined { s.len() } else { end }
+        }
+        // `"ab"cd` and `'it'\''s'`: one word for a shell.
+        out.push_str(MARK)
+        return bare_end(s, end, if b.tie is .Whole { .Whole } else { .Inside }, 0)
+    }
+    let around: u8 = if start > 0 && is_quote(s[start - 1]) && !(b.tie is .Json) { s[start - 1] } else { 0 }
+    let end = if class is .Header { if around != 0 { bare_end(s, v, .Json, around) } else { s.len() } }
+        else if b.tie is .Json && number_end(s, v) is .Some(n) { n }
+        else if b.colon && s[v] == '[' { list_end(s, v) }
+        else { bare_end(s, v, b.tie, around) }
+    // `<token></token>` and `?token=&x=1` have no value.
+    if end > v { out.push_str(MARK) }
+    end
+}
+
+/// `PWD=/some/folder` is where a shell stands. `pass: 12` and `--- PASS: TestLogin` are test reports.
+priv fn is_lookalike(name: [u8], before: [u8], value: [u8]) -> bool {
+    if std.bytes.eq(name, "PWD") { return value[0] == '/' }
+    if std.bytes.eq(name, "PASS") && before.len() >= 4 && has_at(before, before.len() - 4, "--- ") { return true }
+    if same_word(name, "pass") {
+        let i: u64 = 0
+        while i < value.len() && std.text.is_ascii_digit(value[i]) { i += 1 }
+        return i > 0 && (i == value.len() || is_space(value[i]) || value[i] == ',')
+    }
+    false
+}
+
+/// Whether the value at `from` is itself the name of a secret.
+priv fn names_secret(s: [u8], from: u64) -> bool {
+    let i = from
+    while i < s.len() && (is_quote(s[i]) || s[i] == '\\') { i += 1 }
+    let end = i
+    while end < s.len() && is_word(s[end]) { end += 1 }
+    classify(s[i..end]) != KeyClass.Plain
+}
+
+priv fn hide_values(mut r: Redactor, s: [u8], mut out: std.bytes.Bytes) {
+    let column = lead(s)
+    let open = Quotes { at: 0, double: false, single: false, back: false }
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_word(s[i]) { i += 1; continue }
+        let start = i
+        while i < s.len() && is_word(s[i]) { i += 1 }
+        let .Some(b) = bond(s, column, start, i) else { continue }
+        let bare = start
+        while bare < i && s[bare] == '-' { bare += 1 }
+        let name = s[bare..i]
+        let class = classify(name)
+        // `name: DB_PASSWORD` and then `value: abc`, as Kubernetes, Docker and XML settings write it.
+        if same_word(name, "value") && r.named > 0 { class = .Secret; r.named = 0 }
+        if same_word(name, "name") || same_word(name, "key") { r.named = if names_secret(s, b.value) { 4 } else { 0 } }
+        if class is .Plain && b.tie is .Query && (std.bytes.eq(name, "sig") || std.bytes.eq(name, "signature") || std.bytes.eq(name, "key")) { class = .Secret }
+        if class is .Plain || is_lookalike(name, s[..start], s[b.value..]) { continue }
+        open.advance(s, start)
+        from = hide_value(mut r, s, from, start, class, b, open, mut out)
+        i = std.num.max(i, from)
+    }
+    out.push_bytes(s[from..])
+}
