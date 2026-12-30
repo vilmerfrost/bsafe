@@ -24,10 +24,17 @@ A library that other Blood tools link. Its public API is in [README.md](README.m
 - A redaction rule needs a test for what it hides, one for what it must leave, and it must change nothing on a second pass.
   `expect` in `src/bsafe_tests.blood` checks the last one, and every cut between two chunks.
 
+- **One fence, two doors.** `check_path` and `CompiledFence` share `decide` in `src/fence.blood`. Extra patterns run before the
+  built-in names, and their reason stays `matches an extra deny pattern`: callers read it.
+- `src/fence_tests.blood` ends with the fence of 0.1.0, unchanged. A faster fence has to agree with it on every verdict and
+  reason. When a rule changes on purpose, change it in both places and say so in the commit.
+- A new suffix for a table in `src/fence.blood` has one dot, its first byte, or `secret_name` does not find it.
+
 ## Before you commit
 
 ```sh
 blood check && blood lint && blood test
 blood test --seeds 3000 -k "redact: no part"
+blood test --seeds 1000 -k "fence parity"
 bsynth scan --repo . --json
 ```

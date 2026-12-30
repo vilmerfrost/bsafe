@@ -81,94 +81,300 @@ priv fn segments(path: str) -> Vec<str> {
     [part.clone() for part in path.replace("\\", "/").split("/") if part.len() > 0 && part != "."]
 }
 
-priv fn has_nul(path: str) -> bool {
-    for b in std.bytes.of_str(path) { if b == 0 { return true } }
+/// Where a segment stands in a path: `path[from..to]`.
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+/// The first segment that starts at `start` or later. `all` also gives empty segments and `.`: a folded path keeps
+/// them, because a name of invisible characters only is still a name.
+priv fn segment_from(path: [u8], start: u64, all: bool) -> Option<Span> {
+    let from = start
+    while from <= path.len() {
+        let to = from
+        while to < path.len() && path[to] != '/' && path[to] != '\\' { to += 1 }
+        if all || !(to == from || (to == from + 1 && path[from] == '.')) { return .Some(Span { from, to }) }
+        from = to + 1
+    }
+    .None
+}
+
+/// What one look at the bytes of a path says, one bit each.
+const NUL: u8 = 1
+const UPPER: u8 = 2
+/// `\`, `..` or a byte outside ASCII: the path needs more than lower case. Two dots inside a name count too, which costs
+/// time but changes no answer.
+const HARD: u8 = 4
+const DOT: u8 = 8
+
+priv fn classes() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    out[0] = NUL
+    for b in 'A'..='Z' { out[b] = UPPER }
+    for i in 128u64..256 { out[i] = HARD }
+    out[92] = HARD
+    out[46] = DOT
+    out
+}
+
+const CLASSES: [u8; 256] = classes()
+
+priv fn shape_of(path: [u8]) -> u8 {
+    let seen: u8 = 0
+    let before: u8 = 0
+    for b in path {
+        let class = CLASSES[b.to_u64()]
+        // Two dots in a row move the bit of `DOT` to `HARD`.
+        seen |= class | ((class & before & DOT) >> 1)
+        before = class
+    }
+    seen
+}
+
+/// Whether two paths have the same segments, case included.
+priv fn same_path(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        let x = segment_from(a, i, false)
+        let y = segment_from(b, j, false)
+        let .Some(p) = x else { return y is .None }
+        let .Some(q) = y else { return false }
+        if a[p.from..p.to] != b[q.from..q.to] { return false }
+        i = p.to + 1
+        j = q.to + 1
+    }
+}
+
+/// One bit for a name, from its length and two of its bytes.
+priv fn mark(name: str) -> u64 {
+    let n = name.len()
+    if n < 2 { return 1 }
+    1u64 << ((n * 11 + name.byte(1).to_u64() * 5 + name.byte(n - 1).to_u64()) & 63)
+}
+
+priv fn marks(list: [str]) -> u64 {
+    let all: u64 = 0
+    for entry in list { all |= mark(entry) }
+    all
+}
+
+const KEY_MARKS: u64 = marks(KEY_SUFFIXES)
+const FILE_MARKS: u64 = marks(SECRET_FILES)
+const CREDENTIAL_MARKS: u64 = marks(CREDENTIAL_SUFFIXES)
+const COPY_MARKS: u64 = marks(COPY_SUFFIXES)
+
+/// Whether `name` stands in `list`. `known` holds the marks of the list and spares most names the comparisons.
+priv fn one_of(name: str, bit: u64, list: [str], known: u64) -> bool {
+    if bit & known == 0 { return false }
+    for entry in list { if name == entry { return true } }
     false
 }
 
-/// Why a folded name is secret, if it is.
-priv fn secret_name(name: str, leaf: bool) -> Option<str> {
-    if name == ".env" || name == ".envrc" || name.ends_with(".env") { return .Some("environment file") }
-    for start in [".env.", ".env-", ".env_"] { if name.starts_with(start) { return .Some("environment file") } }
-    for end in KEY_SUFFIXES { if name.ends_with(end) { return .Some("private key or certificate bundle") } }
-    for base in SSH_KEYS {
-        if !name.starts_with(base) || name.ends_with(".pub") { continue }
-        if name.len() == base.len() { return .Some("SSH private key") }
-        let next = name.byte(base.len())
-        if next == '.' || next == '_' || next == '-' { return .Some("SSH private key") }
+/// Where the last dot and the first colon of a name stand, or its length.
+@derive(Copy)
+priv struct Marks { dot: u64, colon: u64 }
+
+priv fn look(name: [u8]) -> Marks {
+    let out = Marks { dot: name.len(), colon: name.len() }
+    for i in 0..name.len() {
+        if name[i] == '.' { out.dot = i }
+        if name[i] == ':' && out.colon == name.len() { out.colon = i }
     }
-    if name.ends_with(".secret") || name.ends_with(".secrets") { return .Some("secrets file") }
-    if name == "terraform.tfstate" || name.starts_with("terraform.tfstate.") ||
-       name.ends_with(".tfvars") || name.ends_with(".tfvars.json") { return .Some("Terraform state or variables") }
-    for file in SECRET_FILES { if name == file { return .Some("credential file") } }
+    out
+}
+
+/// Why a folded name is secret, if it is. `dot` is where its last dot stands. Every suffix in the tables has one dot,
+/// its first byte, so it can only be the extension.
+priv fn secret_name(name: str, dot: u64, leaf: bool) -> Option<str> {
+    if name.len() == 0 { return .None }
+    let first = name.byte(0)
+    if first == '.' {
+        if name == ".envrc" { return .Some("environment file") }
+        for start in [".env.", ".env-", ".env_"] { if name.starts_with(start) { return .Some("environment file") } }
+    }
+    let dotted = dot < name.len()
+    let ext = name[dot..name.len()]
+    let bit = mark(ext)
+    if dotted {
+        if ext == ".env" { return .Some("environment file") }
+        if one_of(ext, bit, KEY_SUFFIXES, KEY_MARKS) { return .Some("private key or certificate bundle") }
+    }
+    if first == 'i' && ext != ".pub" {
+        for base in SSH_KEYS {
+            if !name.starts_with(base) { continue }
+            if name.len() == base.len() { return .Some("SSH private key") }
+            let next = name.byte(base.len())
+            if next == '.' || next == '_' || next == '-' { return .Some("SSH private key") }
+        }
+    }
+    if dotted {
+        if ext == ".secret" || ext == ".secrets" { return .Some("secrets file") }
+        if ext == ".tfvars" || (first == 't' && (name == "terraform.tfstate" || name.starts_with("terraform.tfstate."))) ||
+           (ext == ".json" && name.ends_with(".tfvars.json")) { return .Some("Terraform state or variables") }
+    }
+    if one_of(name, mark(name), SECRET_FILES, FILE_MARKS) { return .Some("credential file") }
     if !leaf { return .None }
     if name == "credentials" { return .Some("credential file") }
-    if name.contains("credentials") {
-        for end in CREDENTIAL_SUFFIXES { if name.ends_with(end) { return .Some("credential file") } }
-    }
-    if name.ends_with(".json") && (name.contains("service-account") || name.contains("service_account")) {
+    if !dotted { return .None }
+    if one_of(ext, bit, CREDENTIAL_SUFFIXES, CREDENTIAL_MARKS) && name.contains("credentials") { return .Some("credential file") }
+    if ext == ".json" && (name.contains("service-account") || name.contains("service_account")) {
         return .Some("service account key")
     }
     .None
 }
 
+/// Whether a name may be a copy or another spelling of a shorter one. `secret_spelling` settles it.
+priv fn may_shorten(name: str, dot: u64) -> bool {
+    if name.len() == 0 { return false }
+    let last = name.byte(name.len() - 1)
+    if last == '~' || last == '.' || last == ' ' || name.byte(0) == ' ' { return true }
+    dot < name.len() && mark(name[dot..name.len()]) & COPY_MARKS != 0
+}
+
 /// `secret_name` for a name and for what it is a copy of: `client.pem.bak`, `.env~`, and the spellings
 /// `client.pem.`, `client.pem ` and `client.pem::$DATA` that Windows opens as `client.pem`.
 priv fn secret_spelling(name: str, leaf: bool) -> Option<str> {
-    if secret_name(name, leaf) is .Some(why) { return .Some(why.clone()) }
-    let cut = name.find(":") ?? name.len()
-    if cut < name.len() {
-        let before = name[0..cut].clone()
-        if secret_spelling(before, leaf) is .Some(why) { return .Some(why.clone()) }
+    let seen = look(name)
+    if secret_name(name, seen.dot, leaf) is .Some(why) { return .Some(why.clone()) }
+    if seen.colon < name.len() {
+        if secret_spelling(name[0..seen.colon], leaf) is .Some(why) { return .Some(why.clone()) }
     }
-    let rest = name.clone()
+    if !may_shorten(name, seen.dot) { return .None }
+    let bytes: [u8] = name
+    let from: u64 = 0
+    let to = bytes.len()
     loop {
-        let shorter = std.text.trim_matches(rest, " ")
-        while shorter.ends_with(".") || shorter.ends_with(" ") { shorter = shorter[0..shorter.len() - 1].clone() }
-        for end in COPY_SUFFIXES { if shorter.ends_with(end) { shorter = shorter[0..shorter.len() - end.len()].clone() } }
-        if shorter.len() == rest.len() || shorter.len() == 0 { return .None }
-        if secret_name(shorter, leaf) is .Some(why) { return .Some(why.clone()) }
-        rest = shorter
+        let start = from
+        let end = to
+        while start < end && bytes[start] == ' ' { start += 1 }
+        while end > start && (bytes[end - 1] == '.' || bytes[end - 1] == ' ') { end -= 1 }
+        // In the order of the table, each suffix at most once a round.
+        for suffix in COPY_SUFFIXES { if name[start..end].ends_with(suffix) { end -= suffix.len() } }
+        if end - start == to - from || end == start { return .None }
+        let shorter = name[start..end]
+        if secret_name(shorter, look(shorter).dot, leaf) is .Some(why) { return .Some(why.clone()) }
+        from = start
+        to = end
     }
 }
 
 /// Whether the folder at `at` holds credentials whatever the names below it are.
-priv fn in_secret_folder(policy: FencePolicy, names: Vec<str>, at: u64) -> bool {
-    let name = names[at].clone()
-    let last = names.len() - 1
-    if at + 1 == last && name == ".kube" && names[last] == "config" { return true }
-    if at + 1 == last && name == ".docker" && names[last] == "config.json" { return true }
-    if at + 2 == last && name == ".config" && names[at + 1] == "gh" && names[last] == "hosts.yml" { return true }
+priv fn in_secret_folder(policy: FencePolicy, path: str, at: Span, all: bool) -> bool {
+    if at.to == at.from || path.byte(at.from) != '.' { return false }
+    let name = path[at.from..at.to]
     let known = false
     for folder in SECRET_FOLDERS { if name == folder { known = true } }
-    if !known { return false }
-    if name == ".ssh" && at + 1 == last {
-        if names[last].ends_with(".pub") { return false }
-        if policy.allow_ssh_config && names[last] == "config" { return false }
+    if !known && name != ".kube" && name != ".docker" && name != ".config" { return false }
+    let .Some(next) = segment_from(path, at.to + 1, all) else { return known }
+    let below = path[next.from..next.to]
+    let after = segment_from(path, next.to + 1, all)
+    if after is .Some(third) {
+        if name != ".config" { return known }
+        return below == "gh" && path[third.from..third.to] == "hosts.yml" && segment_from(path, third.to + 1, all) is .None
     }
-    true
+    if name == ".kube" { return below == "config" }
+    if name == ".docker" { return below == "config.json" }
+    if name == ".ssh" && (below.ends_with(".pub") || (policy.allow_ssh_config && below == "config")) { return false }
+    known
 }
 
 @derive(Copy, Eq)
 enum Glob { Byte { b: u8 }, One, Star, Deep, DeepSlash }
 
-priv fn compile_glob(pattern: str) -> Vec<Glob> {
-    let out: Vec<Glob> = []
-    let i: u64 = 0
-    while i < pattern.len() {
-        let b = pattern.byte(i)
-        if b == '?' { out.push(.One); i += 1; continue }
-        if b != '*' { out.push(Glob.Byte { b }); i += 1; continue }
-        let from = i
-        while i < pattern.len() && pattern.byte(i) == '*' { i += 1 }
-        if i - from == 1 { out.push(.Star); continue }
-        if i < pattern.len() && pattern.byte(i) == '/' { out.push(.DeepSlash); i += 1 } else { out.push(.Deep) }
-    }
-    out
+/// How a pattern is held against a path.
+@derive(Copy, Eq)
+priv enum Reach { Nothing, EachName, FromRoot }
+
+/// Writes the steps of an extra pattern to `out`, in lower case and without empty segments and `.`.
+priv fn compile_glob(pattern: str, mut out: Vec<Glob>) -> Reach {
+    out.clear()
+    let parts = if std.text.is_ascii(pattern) { compile_folded(pattern, mut out) } else { compile_folded(fold(pattern), mut out) }
+    if parts == 0 { return .Nothing }
+    if parts == 1 && !pattern.contains("**") { .EachName } else { .FromRoot }
 }
 
-/// Marks state `at` and every state behind it that needs no input.
-priv fn enter(glob: Vec<Glob>, mut on: Vec<bool>, at: u64) {
+/// The number of segments in `pattern`.
+priv fn compile_folded(pattern: [u8], mut out: Vec<Glob>) -> u64 {
+    let parts: u64 = 0
+    let at: u64 = 0
+    while segment_from(pattern, at, false) is .Some(part) {
+        if parts > 0 {
+            // `**` takes the separator behind it along.
+            if out[out.len() - 1] is .Deep { out[out.len() - 1] = .DeepSlash } else { out.push(Glob.Byte { b: '/' }) }
+        }
+        let i = part.from
+        while i < part.to {
+            let b = pattern[i]
+            i += 1
+            if b == '?' { out.push(.One); continue }
+            if b != '*' { out.push(Glob.Byte { b: std.text.ascii_lower(b) }); continue }
+            let first = i
+            while i < part.to && pattern[i] == '*' { i += 1 }
+            out.push(if i == first { Glob.Star } else { Glob.Deep })
+        }
+        parts += 1
+        at = part.to + 1
+    }
+    parts
+}
+
+/// The state `at` and every state behind it that needs no input, one bit each. For patterns under 64 steps.
+priv fn enter(glob: [Glob], at: u64) -> u64 {
+    let i = at
+    let on: u64 = 0
+    loop {
+        on |= 1u64 << i
+        if i == glob.len() || !(glob[i] is .Star | .Deep | .DeepSlash) { return on }
+        i += 1
+    }
+}
+
+/// The states behind one byte. Only the states that are on cost time.
+priv fn step(glob: [Glob], on: u64, b: u8) -> u64 {
+    // The rest of a character that `?` has taken.
+    let inside = b >= 0x80 && b < 0xC0
+    let next: u64 = 0
+    let left = on
+    while left != 0 {
+        let s = left.trailing_zeros()
+        left &= left - 1
+        if inside && s > 0 && glob[s - 1] is .One { next |= enter(glob, s) }
+        if s == glob.len() { continue }
+        match glob[s] {
+            .Byte { b: want } => if b == want { next |= enter(glob, s + 1) },
+            .One => if b != '/' && !inside { next |= enter(glob, s + 1) },
+            .Star => if b != '/' { next |= enter(glob, s) },
+            .Deep => next |= enter(glob, s),
+            .DeepSlash => { next |= 1u64 << s; if b == '/' { next |= enter(glob, s + 1) } },
+        }
+    }
+    next
+}
+
+/// Whether the pattern matches a name of `path` (`EachName`), or the path from the root down to one (`FromRoot`).
+/// All states run side by side in one pass, so time is at most pattern times path.
+priv fn glob_hits(glob: [Glob], reach: Reach, path: [u8], all: bool) -> bool {
+    if reach is .Nothing { return false }
+    if glob.len() >= 64 { return long_glob_hits(glob, reach, path, all) }
+    let start = enter(glob, 0)
+    let done = 1u64 << glob.len()
+    let on = start
+    let fed = false
+    let at: u64 = 0
+    while segment_from(path, at, all) is .Some(name) {
+        if reach is .EachName { on = start } else if fed { on = step(glob, on, '/') }
+        let i = name.from
+        while i < name.to && on != 0 { on = step(glob, on, path[i]); i += 1 }
+        if on & done != 0 { return true }
+        if on == 0 && reach is .FromRoot { return false }
+        fed = fed || name.to > name.from
+        at = name.to + 1
+    }
+    false
+}
+
+/// `enter` for a pattern of 64 steps or more.
+priv fn enter_long(glob: [Glob], mut on: Vec<bool>, at: u64) {
     let i = at
     loop {
         on[i] = true
@@ -177,76 +383,130 @@ priv fn enter(glob: Vec<Glob>, mut on: Vec<bool>, at: u64) {
     }
 }
 
-/// Whether the whole of `text` matches. All states run side by side, so time is at most pattern times text.
-priv fn glob_matches(glob: Vec<Glob>, text: str) -> bool {
-    let n = glob.len()
-    let on = Vec.filled<bool>(n + 1, false)
-    enter(glob, mut on, 0)
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        let next = Vec.filled<bool>(n + 1, false)
-        // The rest of a character that `?` has taken.
-        let inside = b >= 0x80 && b < 0xC0
-        for s in 0..=n {
-            if !on[s] { continue }
-            if inside && s > 0 && glob[s - 1] is .One { enter(glob, mut next, s) }
-            if s == n { continue }
-            match glob[s] {
-                .Byte { b: want } => if b == want { enter(glob, mut next, s + 1) },
-                .One => if b != '/' && !inside { enter(glob, mut next, s + 1) },
-                .Star => if b != '/' { enter(glob, mut next, s) },
-                .Deep => enter(glob, mut next, s),
-                .DeepSlash => { next[s] = true; if b == '/' { enter(glob, mut next, s + 1) } },
-            }
+/// `step` for a pattern of 64 steps or more. `next` is a spare buffer of the same size.
+priv fn step_long(glob: [Glob], mut on: Vec<bool>, mut next: Vec<bool>, b: u8) {
+    let inside = b >= 0x80 && b < 0xC0
+    for s in 0..next.len() { next[s] = false }
+    for s in 0..=glob.len() {
+        if !on[s] { continue }
+        if inside && s > 0 && glob[s - 1] is .One { enter_long(glob, mut next, s) }
+        if s == glob.len() { continue }
+        match glob[s] {
+            .Byte { b: want } => if b == want { enter_long(glob, mut next, s + 1) },
+            .One => if b != '/' && !inside { enter_long(glob, mut next, s + 1) },
+            .Star => if b != '/' { enter_long(glob, mut next, s) },
+            .Deep => enter_long(glob, mut next, s),
+            .DeepSlash => { next[s] = true; if b == '/' { enter_long(glob, mut next, s + 1) } },
         }
-        on = next
     }
-    on[n]
+    std.mem.swap(mut on, mut next)
 }
 
-priv fn denied_by_glob(pattern: str, names: Vec<str>) -> bool {
-    let parts = segments(fold(pattern))
-    if parts.len() == 0 { return false }
-    let glob = compile_glob(std.text.join(parts, "/"))
-    let whole: str = ""
-    for name in names {
-        if parts.len() == 1 && !pattern.contains("**") { if glob_matches(glob, name) { return true }; continue }
-        if whole.len() > 0 { whole.push("/") }
-        whole.push(name)
-        if glob_matches(glob, whole) { return true }
+/// `glob_hits` for a pattern of 64 steps or more. Two buffers serve the whole path.
+priv fn long_glob_hits(glob: [Glob], reach: Reach, path: [u8], all: bool) -> bool {
+    let on = Vec.filled<bool>(glob.len() + 1, false)
+    let spare = Vec.filled<bool>(glob.len() + 1, false)
+    enter_long(glob, mut on, 0)
+    let fed = false
+    let at: u64 = 0
+    while segment_from(path, at, all) is .Some(name) {
+        if reach is .EachName {
+            for s in 0..on.len() { on[s] = false }
+            enter_long(glob, mut on, 0)
+        } else if fed { step_long(glob, mut on, mut spare, '/') }
+        for i in name.from..name.to { step_long(glob, mut on, mut spare, path[i]) }
+        if on[glob.len()] { return true }
+        fed = fed || name.to > name.from
+        at = name.to + 1
     }
     false
 }
 
-priv fn check_segments(policy: FencePolicy, parts: Vec<str>) -> FenceVerdict {
-    let names = [fold(name) for name in parts]
-    for pattern in policy.extra_deny_globs {
-        if denied_by_glob(pattern, names) { return .Deny { reason: "matches an extra deny pattern" } }
-    }
-    for i in 0..names.len() {
-        let leaf = i + 1 == names.len()
-        if in_secret_folder(policy, names, i) { return .Deny { reason: "credential folder" } }
-        if leaf && policy.allow_env_examples {
-            let example = false
-            for name in ENV_EXAMPLES { if names[i] == name { example = true } }
-            if example { continue }
+/// An extra pattern, ready to run.
+priv struct Rule { glob: Vec<Glob>, reach: Reach }
+
+/// Holds a folded path against the extra patterns, then against the built-in names. The extra patterns come as text in
+/// `patterns` or compiled in `rules`.
+priv fn check_folded(policy: FencePolicy, patterns: [str], rules: [Rule], path: str, all: bool) -> FenceVerdict {
+    if patterns.len() > 0 {
+        let glob: Vec<Glob> = []
+        for pattern in patterns {
+            let reach = compile_glob(pattern, mut glob)
+            if glob_hits(glob, reach, path, all) { return .Deny { reason: "matches an extra deny pattern" } }
         }
-        if secret_spelling(names[i], leaf) is .Some(why) { return .Deny { reason: why.clone() } }
+    }
+    for rule in rules {
+        if glob_hits(rule.glob, rule.reach, path, all) { return .Deny { reason: "matches an extra deny pattern" } }
+    }
+    let here = segment_from(path, 0, all)
+    while here is .Some(span) {
+        let next = segment_from(path, span.to + 1, all)
+        let leaf = next is .None
+        let name = path[span.from..span.to]
+        if in_secret_folder(policy, path, span, all) { return .Deny { reason: "credential folder" } }
+        let example = false
+        if leaf && policy.allow_env_examples { for entry in ENV_EXAMPLES { if name == entry { example = true } } }
+        if !example { if secret_spelling(name, leaf) is .Some(why) { return .Deny { reason: why.clone() } } }
+        here = next
     }
     .Allow
 }
 
+/// The fence behind `check_path` and `CompiledFence`. A plain ASCII path is read in place. Others are folded first, and
+/// the same rules read the result.
+priv fn decide(policy: FencePolicy, patterns: [str], rules: [Rule], rel_path: str) -> FenceVerdict {
+    if rel_path.len() == 0 { return .Deny { reason: "empty path" } }
+    let shape = shape_of(rel_path)
+    if shape & NUL != 0 { return .Deny { reason: "NUL byte in path" } }
+    if segment_from(rel_path, 0, false) is .None { return .Allow }
+    for path in policy.allow_exact_paths { if same_path(path, rel_path) { return .Allow } }
+    if shape & HARD == 0 {
+        if shape & UPPER == 0 { return check_folded(policy, patterns, rules, rel_path, false) }
+        return check_folded(policy, patterns, rules, std.text.ascii_lower_str(rel_path), false)
+    }
+    let raw = segments(rel_path)
+    let plain = std.text.join(raw, "/")
+    // Keep denials for folders removed by "..". Only the original request can claim an exact exception.
+    let verdict = check_folded(policy, patterns, rules, fold(plain), true)
+    if !verdict.is_allowed() || !raw.contains("..") { return verdict }
+    let resolved = segments(std.path.normalize(plain))
+    if resolved.len() == 0 { return .Allow }
+    check_folded(policy, patterns, rules, fold(std.text.join(resolved, "/")), true)
+}
+
 /// Whether the file or folder at `rel_path` may be shown, by its name alone. This does not prove that the
 /// path stays inside a root, and it does not follow links: `bsafe.pinned.read_file_safe` does both.
+/// To check many paths against one policy with `extra_deny_globs`, make a `CompiledFence` once.
 pub fn check_path(policy: FencePolicy, rel_path: str) -> FenceVerdict {
-    if rel_path.len() == 0 { return .Deny { reason: "empty path" } }
-    if has_nul(rel_path) { return .Deny { reason: "NUL byte in path" } }
-    let raw = segments(rel_path)
-    if raw.len() == 0 { return .Allow }
-    let plain = std.text.join(raw, "/")
-    for path in policy.allow_exact_paths { if std.text.join(segments(path), "/") == plain { return .Allow } }
-    // Keep denials for folders removed by "..". Only the original request can claim an exact exception.
-    let verdict = check_segments(policy, raw)
-    if !verdict.is_allowed() || !raw.contains("..") { return verdict }
-    check_segments(policy, segments(std.path.normalize(plain)))
+    decide(policy, policy.extra_deny_globs, [], rel_path)
 }
+
+/// A policy with its patterns compiled, for code that checks many paths. It answers exactly as `check_path` does.
+pub struct CompiledFence {
+    priv policy: FencePolicy,
+    priv rules: Vec<Rule>,
+}
+
+/// Compiles `extra_deny_globs` and normalizes `allow_exact_paths`. Later changes to `policy` have no effect on it.
+pub fn CompiledFence.new(policy: FencePolicy) -> CompiledFence {
+    let rules: Vec<Rule> = []
+    for pattern in policy.extra_deny_globs {
+        let glob: Vec<Glob> = []
+        let reach = compile_glob(pattern, mut glob)
+        if !(reach is .Nothing) { rules.push(Rule { glob, reach }) }
+    }
+    let own = policy.clone()
+    own.allow_exact_paths = [std.text.join(segments(path), "/") for path in policy.allow_exact_paths]
+    CompiledFence { policy: own, rules }
+}
+
+/// `check_path` with the compiled policy.
+pub fn CompiledFence.check_path(fence: CompiledFence, rel_path: str) -> FenceVerdict {
+    decide(fence.policy, [], fence.rules, rel_path)
+}
+
+/// Whether `check_path` lets `rel_path` through.
+pub fn CompiledFence.is_allowed(fence: CompiledFence, rel_path: str) -> bool { fence.check_path(rel_path).is_allowed() }
+
+/// The policy behind the fence, for `bsafe.pinned`. Its `allow_exact_paths` are normalized.
+pub fn CompiledFence.policy(fence: CompiledFence) -> view FencePolicy { fence.policy }

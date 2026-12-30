@@ -1,0 +1,433 @@
+namespace bsafe.fence_tests
+
+// Holds the fence of today against the fence of 0.1.0, which stands at the end of this file as it was released.
+// Every path is made up.
+
+fn denying(move globs: Vec<str>) -> bsafe.fence.FencePolicy { bsafe.fence.FencePolicy { extra_deny_globs: globs } }
+
+/// All three have to give the same verdict, reason included.
+fn agree(policy: bsafe.fence.FencePolicy, fence: bsafe.fence.CompiledFence, path: str) needs { std.test.Asserts } {
+    let want = reference(policy, path)
+    std.test.assert_eq("check_path: $path (globs ${policy.extra_deny_globs})", bsafe.fence.check_path(policy, path), want)
+    std.test.assert_eq("CompiledFence: $path (globs ${policy.extra_deny_globs})", fence.check_path(path), want)
+    assert fence.is_allowed(path) == want.is_allowed()
+}
+
+/// Names on both sides of every rule. `names()` joins them to paths.
+const NAMES: [str; 119] = [
+    ".env", ".envrc", ".env.local", ".env-prod", ".env_x", ".environment", "prod.env", ".env.example", ".env.sample", ".env.template",
+    "env", "a.pem", "a.key", "a.p12", "a.pfx", "a.pkcs12", "a.p8", "a.pk8", "a.jks", "a.jceks", "a.bks", "a.keystore", "a.keytab",
+    "a.kdbx", "a.ppk", "a.gpg", "a.asc", "a.pgp", "a.agekey", ".pem", "pem", "a.pem.txt", "id_rsa", "id_rsa.pub", "id_ed25519", "id_ecdsa_sk", "id_dsa-old",
+    "id_rsassa", "id_rsa.bak", "a.secret", "a.secrets", "secrets", "terraform.tfstate", "terraform.tfstate.backup", "terraform.tfstateful",
+    "a.tfvars", "a.tfvars.json", "secrets.json", "secret.toml", ".netrc", "_netrc", ".npmrc", ".pypirc", ".pgpass", ".my.cnf",
+    "kubeconfig", "local.settings.json", ".vault-token", ".htpasswd", ".git-credentials", ".dockercfg", "credentials", "credentials.json",
+    "my-credentials.old", "credentials.ts", "credentials.", "service-account.json", "x_service_account_y.json", "service-account.ts", ".ssh", ".aws",
+    ".gnupg", ".azure", ".kube", ".docker", ".config", "gh", "hosts.yml", "config", "config.json", "work", "work.pub", ".pub",
+    "client.pem.bak", ".env~", "~", "a~", ".bak", "client.pem.swp.tmp", "client.pem.", "client.pem ", " client.pem", " .env", " ",
+    "client.pem::$$DATA", ":", "a:b", ".env:x", "client.pem. . ", "README.md", "main.blood", "src", "a..b", "...", "a", "b", "abc", "logs", "x.log",
+    "x.sqlite", "private", "build", "out", ".git", "hooks", ".gitignore", "node_modules", "\x01", "a?c",
+]
+/// Pieces outside the plain form: other separators, dots, NUL, and letters that fold.
+const ODD: [str; 16] = [
+    "..", ".", "", "\\", "a\\b", "\\.ssh\\", "\0", ".\u{17F}\u{17F}h", ".\u{DF}h", "server.\u{212A}ey", ".e\u{200B}nv", "\u{200B}", "\u{200B}.", "\u{200B}..",
+    "caf\u{E9}.md", "a\u{E9}c",
+]
+const GLOBS: [str; 34] = [
+    "*.sqlite", "private", "build/*/out", "logs/**/*.log", "**/x.log", "a?c", "/README.md", "a\\b", ".git", ".git/hooks", "**/.git/hooks", "", ".", "/", "**",
+    "*", "?", "??", "**/**/out", "a/**", "a**b", "src/**/**/abc", "PRIVATE", "caf\u{E9}*", "caf?.md", "\u{212A}*", "*\u{200B}*", "\u{200B}", "a//./b/",
+    "*a*b*", "**.md", "a/**/b", "*/?", "..",
+]
+
+fn mixed_case(name: str, mut t: std.Tape) -> str {
+    let out: str = ""
+    for c in name.chars() { if c < 128 && t.pick(3) == 0 { out.push_byte(std.text.ascii_upper(c.to_u8())) } else { out.push(std.text.from_scalar(c)) } }
+    out
+}
+
+fn any_path(mut t: std.Tape) -> str {
+    let odd = t.pick(3) == 0
+    let upper = t.pick(4) == 0
+    let out: str = ""
+    for i in 0..t.pick(6) + 1 {
+        if i > 0 { out.push(if odd && t.pick(5) == 0 { "\\" } else { "/" }) }
+        let name = if odd && t.pick(3) == 0 { ODD[t.pick(ODD.len())].clone() } else { NAMES[t.pick(NAMES.len())].clone() }
+        out.push(if upper { mixed_case(name, mut t) } else { name })
+    }
+    out
+}
+
+fn any_glob(mut t: std.Tape) -> str {
+    if t.pick(3) > 0 { return GLOBS[t.pick(GLOBS.len())].clone() }
+    // Small alphabets meet the names above often enough. Some patterns pass 64 steps.
+    let out: str = ""
+    let long = t.pick(4) == 0
+    for _ in 0..(if long { 50 + t.pick(40) } else { 1 + t.pick(8) }) { out.push(["*", "**", "?", "/", "**/", "a", "b", "c", ".", "*"][t.pick(10)]) }
+    out
+}
+
+fn any_policy(mut t: std.Tape) -> bsafe.fence.FencePolicy {
+    let globs: Vec<str> = []
+    for _ in 0..t.pick(4) { globs.push(any_glob(mut t)) }
+    let exact: Vec<str> = []
+    for _ in 0..t.pick(3) { exact.push(any_path(mut t)) }
+    bsafe.fence.FencePolicy { extra_deny_globs: globs, allow_exact_paths: exact, allow_env_examples: t.bool(), allow_ssh_config: t.bool() }
+}
+
+test "fence parity: every name under every option, alone, above and below another" {
+    let policies = [
+        bsafe.fence.FencePolicy {}, bsafe.fence.FencePolicy { allow_env_examples: true, allow_ssh_config: true },
+        denying([".env*", "*.md", "src/**"]), bsafe.fence.FencePolicy { allow_exact_paths: [".env", "a/.env", "./src//a.pem", "a\\b", ""] },
+    ]
+    for policy in policies {
+        let fence = bsafe.fence.CompiledFence.new(policy)
+        for list in [NAMES[0..NAMES.len()], ODD[0..ODD.len()]] {
+            for name in list {
+                for path in [name.clone(), "a/$name", "$name/a", "./$name//", ".ssh/$name", ".kube/$name", ".docker/$name", ".config/gh/$name",
+                             "$name/config", "x/../$name", "$name/../x", "a\\$name", std.text.upper(name)] { agree(policy, fence, path) }
+            }
+        }
+    }
+}
+
+test "fence parity: every pattern against every name" {
+    for pattern in GLOBS {
+        let policy = denying([pattern.clone()])
+        let fence = bsafe.fence.CompiledFence.new(policy)
+        for name in NAMES { agree(policy, fence, name); agree(policy, fence, "a/$name/b") }
+        for name in ODD { agree(policy, fence, name); agree(policy, fence, "a/$name/b") }
+    }
+}
+
+test "fence parity: patterns around 64 steps" {
+    for n in [1u64, 62, 63, 64, 65, 130] {
+        let name = std.text.repeat("a", n)
+        // The last one has a step for each character that `?` takes, and characters of two bytes.
+        for pattern in [name.clone(), std.text.repeat("?", n), "*${std.text.repeat("a", n - 1)}", "${std.text.repeat("a", n - 1)}*",
+                        "**/${std.text.repeat("a", n - 1)}", "$name/**/b", std.text.repeat("**/", n), std.text.repeat("*a", n)] {
+            let policy = denying([pattern.clone()])
+            let fence = bsafe.fence.CompiledFence.new(policy)
+            for path in [name.clone(), "${name}a", "x/$name", "$name/b", "$name/x/y/b", std.text.repeat("a", n - 1), std.text.repeat("\u{E9}", n),
+                         std.text.repeat("a/", n), std.text.upper(name), "x\\$name", "$name/../$name"] { agree(policy, fence, path) }
+        }
+    }
+}
+
+test "fence parity: random paths and policies" (seed: u64, mut t: std.Tape) {
+    let policy = any_policy(mut t)
+    let fence = bsafe.fence.CompiledFence.new(policy)
+    for _ in 0..12 { agree(policy, fence, any_path(mut t)) }
+    for path in policy.allow_exact_paths { agree(policy, fence, path); agree(policy, fence, "./$path//") }
+}
+
+test "fence parity: random bytes" (seed: u64, mut t: std.Tape) {
+    let policy = any_policy(mut t)
+    let fence = bsafe.fence.CompiledFence.new(policy)
+    for _ in 0..8 { agree(policy, fence, t.utf8(24)); agree(policy, fence, t.ascii(24)) }
+}
+
+test "fence: an extra pattern gives its reason before a built-in name does" {
+    let policy = bsafe.fence.FencePolicy { extra_deny_globs: [".env*", ".ssh"], allow_exact_paths: [".ssh/known"] }
+    let fence = bsafe.fence.CompiledFence.new(policy)
+    for path in [".env", ".ENV", "a/.env.local", ".ssh/id_rsa", ".ssh/work.pub", "a\\.ssh"] {
+        for got in [bsafe.fence.check_path(policy, path), fence.check_path(path)] {
+            std.test.assert_eq(path, got, bsafe.fence.FenceVerdict.Deny { reason: "matches an extra deny pattern" })
+        }
+    }
+    for path in [".ssh/known", "./.ssh//known", ".ssh\\known", "src/main.blood"] { assert fence.is_allowed(path) && bsafe.fence.check_path(policy, path).is_allowed() }
+    std.test.assert_eq("built-in", fence.check_path("a.pem"), bsafe.fence.FenceVerdict.Deny { reason: "private key or certificate bundle" })
+}
+
+test "fence: a compiled fence keeps its own policy" {
+    let policy = bsafe.fence.FencePolicy { extra_deny_globs: ["*.x"], allow_exact_paths: ["./a\\b.x"], reject_hardlinks: false }
+    let fence = bsafe.fence.CompiledFence.new(policy)
+    policy.extra_deny_globs = []
+    assert fence.is_allowed("a/b.x") && !fence.is_allowed("b.x") && bsafe.fence.check_path(policy, "b.x").is_allowed()
+    assert !fence.policy().reject_hardlinks && fence.policy().allow_exact_paths == ["a/b.x"] && fence.policy().extra_deny_globs == ["*.x"]
+}
+
+@budget(max_heap_allocs: 0)
+fn count_allowed(policy: bsafe.fence.FencePolicy, fence: bsafe.fence.CompiledFence, paths: [str]) -> u64 {
+    let n: u64 = 0
+    for path in paths {
+        if bsafe.fence.check_path(policy, path).is_allowed() { n += 1 }
+        if fence.is_allowed(path) { n += 1 }
+    }
+    n
+}
+
+test "fence: a plain lower-case path allocates nothing" {
+    let policy = bsafe.fence.FencePolicy { allow_exact_paths: ["tests/data/some/long/folder/name/fake.pem"] }
+    let fence = bsafe.fence.CompiledFence.new(bsafe.fence.FencePolicy {
+        extra_deny_globs: ["*.sqlite", "build/**/out", "a?c"], allow_exact_paths: policy.allow_exact_paths.clone(),
+    })
+    let paths = ["src/some/rather/long/folder/name/with/a/file/in/it/main.blood", "tests/data/some/long/folder/name/fake.pem",
+                 "packages/web/config/.env.production.local", ".config/gh/hosts.yml", "docs/a folder with spaces/notes.txt.bak", "./a//b/"]
+    assert count_allowed(policy, fence, paths) == 8
+}
+
+// ---- Benchmarks: `blood bench -k fence`
+
+const TREE: [str; 12] = [
+    "src/main.blood", "src/net/http/client/connection_pool.blood", "docs/guides/getting-started/install.md", "package.json", "tests/fixtures/data/sample.csv",
+    "web/app/components/navigation/sidebar.tsx", "scripts/build/release.sh", ".github/workflows/ci.yml", "assets/icons/arrow-left.svg", "lib/util/strings.ts",
+    "node_modules/left-pad/index.js", "migrations/0001_initial_schema.sql",
+]
+
+fn walker_policy() -> bsafe.fence.FencePolicy { denying(["*.sqlite", "private", "build/*/out", "logs/**/*.log", ".git", "**/.git/hooks", "*.dump", "tmp"]) }
+
+/// One step checks the twelve paths of `TREE`.
+pub fn bench_fence_default_reference(mut b: std.perf.Bencher) -> u64 {
+    let policy = bsafe.fence.FencePolicy.default()
+    let n: u64 = 0
+    while b.step() { for path in TREE { if reference(policy, path).is_allowed() { n = n.wrapping_add(1) } } }
+    n
+}
+
+pub fn bench_fence_default_check_path(mut b: std.perf.Bencher) -> u64 {
+    let policy = bsafe.fence.FencePolicy.default()
+    let n: u64 = 0
+    while b.step() { for path in TREE { if bsafe.fence.check_path(policy, path).is_allowed() { n = n.wrapping_add(1) } } }
+    n
+}
+
+pub fn bench_fence_globs_reference(mut b: std.perf.Bencher) -> u64 {
+    let policy = walker_policy()
+    let n: u64 = 0
+    while b.step() { for path in TREE { if reference(policy, path).is_allowed() { n = n.wrapping_add(1) } } }
+    n
+}
+
+pub fn bench_fence_globs_check_path(mut b: std.perf.Bencher) -> u64 {
+    let policy = walker_policy()
+    let n: u64 = 0
+    while b.step() { for path in TREE { if bsafe.fence.check_path(policy, path).is_allowed() { n = n.wrapping_add(1) } } }
+    n
+}
+
+pub fn bench_fence_globs_compiled(mut b: std.perf.Bencher) -> u64 {
+    let fence = bsafe.fence.CompiledFence.new(walker_policy())
+    let n: u64 = 0
+    while b.step() { for path in TREE { if fence.is_allowed(path) { n = n.wrapping_add(1) } } }
+    n
+}
+
+// ---- The fence of 0.1.0. Do not edit: it is what the tests above compare with.
+
+priv const KEY_SUFFIXES: [str; 18] = [
+    ".pem", ".key", ".p12", ".pfx", ".pkcs12", ".p8", ".pk8", ".jks", ".jceks", ".bks", ".keystore", ".keytab",
+    ".kdbx", ".ppk", ".gpg", ".asc", ".pgp", ".agekey",
+]
+priv const SSH_KEYS: [str; 4] = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+priv const SECRET_FILES: [str; 20] = [
+    "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml", "secret.json", "secret.yaml", "secret.yml",
+    "secret.toml", ".netrc", "_netrc", ".npmrc", ".pypirc", ".pgpass", ".my.cnf", "kubeconfig",
+    "local.settings.json", ".vault-token", ".htpasswd", ".git-credentials", ".dockercfg",
+]
+/// Additional data suffixes for credential files. Key, environment and secret suffixes apply to all names.
+priv const CREDENTIAL_SUFFIXES: [str; 17] = [
+    ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".xml", ".txt", ".properties",
+    ".csv", ".plist", ".db", ".sqlite", ".sqlite3", ".bak", ".old",
+]
+/// Folders that hold credentials under any name.
+priv const SECRET_FOLDERS: [str; 4] = [".ssh", ".aws", ".gnupg", ".azure"]
+/// Copies of a secret are secrets.
+priv const COPY_SUFFIXES: [str; 9] = ["~", ".bak", ".backup", ".old", ".orig", ".save", ".copy", ".tmp", ".swp"]
+priv const ENV_EXAMPLES: [str; 3] = [".env.example", ".env.sample", ".env.template"]
+
+/// Letters outside ASCII that a case-insensitive file system can take for ASCII ones in a name.
+priv const LOOKALIKES: [(str, str); 11] = [
+    ("\u{DF}", "ss"), ("\u{1E9E}", "ss"), ("\u{17F}", "s"), ("\u{212A}", "k"), ("\u{FB00}", "ff"), ("\u{FB01}", "fi"),
+    ("\u{FB02}", "fl"), ("\u{FB03}", "ffi"), ("\u{FB04}", "ffl"), ("\u{FB05}", "st"), ("\u{FB06}", "st"),
+]
+
+/// Characters that are not visible and that some file systems skip in a name.
+priv fn invisible(c: u32) -> bool {
+    (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF
+}
+
+priv fn fold(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c < 128 { out.push_byte(std.text.ascii_lower(c.to_u8())); continue }
+        if invisible(c) { continue }
+        let one = std.text.from_scalar(c)
+        let plain = false
+        for pair in LOOKALIKES { if one == pair.0 { out.push(pair.1); plain = true } }
+        if !plain { out.push(one) }
+    }
+    out
+}
+
+/// The segments of a path, without empty ones and `.`.
+priv fn segments(path: str) -> Vec<str> {
+    [part.clone() for part in path.replace("\\", "/").split("/") if part.len() > 0 && part != "."]
+}
+
+priv fn has_nul(path: str) -> bool {
+    for b in std.bytes.of_str(path) { if b == 0 { return true } }
+    false
+}
+
+/// Why a folded name is secret, if it is.
+priv fn secret_name(name: str, leaf: bool) -> Option<str> {
+    if name == ".env" || name == ".envrc" || name.ends_with(".env") { return .Some("environment file") }
+    for start in [".env.", ".env-", ".env_"] { if name.starts_with(start) { return .Some("environment file") } }
+    for end in KEY_SUFFIXES { if name.ends_with(end) { return .Some("private key or certificate bundle") } }
+    for base in SSH_KEYS {
+        if !name.starts_with(base) || name.ends_with(".pub") { continue }
+        if name.len() == base.len() { return .Some("SSH private key") }
+        let next = name.byte(base.len())
+        if next == '.' || next == '_' || next == '-' { return .Some("SSH private key") }
+    }
+    if name.ends_with(".secret") || name.ends_with(".secrets") { return .Some("secrets file") }
+    if name == "terraform.tfstate" || name.starts_with("terraform.tfstate.") ||
+       name.ends_with(".tfvars") || name.ends_with(".tfvars.json") { return .Some("Terraform state or variables") }
+    for file in SECRET_FILES { if name == file { return .Some("credential file") } }
+    if !leaf { return .None }
+    if name == "credentials" { return .Some("credential file") }
+    if name.contains("credentials") {
+        for end in CREDENTIAL_SUFFIXES { if name.ends_with(end) { return .Some("credential file") } }
+    }
+    if name.ends_with(".json") && (name.contains("service-account") || name.contains("service_account")) {
+        return .Some("service account key")
+    }
+    .None
+}
+
+/// `secret_name` for a name and for what it is a copy of: `client.pem.bak`, `.env~`, and the spellings
+/// `client.pem.`, `client.pem ` and `client.pem::$DATA` that Windows opens as `client.pem`.
+priv fn secret_spelling(name: str, leaf: bool) -> Option<str> {
+    if secret_name(name, leaf) is .Some(why) { return .Some(why.clone()) }
+    let cut = name.find(":") ?? name.len()
+    if cut < name.len() {
+        let before = name[0..cut].clone()
+        if secret_spelling(before, leaf) is .Some(why) { return .Some(why.clone()) }
+    }
+    let rest = name.clone()
+    loop {
+        let shorter = std.text.trim_matches(rest, " ")
+        while shorter.ends_with(".") || shorter.ends_with(" ") { shorter = shorter[0..shorter.len() - 1].clone() }
+        for end in COPY_SUFFIXES { if shorter.ends_with(end) { shorter = shorter[0..shorter.len() - end.len()].clone() } }
+        if shorter.len() == rest.len() || shorter.len() == 0 { return .None }
+        if secret_name(shorter, leaf) is .Some(why) { return .Some(why.clone()) }
+        rest = shorter
+    }
+}
+
+/// Whether the folder at `at` holds credentials whatever the names below it are.
+priv fn in_secret_folder(policy: bsafe.fence.FencePolicy, names: Vec<str>, at: u64) -> bool {
+    let name = names[at].clone()
+    let last = names.len() - 1
+    if at + 1 == last && name == ".kube" && names[last] == "config" { return true }
+    if at + 1 == last && name == ".docker" && names[last] == "config.json" { return true }
+    if at + 2 == last && name == ".config" && names[at + 1] == "gh" && names[last] == "hosts.yml" { return true }
+    let known = false
+    for folder in SECRET_FOLDERS { if name == folder { known = true } }
+    if !known { return false }
+    if name == ".ssh" && at + 1 == last {
+        if names[last].ends_with(".pub") { return false }
+        if policy.allow_ssh_config && names[last] == "config" { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum Glob { Byte { b: u8 }, One, Star, Deep, DeepSlash }
+
+priv fn compile_glob(pattern: str) -> Vec<Glob> {
+    let out: Vec<Glob> = []
+    let i: u64 = 0
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if b == '?' { out.push(.One); i += 1; continue }
+        if b != '*' { out.push(Glob.Byte { b }); i += 1; continue }
+        let from = i
+        while i < pattern.len() && pattern.byte(i) == '*' { i += 1 }
+        if i - from == 1 { out.push(.Star); continue }
+        if i < pattern.len() && pattern.byte(i) == '/' { out.push(.DeepSlash); i += 1 } else { out.push(.Deep) }
+    }
+    out
+}
+
+/// Marks state `at` and every state behind it that needs no input.
+priv fn enter(glob: Vec<Glob>, mut on: Vec<bool>, at: u64) {
+    let i = at
+    loop {
+        on[i] = true
+        if i == glob.len() || !(glob[i] is .Star | .Deep | .DeepSlash) { return }
+        i += 1
+    }
+}
+
+/// Whether the whole of `text` matches. All states run side by side, so time is at most pattern times text.
+priv fn glob_matches(glob: Vec<Glob>, text: str) -> bool {
+    let n = glob.len()
+    let on = Vec.filled<bool>(n + 1, false)
+    enter(glob, mut on, 0)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let next = Vec.filled<bool>(n + 1, false)
+        // The rest of a character that `?` has taken.
+        let inside = b >= 0x80 && b < 0xC0
+        for s in 0..=n {
+            if !on[s] { continue }
+            if inside && s > 0 && glob[s - 1] is .One { enter(glob, mut next, s) }
+            if s == n { continue }
+            match glob[s] {
+                .Byte { b: want } => if b == want { enter(glob, mut next, s + 1) },
+                .One => if b != '/' && !inside { enter(glob, mut next, s + 1) },
+                .Star => if b != '/' { enter(glob, mut next, s) },
+                .Deep => enter(glob, mut next, s),
+                .DeepSlash => { next[s] = true; if b == '/' { enter(glob, mut next, s + 1) } },
+            }
+        }
+        on = next
+    }
+    on[n]
+}
+
+priv fn denied_by_glob(pattern: str, names: Vec<str>) -> bool {
+    let parts = segments(fold(pattern))
+    if parts.len() == 0 { return false }
+    let glob = compile_glob(std.text.join(parts, "/"))
+    let whole: str = ""
+    for name in names {
+        if parts.len() == 1 && !pattern.contains("**") { if glob_matches(glob, name) { return true }; continue }
+        if whole.len() > 0 { whole.push("/") }
+        whole.push(name)
+        if glob_matches(glob, whole) { return true }
+    }
+    false
+}
+
+priv fn check_segments(policy: bsafe.fence.FencePolicy, parts: Vec<str>) -> bsafe.fence.FenceVerdict {
+    let names = [fold(name) for name in parts]
+    for pattern in policy.extra_deny_globs {
+        if denied_by_glob(pattern, names) { return .Deny { reason: "matches an extra deny pattern" } }
+    }
+    for i in 0..names.len() {
+        let leaf = i + 1 == names.len()
+        if in_secret_folder(policy, names, i) { return .Deny { reason: "credential folder" } }
+        if leaf && policy.allow_env_examples {
+            let example = false
+            for name in ENV_EXAMPLES { if names[i] == name { example = true } }
+            if example { continue }
+        }
+        if secret_spelling(names[i], leaf) is .Some(why) { return .Deny { reason: why.clone() } }
+    }
+    .Allow
+}
+
+/// `check_path` of 0.1.0.
+fn reference(policy: bsafe.fence.FencePolicy, rel_path: str) -> bsafe.fence.FenceVerdict {
+    if rel_path.len() == 0 { return .Deny { reason: "empty path" } }
+    if has_nul(rel_path) { return .Deny { reason: "NUL byte in path" } }
+    let raw = segments(rel_path)
+    if raw.len() == 0 { return .Allow }
+    let plain = std.text.join(raw, "/")
+    for path in policy.allow_exact_paths { if std.text.join(segments(path), "/") == plain { return .Allow } }
+    // Keep denials for folders removed by "..". Only the original request can claim an exact exception.
+    let verdict = check_segments(policy, raw)
+    if !verdict.is_allowed() || !raw.contains("..") { return verdict }
+    check_segments(policy, segments(std.path.normalize(plain)))
+}

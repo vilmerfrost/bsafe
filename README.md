@@ -1,6 +1,6 @@
 # bsafe
 
-The security library that the Blood tools share. Pure Blood `0.0.25`, no dependencies, no program, and one
+The security library that the Blood tools share. Pure Blood `0.0.28`, no dependencies, no program, and one
 capability: `.Fs`. It answers three questions:
 
 | Module | Question |
@@ -53,6 +53,11 @@ pub fn FencePolicy.default() -> FencePolicy
 pub enum FenceVerdict { Allow, Deny { reason: str } }
 pub fn FenceVerdict.is_allowed(v: FenceVerdict) -> bool
 pub fn check_path(policy: FencePolicy, rel_path: str) -> FenceVerdict
+
+pub fn CompiledFence.new(policy: FencePolicy) -> CompiledFence
+pub fn CompiledFence.check_path(fence: CompiledFence, rel_path: str) -> FenceVerdict
+pub fn CompiledFence.is_allowed(fence: CompiledFence, rel_path: str) -> bool
+pub fn CompiledFence.policy(fence: CompiledFence) -> view FencePolicy
 ```
 
 `check_path` looks at the name only. It ignores case, takes `/` and `\` as separators and skips empty segments and `.`.
@@ -81,6 +86,33 @@ segment, one with `/` against the path from the root. A pattern that matches a f
 `allow_exact_paths` wins over deny rules. It matches the requested path with case and `..` preserved, ignoring
 separator differences, empty segments and `.`.
 
+Extra patterns come first: a path that one of them matches is refused with the reason `matches an extra deny pattern`, also
+when a built-in rule would refuse it.
+
+### Many paths, one policy
+
+`check_path` reads the patterns again on every call. Code that walks a folder compiles them once:
+
+```blood
+let fence = bsafe.fence.CompiledFence.new(bsafe.fence.FencePolicy { extra_deny_globs: ["*.sqlite", "build/**"] })
+for path in paths { if fence.is_allowed(path) { show(path) } }
+```
+
+Both give the same verdict and the same reason for every path. `CompiledFence` keeps its own copy of the policy, so a later
+change to the policy does not reach it. `fence.policy()` lends that copy to the functions of `bsafe.pinned`.
+
+Without extra patterns, a lower-case ASCII path without `\` and `..` is checked in place, without a heap allocation.
+`CompiledFence` holds to that with extra patterns too, as long as each has fewer than 64 steps (a character, `?`, `*` or `**`).
+
+| Twelve source paths, median | 0.1.0 | 0.2.0 | |
+|---|---|---|---|
+| `check_path`, default policy | 4.2 µs | 0.81 µs | 5.2x |
+| `check_path`, eight patterns | 61 µs | 7.3 µs | 8.4x |
+| `CompiledFence`, eight patterns | 61 µs | 5.6 µs | 10.8x |
+
+Measured on an Apple silicon Mac with `blood bench -k fence`, both versions built with Blood `0.0.28`. On Linux
+x86-64 the same rows give 5.0x, 10.4x and 12.3x.
+
 ## `bsafe.pinned`
 
 ```blood
@@ -105,12 +137,12 @@ error holds the path. A failure never comes with bytes.
 
 ### What the proof is worth
 
-Blood `0.0.25` has no `openat` behind `.Fs`. `SafeFile.pin` says what stood in for it:
+Blood `0.0.28` has no `openat` behind `.Fs`. `SafeFile.pin` says what stood in for it:
 
 - **`VolumeId` (macOS):** the file is opened as `/.vol/<device>/<inode of its folder>/<name>`, after one lookup for each
   folder from `/` on. Nobody can lead the open elsewhere by swapping a folder for a link.
-- **`ProcFd` (Linux):** `/proc/self/fd` names the open file, and that has to be the checked path. **This branch has not
-  been run on Linux yet.**
+- **`ProcFd` (Linux):** `/proc/self/fd` names the open file, and that has to be the checked path. The tests pass on
+  Linux x86-64.
 - **`PathId` (neither is there):** the path is resolved again after the read and still has to lead to the open file.
   Someone who swaps a folder at both moments goes unseen. Refuse this value if that matters to you.
 
@@ -166,6 +198,8 @@ It does not find:
 ```sh
 blood check && blood lint && blood test
 blood test --seeds 3000 -k "redact: no part"   # random passwords and keys cut anywhere
+blood test --seeds 1000 -k "fence parity"      # random paths and patterns against the fence of 0.1.0
+blood bench -k fence
 bsynth scan --repo . --json
 ```
 

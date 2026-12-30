@@ -1,6 +1,6 @@
 Package {
     name: "bsafe"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "src"
     caps: [.Fs]
     test_caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
