@@ -7,7 +7,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ## What this package is
 
-A library that other Blood tools link. Its public API is in [README.md](README.md); change both together.
+Other Blood tools link `bsafe` 0.3.0. Its public API is in [README.md](README.md); change both together.
 
 - Blood only. No other language, wrapper or script, tests included.
 - `caps: [.Fs]` and nothing more. No process, network, environment or terminal access, no `main`, no dependencies.
@@ -30,10 +30,18 @@ A library that other Blood tools link. Its public API is in [README.md](README.m
   reason. When a rule changes on purpose, change it in both places and say so in the commit.
 - A new suffix for a table in `src/fence.blood` has one dot, its first byte, or `secret_name` does not find it.
 
+## Fixtures and V01 coverage
+
+- Keep `bsafe.fixture` for disposable test data. Use the existing `.Fs` direct writer. No FFI grant, sync or rename.
+  Pin each directory and refuse symlinks. Check the descriptor before truncation. Never use these helpers for state.
+- Keep `bsafe.coverage` pure. Both JSON types must report incomplete coverage on any scope or count gap.
+  A partial reason, truncation or continuation must prevent a complete result.
+- Run the 2,000-file check on macOS and Linux. Verify all contents and keep the write phase under two seconds.
+
 ## Before you commit
 
 ```sh
-blood check && blood lint && blood test
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
 blood test --seeds 3000 -k "redact: no part"
 blood test --seeds 1000 -k "fence parity"
 bsynth scan --repo . --json

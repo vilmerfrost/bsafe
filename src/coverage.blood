@@ -1,0 +1,30 @@
+namespace bsafe.coverage
+
+/// V01 counts in the operation's own units. Missing evidence is never a full scan.
+@derive(std.Json)
+pub struct ScopeCoverage {
+    requested_scope: str
+    effective_scope: str
+    scanned: u64
+    excluded: u64 = 0
+    omitted: u64 = 0
+    partial_reason: Option<str> = .None
+}
+
+/// An empty result can be complete. A narrower scope or a skipped item cannot.
+pub fn ScopeCoverage.is_complete(scope: ScopeCoverage) -> bool {
+    !scope.requested_scope.is_empty() && scope.requested_scope == scope.effective_scope &&
+        scope.excluded == 0 && scope.omitted == 0 && scope.partial_reason.is_none()
+}
+
+/// Attach as metadata beside the operation's own result, without copying its payload.
+@derive(std.Json)
+pub struct EnvelopeMeta {
+    coverage: ScopeCoverage
+    truncated: bool = false
+    next_cursor: Option<str> = .None
+}
+
+pub fn EnvelopeMeta.is_complete(meta: EnvelopeMeta) -> bool {
+    meta.coverage.is_complete() && !meta.truncated && meta.next_cursor.is_none()
+}

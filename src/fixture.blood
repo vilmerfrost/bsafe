@@ -1,0 +1,105 @@
+namespace bsafe.fixture
+
+// Keep the directory open until the child lookup completes. Each lookup adds
+// exactly one name to the pinned directory, never a caller-supplied path.
+priv fn pinned_dir(dir: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(dir)?
+    if !(st.kind is .Dir) { fail std.sys.io(.NotDir, "") }
+    if std.sys.Fs.native_fd(dir).is_none() || st.file_id().is_none() { fail std.sys.io(.Denied, "") }
+    let base = match std.os.target() {
+        .Linux => "/proc/self/fd/${dir.borrow().raw_fd()}",
+        .MacOs => "/.vol/${st.dev}/${st.inode}",
+        _ => fail std.sys.io(.Denied, ""),
+    }
+    let named = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(base))?
+    if named.file_id() != st.file_id() { fail std.sys.io(.Denied, "") }
+    base
+}
+
+priv fn open_dir(path: str, create: bool) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } if create => {
+            std.sys.Fs.create_dir(path)?
+            std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        },
+        _ => ?,
+    }
+}
+
+priv fn check_name(name: str) fails { std.sys.IoError } {
+    if name.is_empty() || name == "." || name == ".." || name.contains("\\") ||
+        std.text.find_byte_in(name, 0, name.len(), 0) != name.len() {
+        fail std.sys.io(.Invalid, "")
+    }
+}
+
+// Walk an existing path from / or the working directory. Never resolve a
+// symlink and then open its target by name.
+priv fn open_root(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { fail std.sys.io(.Invalid, "") }
+    let dir = open_dir(if path.starts_with("/") { "/" } else { "." }, false)?
+    errdefer std.sys.Fs.close_quiet(move dir)
+    for part in std.text.split_views(path, "/") {
+        if part.is_empty() || part == "." { continue }
+        check_name(part)?
+        let next = open_dir("${pinned_dir(dir)?}/$part", false)?
+        std.sys.Fs.close(std.mem.replace(mut dir, move next))?
+    }
+    move dir
+}
+
+// SystemFs opens with mode 0644 (subject to umask). Delay truncation until
+// fstat rules out hard links. No sibling file, rename or sync.
+priv fn write_leaf(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) || st.nlink != 1 { fail std.sys.io(.Denied, "") }
+        if st.len != 0 { std.sys.Fs.truncate(fd, 0)? }
+        std.sys.Fs.write_all(fd, data)?
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+/// Disposable fixtures only. The parent must exist. Errors never include the path.
+pub fn write_fixture_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        if path.ends_with("/") { fail std.sys.io(.Invalid, "") }
+        let name = std.path.file_name(path) ?? ""
+        check_name(name)?
+        let parent = std.path.parent(path) ?? "."
+        let dir = open_root(if parent.is_empty() { "." } else { parent })?
+        defer std.sys.Fs.close_quiet(move dir)
+        write_leaf("${pinned_dir(dir)?}/$name", data)?
+    } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, "") }
+}
+
+/// Writes UTF-8 directly. Never use for production state.
+pub fn write_fixture_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_fixture_bytes(path, text)?
+}
+
+priv fn write_entry(base: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = std.text.split_views(path, "/")
+    for part in parts { check_name(part)? }
+    if parts.len() == 1 { return write_leaf("$base/$path", text)? }
+    let dir = open_dir("$base/${parts[0]}", true)?
+    defer std.sys.Fs.close_quiet(move dir)
+    for i in 1..(parts.len() - 1) {
+        let next = open_dir("${pinned_dir(dir)?}/${parts[i]}", true)?
+        std.sys.Fs.close(std.mem.replace(mut dir, move next))?
+    }
+    write_leaf("${pinned_dir(dir)?}/${parts[parts.len() - 1]}", text)?
+}
+
+/// Writes relative UTF-8 fixtures under an existing root. Creates missing
+/// parents below it. A failure leaves earlier fixtures in place.
+pub fn write_fixture_tree(root: str, entries: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let dir = open_root(root)?
+        defer std.sys.Fs.close_quiet(move dir)
+        let base = pinned_dir(dir)?
+        for entry in entries { write_entry(base, entry.0, entry.1)? }
+    } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, "") }
+}

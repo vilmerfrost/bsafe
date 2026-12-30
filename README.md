@@ -1,13 +1,15 @@
 # bsafe
 
-The security library that the Blood tools share. Pure Blood `0.0.28`, no dependencies, no program, and one
-capability: `.Fs`. It answers three questions:
+The Blood tools share `bsafe` 0.3.0. It uses pure Blood `0.0.28`, has no dependencies or program, and needs
+only the `.Fs` capability. Existing 0.2.0 dependency grants still work.
 
 | Module | Question |
 |---|---|
 | `bsafe.fence` | Is this path the name of a secret? |
 | `bsafe.pinned` | Does this path stay inside the root, and is the file I opened the one I checked? |
 | `bsafe.redact` | Which parts of this text must nobody see? |
+| `bsafe.fixture` | How can a test create thousands of disposable files quickly? |
+| `bsafe.coverage` | Did the operation cover the requested scope and return all its results? |
 
 ```blood
 namespace app
@@ -193,12 +195,71 @@ It does not find:
 - values with harmless names inside a secret map: `secrets: { db: "x" }`
 - encoded text, such as a base64 Kubernetes secret under a harmless name
 
+## `bsafe.fixture`
+
+**Use these helpers only for disposable test data in a private scratch directory.** A reader can see a partial
+write. Keep `std.sys.Fs.write` for durable production state and `std.sys.Fs.write_atomic` for atomic replacement.
+
+```blood
+pub fn write_fixture_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError }
+pub fn write_fixture_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError }
+pub fn write_fixture_tree(root: str, entries: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError }
+```
+
+```blood
+test "source tree" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sources")?
+        defer std.r#test.TempDir.close(move tmp)?
+        bsafe.fixture.write_fixture_tree(tmp.path(), [("src/a.txt", "a"), ("src/b.txt", "b")])?
+        assert std.sys.Fs.read_text("${tmp.path()}/src/a.txt")? == "a"
+    }
+}
+```
+
+Single files need an existing parent. The tree helper takes an existing root and creates directories below it
+in entry order. Each pair holds a relative path and UTF-8 text. Empty components, `.`, `..`, backslashes and NUL
+bytes are invalid in entries. Errors keep the I/O kind and clear the path. Earlier writes remain in place.
+
+Use a real directory path, such as `TempDir.path()`. The writers reject `..` and symlinks even in the root path.
+Each lookup uses a held directory via Linux `/proc/self/fd` or macOS `/.vol`. The call fails if it cannot verify
+the directory identity. Blood's `ReadWriteCreateNoFollow` sets `O_NOFOLLOW` and creates files with mode `0644`
+subject to umask. The writer checks for a single-link regular file before truncating it, then writes and closes
+without a temporary file, rename or `fsync`. A concurrent rename can move a held directory, and another writer
+can still change the contents.
+
+## `bsafe.coverage`
+
+Use V01 metadata beside the operation's results. Both types derive `std.Json` and need no host services.
+
+```blood
+let meta = bsafe.coverage.EnvelopeMeta {
+    coverage: bsafe.coverage.ScopeCoverage {
+        requested_scope: "src", effective_scope: "src", scanned: 20,
+        excluded: 1, omitted: 2, partial_reason: .Some("read limit")
+    },
+    truncated: true, next_cursor: .Some("page-2")
+}
+assert !meta.is_complete()
+let json = std.json.encode(meta)
+```
+
+Use the same spelling for equivalent scopes. Count examined items in `scanned`, items skipped by policy in
+`excluded`, and other missing items in `omitted`. All three counts are `u64`. Set `partial_reason` when the
+operation cannot cover the scope, even when the missing count is unknown. The two optional strings use
+`.None` for absence. The two gap counts default to zero and `truncated` defaults to false.
+
+`ScopeCoverage.is_complete()` requires matching nonempty scopes, zero exclusions and omissions, and no partial
+reason. A scan of an empty directory can report zero items. `EnvelopeMeta.is_complete()` also requires an
+untruncated result with no next cursor. Check it before treating zero matches as proof of absence.
+
 ## Develop
 
 ```sh
 blood check && blood lint && blood test
 blood test --seeds 3000 -k "redact: no part"   # random passwords and keys cut anywhere
 blood test --seeds 1000 -k "fence parity"      # random paths and patterns against the fence of 0.1.0
+BLOOD_NO_VERDICT_CACHE=1 blood test -k "fixture: 2000" --show-output
 blood bench -k fence
 bsynth scan --repo . --json
 ```

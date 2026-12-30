@@ -1,0 +1,97 @@
+namespace bsafe.fixture
+
+test "fixture: 2000 nested files in under two seconds with exact contents" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fixtures")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let entries: Vec<(str, str)> = Vec.with_capacity(2000)
+        for i in 0..2000 {
+            entries.push(("src/group-${i % 20}/$i.txt", "fixture $i · π\n"))
+        }
+        let start = std.perf.now_ns()
+        write_fixture_tree(root, entries)?
+        let elapsed = std.perf.now_ns() - start
+        std.sys.Stdio.eprintln("2000 fixture writes: $elapsed ns")
+        assert elapsed < 2_000_000_000
+        for entry in entries {
+            assert std.sys.Fs.read_text("$root/${entry.0}")? == entry.1
+        }
+    }
+}
+
+// Swap the parent just before the file open. The lookup must still use the
+// held directory, even when the path that led to it now points elsewhere.
+layer SwapParent(parent: str, link: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .ReadWriteCreateNoFollow { std.sys.Fs.exchange(parent, link)? }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "fixture: the final open stays in the pinned parent after a swap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fixtures")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir("$root/other")?
+        std.sys.Fs.symlink("$root/other", "$root/swap")?
+        provide { SwapParent("$root/dir", "$root/swap") } {
+            write_fixture_tree(root, [("dir/file", "inside")])?
+        }
+        assert !std.sys.Fs.exists("$root/other/file")?
+        assert std.sys.Fs.read_text("$root/swap/file")? == "inside"
+    }
+}
+
+test "fixture: binary, shorter and empty writes keep the same inode" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fixtures")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let file = "${tmp.path()}/data"
+        let bytes: Vec<u8> = [0, 255, 0, 128]
+        write_fixture_bytes(file, bytes)?
+        assert std.sys.Fs.read(file)? == bytes
+        let id = std.sys.Fs.stat(file)?.file_id()
+        write_fixture_text(file, "x")?
+        assert std.sys.Fs.read_text(file)? == "x"
+        write_fixture_text(file, "")?
+        assert std.sys.Fs.read(file)?.is_empty()
+        assert std.sys.Fs.stat(file)?.file_id() == id
+    }
+}
+
+priv fn refused(root: str, name: str) -> bool needs { std.sys.Fs } {
+    try {
+        write_fixture_tree(root, [(name.clone(), "changed")])?
+        false
+    } catch { std.sys.IoError { path, .. } => path.is_empty() }
+}
+
+test "fixture: refuse traversal, symlinks, and multiply linked files before truncation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fixtures")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let top = tmp.path()
+        let root = "$top/tree"
+        std.sys.Fs.create_dir(root)?
+        write_fixture_text("$top/target", "original")?
+        std.sys.Fs.symlink(top, "$root/out")?
+        std.sys.Fs.symlink("$top/target", "$root/link")?
+        std.sys.Fs.symlink("$top/missing", "$root/dangling")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$top/target"), std.path.OsPath.from_str("$root/hard"))?
+        for name in ["", ".", "..", "a/../target", "../target", "$top/target", "a//b", "a/", "a\\b",
+                     "a\0b", "out/sub/file", "link", "dangling", "hard"] {
+            assert refused(root, name)
+        }
+        assert refused("$root/out", "target")
+        assert refused("$root/out/.", "target")
+        assert (try write_fixture_text("$root/link", "changed")).is_err()
+        assert (try write_fixture_text("$root/out/target", "changed")).is_err()
+        assert !std.sys.Fs.exists("$top/sub")?
+        assert !std.sys.Fs.exists("$top/missing")?
+        assert !std.sys.Fs.exists("$root/a")?
+        assert std.sys.Fs.read_text("$top/target")? == "original"
+    }
+}

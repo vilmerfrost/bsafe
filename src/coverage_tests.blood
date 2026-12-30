@@ -1,0 +1,43 @@
+namespace bsafe.coverage
+
+test "coverage: empty results can be complete, missing or narrower scopes cannot" {
+    let scope = ScopeCoverage { requested_scope: "src", effective_scope: "src", scanned: 0 }
+    let meta = EnvelopeMeta { coverage: scope.clone() }
+    assert scope.is_complete()
+    assert meta.is_complete()
+    assert std.json.decode<EnvelopeMeta>(std.json.encode(meta))?.is_complete()
+    scope.effective_scope = "src/lib"
+    assert !scope.is_complete()
+    scope.requested_scope = ""
+    scope.effective_scope = ""
+    assert !scope.is_complete()
+}
+
+test "coverage: each gap prevents a complete answer" {
+    let meta = EnvelopeMeta {
+        coverage: ScopeCoverage { requested_scope: ".", effective_scope: ".", scanned: 42 }
+    }
+    meta.coverage.excluded = 1
+    assert !meta.is_complete()
+    meta.coverage.excluded = 0
+    meta.coverage.omitted = 1
+    assert !meta.is_complete()
+    meta.coverage.omitted = 0
+    meta.coverage.partial_reason = .Some("limit")
+    assert !meta.is_complete()
+    meta.coverage.partial_reason = .None
+    meta.truncated = true
+    assert !meta.is_complete()
+    meta.truncated = false
+    meta.next_cursor = .Some("next")
+    assert !meta.is_complete()
+    meta.next_cursor = .None
+    assert meta.is_complete()
+}
+
+test "coverage: V01 wire names and values survive a JSON round trip" {
+    let wire = r#"{"coverage":{"requested_scope":".","effective_scope":"src","scanned":23,"excluded":2,"omitted":3,"partial_reason":"budget"},"truncated":true,"next_cursor":"page 2"}"#
+    let meta = std.json.decode<EnvelopeMeta>(wire)?
+    assert !meta.is_complete()
+    assert std.json.encode(meta) == wire
+}
