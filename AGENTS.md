@@ -7,7 +7,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ## What this package is
 
-Other Blood tools link `bsafe` 0.3.0. Its public API is in [README.md](README.md); change both together.
+Other Blood tools link `bsafe` 0.4.0. Its public API is in [README.md](README.md); change both together.
 
 - Blood only. No other language, wrapper or script, tests included.
 - `caps: [.Fs]` and nothing more. No process, network, environment or terminal access, no `main`, no dependencies.
@@ -38,11 +38,33 @@ Other Blood tools link `bsafe` 0.3.0. Its public API is in [README.md](README.md
   A partial reason, truncation or continuation must prevent a complete result.
 - Run the 2,000-file check on macOS and Linux. Verify all contents and keep the write phase under two seconds.
 
+## Handles, cursors and the index (V04, V14, V06)
+
+- **`src/handle.blood`:** an envelope or a cursor names something and permits nothing. Do not describe their hashes as proof of who
+  wrote them. `decode_envelope` accepts only what `encode_envelope` writes, byte for byte. Any new field needs a new version.
+- Redact a payload string by string, never as one text, so that it stays JSON. `audit_export_envelope` never fails and never shows
+  a secret or an absolute home path. A new way to write such a path gets a line in the `homes` list of its test.
+- A cursor holds hashes and a plain hint. Anything that may be a path is hashed in `encode_cursor` too, not only in
+  `CursorToken.new`. Keep the four errors apart, and keep text from the input out of all errors.
+- **`src/index.blood`:** `.Fs` only. No lock, database or FFI. Publish with `std.sys.Fs.write_atomic`. Change `INDEX_SCHEMA` with
+  every change of the format, and with every change of an order, because the searches rely on the stored order.
+- The fence stands in three places: the extractor, the writer and the reader. Keep all three.
+- **`src/index_lex.blood` and `src/index_extract.blood`:** one pass, no failure on broken code, and time in proportion to the
+  length. A loop that looks ahead needs a limit. A new shape gets a line in the exact list of its language's test, and a piece in
+  the `hostile text` test. Strings do not go into signatures, and names from strings go through `safe_name`.
+- After a change to a parser, compare it with another parser over a real code base. The exact lists in the tests came from that.
+- Keep the limits in the `time: 200 files` test: 500 ms to build and write, 100 ms to read, merge and query.
+
 ## Before you commit
 
 ```sh
 blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
+BLOOD_NO_VERDICT_CACHE=1 blood test --release
 blood test --seeds 3000 -k "redact: no part"
 blood test --seeds 1000 -k "fence parity"
 bsynth scan --repo . --json
+blint check --repo . --pack blood --json
+blint check --repo . --pack docs --json
 ```
+
+Run the first two lines and `bsynth` on Linux x86-64 as well.

@@ -1,0 +1,217 @@
+namespace bsafe.handle
+
+// Every secret, name and path in this file is made up.
+
+fn sample() -> HandleEnvelope {
+    HandleEnvelope {
+        kind: .Search, handle_id: "search:7f3a", repo_hash: "a1b2c3d4e5f60718", tree_hash: "0f1e2d3c4b5a6978", trace_id: "trace-1",
+        created_epoch_ms: 1_750_000_000_123, ok: true, summary: "3 matches in 2 files",
+        payload_json: r#"{ "count": 3, "ratio": 1.50, "files": ["a", "b"], "big": 18446744073709551616, "none": null }"#,
+    }
+}
+
+fn fails_with(env: HandleEnvelope) -> Option<EnvelopeErr> { try { encode_envelope(env)?; Option.None } catch { e => .Some(e) } }
+fn refused(raw: str) -> Option<EnvelopeErr> { try { decode_envelope(raw)?; Option.None } catch { e => .Some(e) } }
+fn bad(field: str) -> Option<EnvelopeErr> { .Some(.BadField { field: field.clone() }) }
+
+/// The same body with a right tag, so that only the check under test can refuse it.
+fn signed(change: (mut Wire) -> ()) -> str fails { std.json.Bad, EnvelopeErr } {
+    let w = std.json.decode<Wire>(encode_envelope(sample())?)?
+    change(mut w)
+    w.tag = wire_tag(w)
+    std.json.encode(w)
+}
+
+test "envelope: comes back exactly, and equal envelopes give equal text" {
+    for kind in [HandleKind.Prep, .Prove, .Search, .Diff, .Check, .Test, .Index, .Custom { name: "bench-2" }] {
+        let env = HandleEnvelope { kind: kind.clone(), ..sample() }
+        let text = encode_envelope(env)?
+        assert decode_envelope(text)? == env
+        assert encode_envelope(env)? == text
+        assert !text.contains("\n")
+    }
+    let odd = HandleEnvelope { summary: "\u{E5}\"\\\n\0 $$", created_epoch_ms: std.u64.MAX, ok: false, trace_id: "", payload_json: " [1e400, \"\\u00e5\"] ", ..sample() }
+    assert decode_envelope(encode_envelope(odd)?)? == odd
+}
+
+test "envelope: only the exact form is accepted" {
+    let text = encode_envelope(sample())?
+    for raw in ["", "{}", "null", "[]", "[1]", " $text", "$text\n", "$text$text", text.replace("{\"v\":1,", "{ \"v\":1,"), text.replace("{\"v\":1,", "{\"v\":1,\"v\":1,"),
+                text.replace("{\"v\":1,", "{\"v\":1,\"extra\":1,"), text.replace("\"ok\":true,", ""), text.replace("\"ok\":true", "\"ok\":1"),
+                text.replace("search:7f3a", "\\u0073earch:7f3a")] {
+        assert refused(raw) == .Some(.Malformed)
+    }
+    assert refused(text.replace("{\"v\":1,", "{\"v\":2,")) == .Some(.UnsupportedVersion { got: 2 })
+    assert refused("{\"v\":7,\"new\":[]}") == .Some(.UnsupportedVersion { got: 7 })
+    assert refused(std.text.repeat("x", MAX_ENVELOPE_BYTES + 1)) == .Some(.TooLarge)
+}
+
+test "envelope: every changed byte is refused" {
+    let text = encode_envelope(sample())?
+    let raw = std.bytes.of_str(text)
+    for i in 0..raw.len() {
+        let copy = raw.clone()
+        copy[i] = if raw[i] == '1' { '2' } else { '1' }
+        assert refused(std.text.from_utf8_slice(copy)?).is_some()
+        assert refused(text[0..i]).is_some()
+    }
+    assert refused(text.replace("\"ok\":true", "\"ok\":false")) == .Some(.BadTag)
+    assert refused(text.replace("3 matches", "4 matches")) == .Some(.BadTag)
+}
+
+test "envelope: a right tag does not save a wrong field" {
+    assert refused(signed { mut _w => () }?).is_none()
+    assert refused(signed { mut w => w.kind = "party" }?) == bad("kind")
+    assert refused(signed { mut w => w.kind = "custom:prep" }?) == bad("kind")
+    assert refused(signed { mut w => w.id = "" }?) == bad("handle_id")
+    assert refused(signed { mut w => w.repo = "/srv/app" }?) == bad("repo_hash")
+    assert refused(signed { mut w => w.payload = "{" }?) == .Some(.BadPayload)
+}
+
+test "envelope: names have no room for a path or a secret" {
+    for id in ["", "a/b", "a\\b", "a b", "\u{E5}", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", std.text.repeat("a", 129)] {
+        assert fails_with(HandleEnvelope { handle_id: id.clone(), ..sample() }) == bad("handle_id")
+        assert fails_with(HandleEnvelope { repo_hash: id.clone(), ..sample() }) == bad("repo_hash")
+        assert fails_with(HandleEnvelope { tree_hash: id.clone(), ..sample() }) == bad("tree_hash")
+        if !id.is_empty() { assert fails_with(HandleEnvelope { trace_id: id.clone(), ..sample() }) == bad("trace_id") }
+        assert fails_with(HandleEnvelope { kind: .Custom { name: id.clone() }, ..sample() }) == bad("kind")
+    }
+    for name in ["Search", "search", "a.b", "a:b", std.text.repeat("a", 33)] { assert fails_with(HandleEnvelope { kind: .Custom { name: name.clone() }, ..sample() }) == bad("kind") }
+    for id in ["0123456789abcdef0123456789abcdef01234567", std.text.repeat("0123456789abcdef", 4), "v1.2.3_x-y:z"] { assert fails_with(HandleEnvelope { handle_id: id.clone(), ..sample() }).is_none() }
+    for json in ["", "{", "{} {}", "{'a':1}", "nul", "[1,]", std.text.repeat("[", 200_000)] {
+        assert fails_with(HandleEnvelope { payload_json: json.clone(), ..sample() }) == .Some(.BadPayload)
+    }
+    assert fails_with(HandleEnvelope { version: 2, ..sample() }) == .Some(.UnsupportedVersion { got: 2 })
+    assert fails_with(HandleEnvelope { summary: std.text.repeat("x ", MAX_ENVELOPE_BYTES / 2), ..sample() }) == .Some(.TooLarge)
+}
+
+fn leaky_payload() -> str {
+    r#"{"env":{"DB_PASSWORD":"hunter2-one","port":5432},"list":["--password","hunter2-two","-v"],"pair":["API_KEY","hunter2-three"],
+"row":{"name":"DB_PASSWORD","value":"hunter2-four"},"pin":{"secret":[1234567,{"x":"hunter2-five"}],"ok":true},"url":"postgres://u:hunter2-six@db/x",
+"esc":"gh\u0070_abcdefghijklmnopqrstuvwxyz0123456789","log":"line one\nAuthorization: Bearer abcdefghijklmnop.hunter2-seven\nline three",
+"ghp_zyxwvutsrqponmlkjihgfedcba9876543210":1,"token_count":12,"note":"kept"}"#
+}
+
+test "envelope: secrets are gone, and the payload is still JSON" {
+    let env = HandleEnvelope { summary: "login failed for postgres://u:hunter2-sum@db/x", payload_json: leaky_payload(), ..sample() }
+    for text in [encode_envelope(env)?, audit_export_envelope(env)] {
+        for part in ["hunter2", "ghp_", "gh\\u0070", "abcdefghijklmnop", "zyxwv", "1234567"] {
+            if text.contains(part) { std.test.assert_eq("left in: $text", part, "") }
+        }
+    }
+    let back = decode_envelope(encode_envelope(env)?)?
+    let v = std.json.Value.parse(back.payload_json)?
+    assert v.get("note")?.as_str() == .Some("kept")
+    assert v.get("token_count")?.as_u64() == .Some(12)
+    assert v.get("env")?.get("port")?.as_u64() == .Some(5432)
+    assert v.get("pin")?.get("ok")?.as_bool() == .Some(true)
+    assert v.get("list")?.at(2)?.as_str() == .Some("-v")
+    assert (v.get("log")?.as_str() ?? "").contains("line three")
+    // What came back holds nothing more to hide.
+    assert decode_envelope(encode_envelope(back)?)? == back
+}
+
+test "audit export: no secret, no home path, and never an error" {
+    let homes = [
+        "/Users/ada/src/app", "/home/ada/src/app", "C:\\Users\\Ada Byron\\src", "c:/users/ada/src", "file:///Users/ada/src", "/mnt/c/Users/ada/x",
+        "/var/home/ada/x", "/System/Volumes/Data/Users/ada/x", "%2FUsers%2Fada%2Fsrc", "cwd%3D%2Fhome%2Fada", "\\\\?\\C:\\Users\\ada", "//Users//ada//x", "/USERS/ADA/x",
+        "~ada/src", "-Users-ada-src-app", "/srv/logs/-Users-ada-src/x", "host:/home/ada/x", "(/Users/ada)", "-I/Users/ada/include", "PATH=/bin:/Users/ada/bin", "/root/ada", "/var/root/ada",
+    ]
+    for path in homes {
+        for text in [path.clone(), "opened $path today", "\"$path\", next", "a\n$path\nb"] {
+            let got = strip_home_paths(text)
+            if std.text.ascii_lower_str(got).contains("ada") { std.test.assert_eq("left in: $text", got, "") }
+            std.test.assert_eq("twice: $text", strip_home_paths(got), got)
+        }
+        let env = HandleEnvelope { summary: "read $path", handle_id: path.clone(), payload_json: "{${std.json.encode(path)}:[${std.json.encode(path)}]}", ..sample() }
+        let out = audit_export_envelope(env)
+        if std.text.ascii_lower_str(out).contains("ada") { std.test.assert_eq("left in: $path", out, "") }
+        std.json.Value.parse(std.json.Value.parse(out)?.get("payload")?.as_str() ?? "")?
+    }
+    assert strip_home_paths("opened /Users/ada/x today") == "opened [HOME] today"
+    for same in ["", "src/home/index.ts", "src/Users/list.tsx", "/usr/home", "/home", "/Users/", "/srv/app/x", "~/src", "~3/4 of it", "a - b", "tom\u{E5}/home/x", "/roots/x", "100% /etc/hosts", "-home"] {
+        std.test.assert_eq("changed", strip_home_paths(same), same)
+    }
+    let broken = HandleEnvelope { kind: .Custom { name: "/Users/ada" }, repo_hash: "a b", payload_json: "password=hunter2", ..sample() }
+    let out = audit_export_envelope(broken)
+    assert !out.contains("ada") && !out.contains("hunter2")
+    let v = std.json.Value.parse(out)?
+    assert v.get("payload")?.as_str() == .Some("\"[REDACTED]\"")
+    assert v.get("kind")?.as_str() == .Some("[REDACTED]")
+    assert v.get("created_ms")?.as_u64() == .Some(sample().created_epoch_ms)
+    assert refused(audit_export_envelope(sample())) == .Some(.Malformed)
+}
+
+test "audit export: long hostile text takes time in proportion to its length" {
+    let start = std.perf.now_ns()
+    for piece in ["/", "%2F", "~a", "/Users", "-Users-", "\\", "C:", "a/home/", "/home/a ", "%2"] {
+        let _ = strip_home_paths(std.text.repeat(piece, 200_000 / piece.len()))
+    }
+    assert std.perf.now_ns() - start < 5_000_000_000
+}
+
+fn cursor() -> CursorToken { CursorToken.new("/srv/app?q=find", "commit:abc", 250, 50, "parse_line") }
+
+test "cursor: comes back exactly" {
+    let edges: Vec<u64> = [0, 1, 255, 4_294_967_296, std.u64.MAX]
+    for offset in edges {
+        for limit in edges {
+            for hint in ["", "main", "a_b-c:d9", std.text.repeat("k", 64)] {
+                let tok = CursorToken.new("/srv/app", "tree one", offset, limit, hint)
+                let text = encode_cursor(tok)
+                assert decode_and_revalidate_cursor(text, tok.scope_hash, tok.tree_fingerprint) == .Ok(tok.clone())
+                assert decode_and_revalidate_cursor(text, "/srv/app", "tree one") == .Ok(tok.clone())
+                assert encode_cursor(tok) == text
+                assert tok.key_hint == hint
+                assert text.starts_with("bcur_v1_")
+                for b in std.bytes.of_str(text) { assert std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+            }
+        }
+    }
+}
+
+test "cursor: each failure has its own name" {
+    let tok = cursor()
+    let text = encode_cursor(tok)
+    let scope = tok.scope_hash.clone()
+    let tree = tok.tree_fingerprint.clone()
+    assert decode_and_revalidate_cursor(text, "/srv/other", tree) == .Err(.ScopeMismatch)
+    assert decode_and_revalidate_cursor(text, scope, "commit:abd") == .Err(.StaleTree)
+    assert decode_and_revalidate_cursor(text, "/srv/other", "commit:abd") == .Err(.ScopeMismatch)
+    assert decode_and_revalidate_cursor(text.replace("_v1_", "_v2_"), scope, tree) == .Err(.UnsupportedVersion)
+    assert decode_and_revalidate_cursor(encode_cursor(CursorToken { schema_ver: 9, ..tok.clone() }), scope, tree) == .Err(.UnsupportedVersion)
+    for raw in ["", "bcur", "bcur_v", "bcur_v_", "bcur_v1", "bcur_v1_", "bcur_vx_AAAA", "bcur_v1_AAAA", "$text=", "$text ", " $text", "${text}A", text.replace("bcur", "BCUR"), std.text.repeat("bcur_v1_", 1000)] {
+        assert decode_and_revalidate_cursor(raw, scope, tree) == .Err(.Malformed)
+    }
+    let raw = std.bytes.of_str(text)
+    for i in 8..raw.len() {
+        let copy = raw.clone()
+        copy[i] = if raw[i] == 'A' { 'B' } else { 'A' }
+        assert decode_and_revalidate_cursor(std.text.from_utf8_slice(copy)?, scope, tree) == .Err(.Malformed)
+        assert decode_and_revalidate_cursor(text[0..i], scope, tree) == .Err(.Malformed)
+    }
+}
+
+test "cursor: raw paths and secrets do not get out" {
+    let leaks = ["/Users/ada/private/ledger.py", "private/ledger.py", "ledger.py", "C:\\work\\ledger", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "a ledger", ".env"]
+    for raw in leaks {
+        // Built by hand, past `CursorToken.new`.
+        let tok = CursorToken { scope_hash: raw.clone(), tree_fingerprint: raw.clone(), offset: 1, limit: 2, key_hint: raw.clone() }
+        let text = encode_cursor(tok)
+        let inside = std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(text[8..]), .UrlNoPad)?)
+        for part in ["ada", "ledger", "ghp_", ".env", "/", "\\"] { assert !text.contains(part) && !inside.contains(part) }
+        let back = decode_and_revalidate_cursor(text, raw, raw)?
+        assert back == CursorToken.new(raw, raw, 1, 2, raw)
+        assert back.key_hint == safe_hint(raw) && back.key_hint.starts_with("h:")
+        assert encode_cursor(back) == text
+    }
+    for e in [CursorErr.Malformed, .UnsupportedVersion, .ScopeMismatch, .StaleTree] { assert !e.message().contains("/") && !"$e".contains("/") }
+    for e in [EnvelopeErr.Malformed, .UnsupportedVersion { got: 3 }, .BadField { field: "kind" }, .BadPayload, .BadTag, .TooLarge] { assert !e.message().is_empty() && !e.message().contains("/") }
+}
+
+test "hashes: the parts and the label both count" {
+    assert scope_hash(["ab", "c"]) != scope_hash(["a", "bc"])
+    assert scope_hash(["a"]) != tree_fingerprint(["a"])
+    assert scope_hash([]) != scope_hash([""])
+    assert scope_hash(["a"]).len() == 32
+}

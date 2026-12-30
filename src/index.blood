@@ -1,0 +1,784 @@
+namespace bsafe.index
+
+// One index of a repository for all tools: a snapshot of a commit, and for each worktree an overlay with the files that
+// differ from it. Every list is stored in the order in which it is searched, so a reader sorts nothing. Files are
+// replaced by rename and never locked: a reader has the old index or the new one, whole.
+
+/// The format that this version writes and reads.
+pub const INDEX_SCHEMA: u32 = 1
+/// Larger index files are refused before they are read.
+pub const MAX_INDEX_BYTES: u64 = 1_073_741_824
+const MAGIC: str = "BIDX1\n"
+/// Magic, schema, part and the lengths of the two sections.
+const HEADER: u64 = 27
+const SNAPSHOT_PART: u8 = 'S'
+const OVERLAY_PART: u8 = 'O'
+
+@derive(Copy, Eq, Show)
+pub enum IndexLang { Blood, Python, TypeScript, JavaScript, Vue, Sql, Shell, Markdown, Other }
+
+@derive(Copy, Eq, Show)
+pub enum SymbolKind { Fn, Method, Class, Struct, Enum, Trait, Const, Test, Route, Table, Heading, Other }
+
+@derive(Copy, Eq, Show)
+pub enum EdgeKind { Direct, Method, StringDispatch, Route, Sql, Queue }
+
+const LANGS: [IndexLang; 9] = [.Blood, .Python, .TypeScript, .JavaScript, .Vue, .Sql, .Shell, .Markdown, .Other]
+const SYMBOL_KINDS: [SymbolKind; 12] = [.Fn, .Method, .Class, .Struct, .Enum, .Trait, .Const, .Test, .Route, .Table, .Heading, .Other]
+const EDGE_KINDS: [EdgeKind; 6] = [.Direct, .Method, .StringDispatch, .Route, .Sql, .Queue]
+
+/// `rel_path` is relative to the root of the repository, with `/`. `content_hash` is the first half of a SHA-256.
+@derive(Eq, Show)
+pub struct FileEntry {
+    rel_path: str, size_bytes: u64, mtime_ns: i64, content_hash: str, lang: IndexLang, is_test: bool, line_count: u64,
+}
+
+/// Lines count from 1, and `end_line` is inside the symbol.
+@derive(Eq, Show)
+pub struct SymbolEntry {
+    name: str, qualified_name: str, kind: SymbolKind, file_path: str, start_line: u64, end_line: u64, signature: str,
+    is_pub: bool, is_test: bool,
+}
+
+/// `target` is a module name, or a path from the root without its extension when the import was relative.
+/// `alias` is the name after `as`, `*`, or the default name of a JavaScript import. Names in braces are left out.
+@derive(Eq, Show)
+pub struct ImportEdge { file_path: str, target: str, alias: str, line: u64, is_relative: bool }
+
+/// `caller_sym` is the qualified name of the symbol around the call, or empty. `callee_name` is as written.
+@derive(Eq, Show)
+pub struct CallEdge { file_path: str, caller_sym: str, callee_name: str, line: u64, edge_kind: EdgeKind }
+
+/// What `extract_file_facts` finds in one file.
+@derive(Eq, Show)
+pub struct FileFacts { file: FileEntry, symbols: Vec<SymbolEntry> = [], imports: Vec<ImportEdge> = [], calls: Vec<CallEdge> = [] }
+
+/// The index of one commit.
+@derive(Eq, Show)
+pub struct CodeSnapshot {
+    commit_sha: str, tree_hash: str, built_epoch_ms: u64,
+    files: Vec<FileEntry> = [], symbols: Vec<SymbolEntry> = [], imports: Vec<ImportEdge> = [], calls: Vec<CallEdge> = [],
+}
+
+/// What a worktree has on top of the snapshot of `base_commit_sha`. The other lists hold the facts of the added and the
+/// modified files only.
+@derive(Eq, Show)
+pub struct WorktreeOverlay {
+    worktree_hash: str, base_commit_sha: str, built_epoch_ms: u64,
+    added_files: Vec<FileEntry> = [], modified_files: Vec<FileEntry> = [], deleted_paths: Vec<str> = [],
+    symbols: Vec<SymbolEntry> = [], imports: Vec<ImportEdge> = [], calls: Vec<CallEdge> = [],
+}
+
+/// No variant holds a path. After `Missing`, `Corrupt`, `UnsupportedVersion` and `StaleOverlay`, build it again.
+@derive(Eq, Show)
+pub enum IndexErr {
+    Missing, Corrupt, UnsupportedVersion { got: u64 }, StaleOverlay, BadWorktreeHash, Invalid { why: str }, Io { kind: std.sys.IoKind },
+}
+
+pub fn IndexErr.message(e: IndexErr) -> str {
+    match e {
+        .Missing => "there is no index file",
+        .Corrupt => "the index file is damaged",
+        .UnsupportedVersion { got } => "index version $got is not supported",
+        .StaleOverlay => "the overlay belongs to another commit than the snapshot",
+        .BadWorktreeHash => "a worktree hash has 1 to 64 letters, digits, `_` or `-`",
+        .Invalid { why } => "the index cannot be written: $why",
+        .Io { kind: _ } => "the index file could not be read or written",
+    }
+}
+
+// ---- Order
+
+/// The part of a callee that calls are sorted by: `check` in `fence.check`. Paths and prose keep their dots.
+priv fn last_name(name: str) -> [u8] from { name } {
+    let s: [u8] = name
+    for b in s { if b == '/' || b == ' ' { return s } }
+    match std.bytes.rfind_byte(s, '.') { .Some(dot) => s[dot + 1..], .None => s }
+}
+
+priv fn order_files(a: FileEntry, b: FileEntry) -> std.Ordering { std.text.cmp(a.rel_path, b.rel_path) }
+
+priv fn order_symbols(a: SymbolEntry, b: SymbolEntry) -> std.Ordering {
+    let c = std.text.cmp(a.name, b.name)
+    if c != .Equal { return c }
+    let c = std.text.cmp(a.file_path, b.file_path)
+    if c != .Equal { return c }
+    let c = a.start_line.cmp(b.start_line)
+    if c != .Equal { return c }
+    std.text.cmp(a.qualified_name, b.qualified_name)
+}
+
+priv fn order_imports(a: ImportEdge, b: ImportEdge) -> std.Ordering {
+    let c = std.text.cmp(a.target, b.target)
+    if c != .Equal { return c }
+    let c = std.text.cmp(a.file_path, b.file_path)
+    if c != .Equal { return c }
+    let c = a.line.cmp(b.line)
+    if c != .Equal { return c }
+    std.text.cmp(a.alias, b.alias)
+}
+
+priv fn order_calls(a: CallEdge, b: CallEdge) -> std.Ordering {
+    let c = std.bytes.cmp(last_name(a.callee_name), last_name(b.callee_name))
+    if c != .Equal { return c }
+    let c = std.text.cmp(a.file_path, b.file_path)
+    if c != .Equal { return c }
+    let c = a.line.cmp(b.line)
+    if c != .Equal { return c }
+    let c = std.text.cmp(a.callee_name, b.callee_name)
+    if c != .Equal { return c }
+    let c = std.text.cmp(a.caller_sym, b.caller_sym)
+    if c != .Equal { return c }
+    edge_code(a.edge_kind).cmp(edge_code(b.edge_kind))
+}
+
+priv fn in_order<T>(xs: [T], order: |T, T| -> std.Ordering) -> bool {
+    for i in 1..std.num.max(xs.len(), 1) { if order(xs[i - 1], xs[i]) == .Greater { return false } }
+    true
+}
+
+/// Puts the facts of many files into one snapshot. Give every file once.
+pub fn CodeSnapshot.from_facts(commit_sha: str, tree_hash: str, built_epoch_ms: u64, move facts: Vec<FileFacts>) -> CodeSnapshot {
+    let snap = CodeSnapshot { commit_sha: commit_sha.clone(), tree_hash: tree_hash.clone(), built_epoch_ms }
+    for one in move facts {
+        let FileFacts { file, symbols, imports, calls } = move one
+        snap.files.push(move file)
+        std.Vec.append_move(mut snap.symbols, move symbols)
+        std.Vec.append_move(mut snap.imports, move imports)
+        std.Vec.append_move(mut snap.calls, move calls)
+    }
+    snap.files.sort_by(order_files)
+    sort_facts(mut snap.symbols, mut snap.imports, mut snap.calls)
+    snap
+}
+
+/// Puts the facts of the changed files into one overlay. `worktree_hash` names its file: see `worktree_hash`.
+pub fn WorktreeOverlay.from_facts(worktree_hash: str, base_commit_sha: str, built_epoch_ms: u64, move added: Vec<FileFacts>, move modified: Vec<FileFacts>, move deleted_paths: Vec<str>) -> WorktreeOverlay {
+    let a = CodeSnapshot.from_facts("", "", 0, move added)
+    let m = CodeSnapshot.from_facts("", "", 0, move modified)
+    let CodeSnapshot { files: added_files, symbols, imports, calls, .. } = move a
+    let CodeSnapshot { files: modified_files, symbols: more_symbols, imports: more_imports, calls: more_calls, .. } = move m
+    let deleted = move deleted_paths
+    deleted.sort()
+    WorktreeOverlay {
+        worktree_hash: worktree_hash.clone(), base_commit_sha: base_commit_sha.clone(), built_epoch_ms,
+        added_files, modified_files, deleted_paths: deleted,
+        symbols: merged(move symbols, move more_symbols, order_symbols),
+        imports: merged(move imports, move more_imports, order_imports),
+        calls: merged(move calls, move more_calls, order_calls),
+    }
+}
+
+priv fn sort_facts(mut symbols: Vec<SymbolEntry>, mut imports: Vec<ImportEdge>, mut calls: Vec<CallEdge>) {
+    symbols.sort_by(order_symbols)
+    imports.sort_by(order_imports)
+    calls.sort_by(order_calls)
+}
+
+priv fn is_before<T>(rest: std.VecDeque<T>, x: T, order: |T, T| -> std.Ordering) -> bool {
+    if rest.front() is .Some(first) { order(first, x) == .Less } else { false }
+}
+
+/// Two sorted lists as one.
+priv fn merged<T>(move base: Vec<T>, move extra: Vec<T>, order: |T, T| -> std.Ordering) -> Vec<T> {
+    if extra.is_empty() { return base }
+    if base.is_empty() { return extra }
+    let out: Vec<T> = Vec.with_capacity(base.len() + extra.len())
+    let rest = std.VecDeque.with_capacity<T>(extra.len())
+    for x in move extra { rest.push_back(move x) }
+    for x in move base {
+        while is_before(rest, x, order) { if rest.pop_front() is .Some(first) { out.push(move first) } }
+        out.push(move x)
+    }
+    while rest.pop_front() is .Some(first) { out.push(move first) }
+    out
+}
+
+// ---- What may be in an index
+
+/// Whether an index may hold this path: relative, without `..`, an empty segment, `\` or a control character, and not
+/// refused by the default `bsafe.fence`.
+pub fn is_indexable(rel_path: str) -> bool { is_allowed(bsafe.fence.FencePolicy.default(), rel_path) }
+
+priv fn is_allowed(policy: bsafe.fence.FencePolicy, rel_path: str) -> bool {
+    is_plain_path(rel_path) && bsafe.fence.check_path(policy, rel_path).is_allowed()
+}
+
+priv fn is_plain_path(path: str) -> bool {
+    let s: [u8] = path
+    let from: u64 = 0
+    for i in 0..s.len() + 1 {
+        if i < s.len() && s[i] != '/' {
+            if s[i] < ' ' || s[i] == '\\' || s[i] == 127 { return false }
+            continue
+        }
+        let n = i - from
+        if n == 0 || (n == 1 && s[from] == '.') || (n == 2 && s[from] == '.' && s[from + 1] == '.') { return false }
+        from = i + 1
+    }
+    true
+}
+
+priv fn check_files(files: [FileEntry]) fails { IndexErr } {
+    let policy = bsafe.fence.FencePolicy.default()
+    for i in 0..files.len() {
+        if !is_allowed(policy, files[i].rel_path) { fail .Invalid { why: "a file path is not allowed in an index" } }
+        if i > 0 && order_files(files[i - 1], files[i]) != .Less { fail .Invalid { why: "a file is there twice" } }
+    }
+}
+
+// ---- Encoding
+
+/// Numbers go to one section and text to the other, so that the reader checks UTF-8 once for the whole file. Each
+/// different text is there once, and a record names it by its number.
+priv struct Enc { ints: std.bytes.Bytes, lengths: std.bytes.Bytes, text: std.bytes.Bytes, known: Map<str, u64> }
+
+priv fn Enc.new() -> Enc { Enc { ints: std.bytes.Bytes.new(), lengths: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), known: Map.new() } }
+
+priv fn put_number(mut out: std.bytes.Bytes, x: u64) {
+    let v = x
+    while v >= 128 { out.push_byte((v & 127).to_u8() | 128); v = v >> 7 }
+    out.push_byte(v.to_u8())
+}
+
+priv fn put(mut e: Enc, x: u64) { put_number(mut e.ints, x) }
+
+priv fn put_text(mut e: Enc, s: str) {
+    if e.known.get_view_str(s) is .Some(i) { put_number(mut e.ints, i); return }
+    let i = e.known.len()
+    e.known.insert(s.clone(), i)
+    put_number(mut e.lengths, s.len())
+    e.text.push_str(s)
+    put_number(mut e.ints, i)
+}
+priv fn put_bool(mut e: Enc, x: bool) { e.ints.push_byte(if x { 1 } else { 0 }) }
+
+@derive(Copy)
+/// Text `i` is `text[ends[i]..ends[i + 1]]`.
+priv struct Dec { ints: std.bytes.Reader, text: view str, ends: [u64] }
+
+/// Reads where the texts end. Together they are the whole section.
+priv fn take_ends(mut ints: std.bytes.Reader, text: str) -> Vec<u64> fails { IndexErr } {
+    let n = take_number(mut ints)?
+    if n > ints.remaining() { fail .Corrupt }
+    let ends: Vec<u64> = Vec.with_capacity(n + 1)
+    ends.push(0)
+    let at: u64 = 0
+    for _ in 0..n {
+        let len = take_number(mut ints)?
+        if len > text.len() - at || !text.is_char_boundary(at + len) { fail .Corrupt }
+        at += len
+        ends.push(at)
+    }
+    if at != text.len() { fail .Corrupt }
+    ends
+}
+
+priv fn take(mut d: Dec) -> u64 fails { IndexErr } { take_number(mut d.ints)? }
+
+priv fn take_number(mut ints: std.bytes.Reader) -> u64 fails { IndexErr } {
+    let x: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let .Some(b) = ints.u8() else { fail .Corrupt }
+        if shift == 63 && b > 1 { fail .Corrupt }
+        x = x | ((b & 127).to_u64() << shift)
+        if b < 128 { break }
+        shift += 7
+    }
+    x
+}
+
+priv fn take_text(mut d: Dec) -> str fails { IndexErr } {
+    let i = take(mut d)?
+    if i >= d.ends.len() - 1 { fail .Corrupt }
+    d.text[d.ends[i]..d.ends[i + 1]].clone()
+}
+
+priv fn take_bool(mut d: Dec) -> bool fails { IndexErr } {
+    match d.ints.u8() { .Some(0) => false, .Some(1) => true, _ => fail .Corrupt }
+}
+
+/// A count of records, each of which takes at least one byte.
+priv fn take_count(mut d: Dec) -> u64 fails { IndexErr } {
+    let n = take(mut d)?
+    if n > d.ints.remaining() { fail .Corrupt }
+    n
+}
+
+priv fn lang_code(x: IndexLang) -> u64 {
+    match x { .Blood => 0, .Python => 1, .TypeScript => 2, .JavaScript => 3, .Vue => 4, .Sql => 5, .Shell => 6, .Markdown => 7, .Other => 8 }
+}
+
+priv fn symbol_code(x: SymbolKind) -> u64 {
+    match x { .Fn => 0, .Method => 1, .Class => 2, .Struct => 3, .Enum => 4, .Trait => 5, .Const => 6, .Test => 7, .Route => 8, .Table => 9, .Heading => 10, .Other => 11 }
+}
+
+priv fn edge_code(x: EdgeKind) -> u64 { match x { .Direct => 0, .Method => 1, .StringDispatch => 2, .Route => 3, .Sql => 4, .Queue => 5 } }
+
+priv fn put_files(mut e: Enc, files: [FileEntry]) {
+    put(mut e, files.len())
+    for f in files {
+        put_text(mut e, f.rel_path)
+        put(mut e, f.size_bytes)
+        put(mut e, f.mtime_ns.to_u64())
+        put_text(mut e, f.content_hash)
+        put(mut e, lang_code(f.lang))
+        put_bool(mut e, f.is_test)
+        put(mut e, f.line_count)
+    }
+}
+
+priv fn take_files(mut d: Dec) -> Vec<FileEntry> fails { IndexErr } {
+    let n = take_count(mut d)?
+    let files: Vec<FileEntry> = Vec.with_capacity(n)
+    for _ in 0..n {
+        files.push(FileEntry {
+            rel_path: take_text(mut d)?, size_bytes: take(mut d)?, mtime_ns: take(mut d)?.to_i64(), content_hash: take_text(mut d)?,
+            lang: pick(LANGS, take(mut d)?)?, is_test: take_bool(mut d)?, line_count: take(mut d)?,
+        })
+    }
+    files
+}
+
+priv fn pick<T: std.Copy>(all: [T], i: u64) -> T fails { IndexErr } { if i < all.len() { all[i] } else { fail .Corrupt } }
+
+/// The facts name a file by its place in the list of paths.
+priv fn put_facts(mut e: Enc, places: Map<str, u64>, symbols: [SymbolEntry], imports: [ImportEdge], calls: [CallEdge]) fails { IndexErr } {
+    put(mut e, symbols.len())
+    for s in symbols {
+        put(mut e, place(places, s.file_path)?)
+        put_text(mut e, s.name)
+        put_text(mut e, s.qualified_name)
+        put(mut e, symbol_code(s.kind))
+        put(mut e, s.start_line)
+        put(mut e, s.end_line)
+        put_text(mut e, s.signature)
+        put_bool(mut e, s.is_pub)
+        put_bool(mut e, s.is_test)
+    }
+    put(mut e, imports.len())
+    for m in imports {
+        put(mut e, place(places, m.file_path)?)
+        put_text(mut e, m.target)
+        put_text(mut e, m.alias)
+        put(mut e, m.line)
+        put_bool(mut e, m.is_relative)
+    }
+    put(mut e, calls.len())
+    for c in calls {
+        put(mut e, place(places, c.file_path)?)
+        put_text(mut e, c.caller_sym)
+        put_text(mut e, c.callee_name)
+        put(mut e, c.line)
+        put(mut e, edge_code(c.edge_kind))
+    }
+}
+
+priv fn place(places: Map<str, u64>, path: str) -> u64 fails { IndexErr } {
+    match places.get_view_str(path) { .Some(i) => i, .None => fail .Invalid { why: "a fact names a file that is not in the list" } }
+}
+
+priv struct Facts { symbols: Vec<SymbolEntry>, imports: Vec<ImportEdge>, calls: Vec<CallEdge> }
+
+priv fn take_facts(mut d: Dec, paths: [str]) -> Facts fails { IndexErr } {
+    let n = take_count(mut d)?
+    let symbols: Vec<SymbolEntry> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let file_path = take_path(mut d, paths)?
+        symbols.push(SymbolEntry {
+            file_path, name: take_text(mut d)?, qualified_name: take_text(mut d)?, kind: pick(SYMBOL_KINDS, take(mut d)?)?,
+            start_line: take(mut d)?, end_line: take(mut d)?, signature: take_text(mut d)?, is_pub: take_bool(mut d)?, is_test: take_bool(mut d)?,
+        })
+    }
+    let n = take_count(mut d)?
+    let imports: Vec<ImportEdge> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let file_path = take_path(mut d, paths)?
+        imports.push(ImportEdge { file_path, target: take_text(mut d)?, alias: take_text(mut d)?, line: take(mut d)?, is_relative: take_bool(mut d)? })
+    }
+    let n = take_count(mut d)?
+    let calls: Vec<CallEdge> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let file_path = take_path(mut d, paths)?
+        calls.push(CallEdge { file_path, caller_sym: take_text(mut d)?, callee_name: take_text(mut d)?, line: take(mut d)?, edge_kind: pick(EDGE_KINDS, take(mut d)?)? })
+    }
+    // The searches rely on the order.
+    if !in_order(symbols, order_symbols) || !in_order(imports, order_imports) || !in_order(calls, order_calls) { fail .Corrupt }
+    Facts { symbols, imports, calls }
+}
+
+priv fn take_path(mut d: Dec, paths: [str]) -> str fails { IndexErr } {
+    let i = take(mut d)?
+    if i < paths.len() { paths[i].clone() } else { fail .Corrupt }
+}
+
+/// Magic, schema, part, section lengths, the sections, and an XXH64 of all of it. The hash finds damage. It does not
+/// prove who wrote the file.
+priv fn seal(part: u8, e: Enc) -> std.bytes.Bytes {
+    let count = std.bytes.Bytes.new()
+    put_number(mut count, e.known.len())
+    let ints = count.len() + e.lengths.len() + e.ints.len()
+    let out = std.bytes.Bytes.with_capacity(HEADER + ints + e.text.len() + 8)
+    out.push_str(MAGIC)
+    out.push_u32_le(INDEX_SCHEMA)
+    out.push_byte(part)
+    out.push_u64_le(ints)
+    out.push_u64_le(e.text.len())
+    out.push_bytes(count)
+    out.push_bytes(e.lengths)
+    out.push_bytes(e.ints)
+    out.push_bytes(e.text)
+    let sum = std.hash.xxh64(out, 0)
+    out.push_u64_le(sum)
+    out
+}
+
+/// Checks everything around the sections and returns where the text begins.
+priv fn unseal(part: u8, data: [u8]) -> u64 fails { IndexErr } {
+    if data.len() < HEADER + 8 || !std.bytes.starts_with(data, MAGIC) { fail .Corrupt }
+    let end = data.len() - 8
+    if std.bytes.load_u64_le(data, end) != std.hash.xxh64(data[0..end], 0) { fail .Corrupt }
+    let schema = std.bytes.load_u32_le(data, 6)
+    if schema != INDEX_SCHEMA { fail .UnsupportedVersion { got: schema.to_u64() } }
+    let ints = std.bytes.load_u64_le(data, 11)
+    let text = std.bytes.load_u64_le(data, 19)
+    let room = end - HEADER
+    if data[10] != part || ints > room || text != room - ints { fail .Corrupt }
+    HEADER + ints
+}
+
+priv fn encode_snapshot(snap: CodeSnapshot) -> std.bytes.Bytes fails { IndexErr } {
+    check_files(snap.files)?
+    let e = Enc.new()
+    put_text(mut e, snap.commit_sha)
+    put_text(mut e, snap.tree_hash)
+    put(mut e, snap.built_epoch_ms)
+    put_files(mut e, snap.files)
+    let places: Map<str, u64> = Map.with_capacity(snap.files.len())
+    for i in 0..snap.files.len() { places.insert(snap.files[i].rel_path.clone(), i) }
+    put_facts(mut e, places, snap.symbols, snap.imports, snap.calls)?
+    seal(SNAPSHOT_PART, e)
+}
+
+priv fn decode_snapshot(data: [u8]) -> CodeSnapshot fails { IndexErr } {
+    let cut = unseal(SNAPSHOT_PART, data)?
+    let text = std.text.from_utf8_slice(data[cut..data.len() - 8]) catch { std.Malformed { .. } => fail .Corrupt }
+    let ints = std.bytes.Reader.new(data[HEADER..cut])
+    let ends = take_ends(mut ints, text)?
+    let d = Dec { ints, text, ends }
+    let commit_sha = take_text(mut d)?
+    let tree_hash = take_text(mut d)?
+    let built_epoch_ms = take(mut d)?
+    let files = take_files(mut d)?
+    try { check_files(files)? } catch { IndexErr.Invalid { .. } => fail .Corrupt, _ => ? }
+    let Facts { symbols, imports, calls } = take_facts(mut d, [f.rel_path.clone() for f in files])?
+    if d.ints.remaining() != 0 { fail .Corrupt }
+    CodeSnapshot { commit_sha, tree_hash, built_epoch_ms, files, symbols, imports, calls }
+}
+
+/// The paths of an overlay in the order in which its facts name them. A path stands in one of the three lists only.
+priv fn overlay_paths(o: WorktreeOverlay) -> Vec<str> fails { IndexErr } {
+    check_files(o.added_files)?
+    check_files(o.modified_files)?
+    let paths = [f.rel_path.clone() for f in o.added_files]
+    for f in o.modified_files { paths.push(f.rel_path.clone()) }
+    let seen: Set<str> = Set.new()
+    for p in paths { if !seen.insert(p.clone()) { fail .Invalid { why: "a file is both added and modified" } } }
+    for p in o.deleted_paths {
+        // Any plain path may be deleted: the file may have been indexed before a fence rule was added.
+        if !is_plain_path(p) || !seen.insert(p.clone()) { fail .Invalid { why: "a deleted path is not valid or is also changed" } }
+    }
+    paths
+}
+
+priv fn encode_overlay(o: WorktreeOverlay) -> std.bytes.Bytes fails { IndexErr } {
+    let paths = overlay_paths(o)?
+    let e = Enc.new()
+    put_text(mut e, o.worktree_hash)
+    put_text(mut e, o.base_commit_sha)
+    put(mut e, o.built_epoch_ms)
+    put_files(mut e, o.added_files)
+    put_files(mut e, o.modified_files)
+    put(mut e, o.deleted_paths.len())
+    for p in o.deleted_paths { put_text(mut e, p) }
+    let places: Map<str, u64> = Map.with_capacity(paths.len())
+    for i in 0..paths.len() { places.insert(paths[i].clone(), i) }
+    put_facts(mut e, places, o.symbols, o.imports, o.calls)?
+    seal(OVERLAY_PART, e)
+}
+
+priv fn decode_overlay(data: [u8]) -> WorktreeOverlay fails { IndexErr } {
+    let cut = unseal(OVERLAY_PART, data)?
+    let text = std.text.from_utf8_slice(data[cut..data.len() - 8]) catch { std.Malformed { .. } => fail .Corrupt }
+    let ints = std.bytes.Reader.new(data[HEADER..cut])
+    let ends = take_ends(mut ints, text)?
+    let d = Dec { ints, text, ends }
+    let worktree_hash = take_text(mut d)?
+    let base_commit_sha = take_text(mut d)?
+    let built_epoch_ms = take(mut d)?
+    let added_files = take_files(mut d)?
+    let modified_files = take_files(mut d)?
+    let n = take_count(mut d)?
+    let deleted_paths: Vec<str> = []
+    for _ in 0..n { deleted_paths.push(take_text(mut d)?) }
+    let o = WorktreeOverlay { worktree_hash, base_commit_sha, built_epoch_ms, added_files, modified_files, deleted_paths }
+    let paths = try { overlay_paths(o)? } catch { IndexErr.Invalid { .. } => fail .Corrupt, _ => ? }
+    let Facts { symbols, imports, calls } = take_facts(mut d, paths)?
+    if d.ints.remaining() != 0 { fail .Corrupt }
+    o.symbols = symbols
+    o.imports = imports
+    o.calls = calls
+    o
+}
+
+// ---- Files
+
+/// A short name for a worktree that does not show its path.
+pub fn worktree_hash(worktree_path: str) -> str {
+    let h = std.crypto.sha256("bsafe.worktree\0$worktree_path")
+    std.enc.hex_str(h[0..8])
+}
+
+pub fn snapshot_path(dir: str) -> str { "$dir/snapshot.bidx" }
+
+pub fn overlay_path(dir: str, worktree_hash: str) -> str fails { IndexErr } {
+    let ok = !worktree_hash.is_empty() && worktree_hash.len() <= 64
+    for b in std.bytes.of_str(worktree_hash) { if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { ok = false } }
+    if !ok { fail .BadWorktreeHash }
+    "$dir/wt-$worktree_hash.overlay.bidx"
+}
+
+/// Writes a new file beside the old one and renames it into place. Nobody waits, and a reader never sees half a file.
+/// There is no `fsync`: after a power cut the index may be gone or damaged, which the reader notices.
+priv fn publish(dir: str, path: str, data: std.bytes.Bytes) needs { std.sys.Fs } fails { IndexErr } {
+    if data.len() > MAX_INDEX_BYTES { fail .Invalid { why: "it is too large" } }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, data)?
+    } catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+}
+
+priv fn load(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { IndexErr } {
+    std.sys.Fs.read_regular_bounded_nofollow(path, MAX_INDEX_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .Missing,
+        std.sys.IoError { kind, .. } => fail .Io { kind },
+    }
+}
+
+/// Writes `<dir>/snapshot.bidx` and makes the folder if needed. Refuses a path that the fence refuses, a file that is
+/// there twice and a fact about an unknown file.
+pub fn write_snapshot(dir: str, snap: CodeSnapshot) needs { std.sys.Fs } fails { IndexErr } {
+    if is_sorted(snap.files, snap.symbols, snap.imports, snap.calls) { return publish(dir, snapshot_path(dir), encode_snapshot(snap)?)? }
+    let own = snap.clone()
+    own.files.sort_by(order_files)
+    sort_facts(mut own.symbols, mut own.imports, mut own.calls)
+    publish(dir, snapshot_path(dir), encode_snapshot(own)?)?
+}
+
+pub fn read_snapshot(dir: str) -> CodeSnapshot needs { std.sys.Fs } fails { IndexErr } { decode_snapshot(load(snapshot_path(dir))?)? }
+
+/// Writes `<dir>/wt-<worktree_hash>.overlay.bidx`, with the same checks as `write_snapshot`.
+pub fn write_overlay(dir: str, overlay: WorktreeOverlay) needs { std.sys.Fs } fails { IndexErr } {
+    let path = overlay_path(dir, overlay.worktree_hash)?
+    if is_sorted(overlay.added_files, overlay.symbols, overlay.imports, overlay.calls) && in_order(overlay.modified_files, order_files) {
+        return publish(dir, path, encode_overlay(overlay)?)?
+    }
+    let own = overlay.clone()
+    own.added_files.sort_by(order_files)
+    own.modified_files.sort_by(order_files)
+    sort_facts(mut own.symbols, mut own.imports, mut own.calls)
+    publish(dir, path, encode_overlay(own)?)?
+}
+
+/// Fails `Corrupt` when the file holds the overlay of another worktree.
+pub fn read_overlay(dir: str, worktree_hash: str) -> WorktreeOverlay needs { std.sys.Fs } fails { IndexErr } {
+    let o = decode_overlay(load(overlay_path(dir, worktree_hash)?)?)?
+    if o.worktree_hash != worktree_hash { fail .Corrupt }
+    o
+}
+
+priv fn is_sorted(files: [FileEntry], symbols: [SymbolEntry], imports: [ImportEdge], calls: [CallEdge]) -> bool {
+    in_order(files, order_files) && in_order(symbols, order_symbols) && in_order(imports, order_imports) && in_order(calls, order_calls)
+}
+
+// ---- Merged view
+
+/// A snapshot with the changes of one worktree applied. Read it through its functions.
+pub struct MergedIndexView {
+    priv commit_sha: str, priv tree_hash: str, priv worktree_hash: str,
+    priv files: Vec<FileEntry>, priv symbols: Vec<SymbolEntry>, priv imports: Vec<ImportEdge>, priv calls: Vec<CallEdge>,
+    /// The symbols of file `i` are `symbols[by_file[from[i]..from[i + 1]]]`, by line.
+    priv by_file: Vec<u64>, priv from: Vec<u64>,
+    priv changed_files: u64, priv deleted_files: u64,
+}
+
+/// `changed_files` and `deleted_files` count what the overlay brought.
+@derive(Copy, Eq, Show)
+pub struct IndexStats { files: u64, test_files: u64, lines: u64, symbols: u64, imports: u64, calls: u64, changed_files: u64, deleted_files: u64 }
+
+/// Takes both, so nothing is copied. The facts of every changed or deleted file leave the snapshot. Fails `StaleOverlay`
+/// when the overlay was made for another commit. For a clean worktree pass `WorktreeOverlay.empty(...)`.
+pub fn merge_snapshot_and_overlay(move snap: CodeSnapshot, move overlay: WorktreeOverlay) -> MergedIndexView fails { IndexErr } {
+    if snap.commit_sha != overlay.base_commit_sha { fail .StaleOverlay }
+    let changed_files = overlay.added_files.len() + overlay.modified_files.len()
+    let deleted_files = overlay.deleted_paths.len()
+    let gone: Set<str> = Set.new()
+    for f in overlay.added_files { gone.insert(f.rel_path.clone()) }
+    for f in overlay.modified_files { gone.insert(f.rel_path.clone()) }
+    for p in overlay.deleted_paths { gone.insert(p.clone()) }
+    let CodeSnapshot { commit_sha, tree_hash, files, symbols, imports, calls, .. } = move snap
+    let WorktreeOverlay { worktree_hash, added_files, modified_files, symbols: new_symbols, imports: new_imports, calls: new_calls, .. } = move overlay
+    if gone.len() > 0 {
+        files.retain { f => !gone.contains(f.rel_path) }
+        symbols.retain { s => !gone.contains(s.file_path) }
+        imports.retain { m => !gone.contains(m.file_path) }
+        calls.retain { c => !gone.contains(c.file_path) }
+    }
+    // A caller may have filled the lists by hand.
+    if !is_sorted(files, symbols, imports, calls) { files.sort_by(order_files); sort_facts(mut symbols, mut imports, mut calls) }
+    if !is_sorted(added_files, new_symbols, new_imports, new_calls) { added_files.sort_by(order_files); sort_facts(mut new_symbols, mut new_imports, mut new_calls) }
+    if !in_order(modified_files, order_files) { modified_files.sort_by(order_files) }
+    let files = merged(move files, merged(move added_files, move modified_files, order_files), order_files)
+    let symbols = merged(move symbols, move new_symbols, order_symbols)
+    let (by_file, from) = group_by_file(files, symbols)
+    MergedIndexView {
+        commit_sha, tree_hash, worktree_hash, files, symbols, by_file, from, changed_files, deleted_files,
+        imports: merged(move imports, move new_imports, order_imports), calls: merged(move calls, move new_calls, order_calls),
+    }
+}
+
+/// An overlay without changes.
+pub fn WorktreeOverlay.empty(worktree_hash: str, base_commit_sha: str) -> WorktreeOverlay {
+    WorktreeOverlay { worktree_hash: worktree_hash.clone(), base_commit_sha: base_commit_sha.clone(), built_epoch_ms: 0 }
+}
+
+priv fn group_by_file(files: [FileEntry], symbols: [SymbolEntry]) -> (Vec<u64>, Vec<u64>) {
+    let places: Map<str, u64> = Map.with_capacity(files.len())
+    for i in 0..files.len() { places.insert(files[i].rel_path.clone(), i) }
+    let rows: Vec<Vec<u64>> = [[] for _ in files]
+    for i in 0..symbols.len() { if places.get_view_str(symbols[i].file_path) is .Some(at) { rows[at].push(i) } }
+    let by_file: Vec<u64> = Vec.with_capacity(symbols.len())
+    let from: Vec<u64> = [0]
+    for row in mut rows {
+        row.sort_by { a, b => symbols[a].start_line.cmp(symbols[b].start_line) }
+        for i in row { by_file.push(i) }
+        from.push(by_file.len())
+    }
+    (by_file, from)
+}
+
+/// The first place in `0..n` where `before` stops being true.
+priv fn first_not(n: u64, before: |u64| -> bool) -> u64 {
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if before(mid) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn MergedIndexView.commit_sha(v: MergedIndexView) -> view str { v.commit_sha }
+pub fn MergedIndexView.tree_hash(v: MergedIndexView) -> view str { v.tree_hash }
+pub fn MergedIndexView.worktree_hash(v: MergedIndexView) -> view str { v.worktree_hash }
+/// All files, by path.
+pub fn MergedIndexView.files(v: MergedIndexView) -> [FileEntry] from { v } { v.files }
+/// All symbols, by name.
+pub fn MergedIndexView.symbols(v: MergedIndexView) -> [SymbolEntry] from { v } { v.symbols }
+/// All imports, by target.
+pub fn MergedIndexView.imports(v: MergedIndexView) -> [ImportEdge] from { v } { v.imports }
+/// All calls, by the last name of the callee.
+pub fn MergedIndexView.calls(v: MergedIndexView) -> [CallEdge] from { v } { v.calls }
+
+pub fn MergedIndexView.stats(v: MergedIndexView) -> IndexStats {
+    let test_files: u64 = 0
+    let lines: u64 = 0
+    for f in v.files { if f.is_test { test_files += 1 }; lines += f.line_count }
+    IndexStats {
+        files: v.files.len(), test_files, lines, symbols: v.symbols.len(), imports: v.imports.len(), calls: v.calls.len(),
+        changed_files: v.changed_files, deleted_files: v.deleted_files,
+    }
+}
+
+pub fn MergedIndexView.file(v: MergedIndexView, rel_path: str) -> Option<view FileEntry> {
+    let i = first_not(v.files.len()) { at => std.text.cmp(v.files[at].rel_path, rel_path) == .Less }
+    if i < v.files.len() && v.files[i].rel_path == rel_path { .Some(v.files[i]) } else { .None }
+}
+
+/// The symbols of one file, by line. Empty for an unknown file.
+pub fn MergedIndexView.file_symbols(v: MergedIndexView, rel_path: str) -> Vec<view SymbolEntry> {
+    let i = first_not(v.files.len()) { at => std.text.cmp(v.files[at].rel_path, rel_path) == .Less }
+    if i == v.files.len() || v.files[i].rel_path != rel_path { return [] }
+    let found: Vec<view SymbolEntry> = []
+    for k in v.from[i]..v.from[i + 1] { let one: view SymbolEntry = v.symbols[v.by_file[k]]; found.push(move one) }
+    found
+}
+
+/// Symbols whose name begins with the text, exact names first. Text with a dot is also held against qualified names, from
+/// the start of any of their parts: `Fence.check` finds `app.fence.Fence.check_path`. Empty text finds nothing.
+pub fn MergedIndexView.find_symbols(v: MergedIndexView, name_or_prefix: str) -> Vec<view SymbolEntry> {
+    if name_or_prefix.is_empty() { return [] }
+    let found: Vec<view SymbolEntry> = []
+    let from = first_not(v.symbols.len()) { at => std.text.cmp(v.symbols[at].name, name_or_prefix) == .Less }
+    let i = from
+    while i < v.symbols.len() && v.symbols[i].name.starts_with(name_or_prefix) { let one: view SymbolEntry = v.symbols[i]; found.push(move one); i += 1 }
+    if !name_or_prefix.contains(".") { return found }
+    let inner = ".$name_or_prefix"
+    for k in 0..v.symbols.len() {
+        if k >= from && k < i { continue }
+        if v.symbols[k].qualified_name.starts_with(name_or_prefix) || v.symbols[k].qualified_name.contains(inner) { let one: view SymbolEntry = v.symbols[k]; found.push(move one) }
+    }
+    found
+}
+
+/// Every edge that leads to this name. `check_path` finds `fence.check_path(..)` and `check_path(..)`; `fence.check_path`
+/// finds only calls that are written with at least that much. Routes, tables and queues are found by their whole name.
+pub fn MergedIndexView.find_callers(v: MergedIndexView, callee_name: str) -> Vec<view CallEdge> {
+    let found: Vec<view CallEdge> = []
+    if callee_name.is_empty() { return found }
+    let last = last_name(callee_name)
+    let whole = last.len() == callee_name.len()
+    let inner = ".$callee_name"
+    let i = first_not(v.calls.len()) { at => std.bytes.cmp(last_name(v.calls[at].callee_name), last) == .Less }
+    while i < v.calls.len() && std.bytes.eq(last_name(v.calls[i].callee_name), last) {
+        if whole || v.calls[i].callee_name == callee_name || v.calls[i].callee_name.ends_with(inner) { let one: view CallEdge = v.calls[i]; found.push(move one) }
+        i += 1
+    }
+    found
+}
+
+/// Every import of a module, by its name or by the path of its file: `src/util.ts` finds `./util`, `../src/util.js` and
+/// `@/util`, and `app/db.py` finds `app.db` and `from app.db import connect`.
+pub fn MergedIndexView.find_importers(v: MergedIndexView, target: str) -> Vec<view ImportEdge> {
+    let found: Vec<view ImportEdge> = []
+    for name in import_names(target) {
+        let i = first_not(v.imports.len()) { at => std.text.cmp(v.imports[at].target, name) == .Less }
+        while i < v.imports.len() && v.imports[i].target == name { let one: view ImportEdge = v.imports[i]; found.push(move one); i += 1 }
+        if name.contains("/") { continue }
+        // `from app.db import connect` is stored as `app.db.connect`.
+        let inside = "$name."
+        let i = first_not(v.imports.len()) { at => std.text.cmp(v.imports[at].target, inside) == .Less }
+        while i < v.imports.len() && v.imports[i].target.starts_with(inside) {
+            if language_of(v.imports[i].file_path) == .Python && !std.text.contains(v.imports[i].target[inside.len()..], ".") { let one: view ImportEdge = v.imports[i]; found.push(move one) }
+            i += 1
+        }
+    }
+    found
+}
+
+/// The ways in which an import may name `target`, each once.
+priv fn import_names(target: str) -> Vec<str> {
+    if target.is_empty() { return [] }
+    let names: Vec<str> = [target.clone()]
+    let bare = module_path(target)
+    if bare != target { names.push(bare.clone()) }
+    if bare.starts_with("src/") { names.push("@/${bare[4..]}") }
+    if language_of(target) == .Python {
+        names.push(bare.replace("/", "."))
+        if bare.starts_with("src/") { names.push(bare[4..].clone().replace("/", ".")) }
+    }
+    let once: Vec<str> = []
+    for name in move names { if !once.contains(name) { once.push(move name) } }
+    once
+}

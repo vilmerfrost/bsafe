@@ -1,0 +1,471 @@
+namespace bsafe.handle
+
+// What one Blood tool hands to the next: a small envelope that names a result, and a cursor that names a position.
+// Neither proves who made it. The tags find damage, and the reader still checks what it opens.
+
+/// The envelope format that `encode_envelope` writes and `decode_envelope` accepts.
+pub const ENVELOPE_VERSION: u32 = 1
+/// The cursor format that `encode_cursor` writes and `decode_and_revalidate_cursor` accepts.
+pub const CURSOR_SCHEMA: u32 = 1
+/// The longest encoded envelope, either way. Put larger results in a file and name it by its handle.
+pub const MAX_ENVELOPE_BYTES: u64 = 8_388_608
+const MAX_CURSOR_BYTES: u64 = 1024
+const CURSOR_PREFIX: str = "bcur_v1_"
+const KINDS: [str; 7] = ["prep", "prove", "search", "diff", "check", "test", "index"]
+
+/// Which tool step made the result. A custom name has 1 to 32 characters from `a-z`, `0-9`, `_` and `-`.
+@derive(Eq, Show)
+pub enum HandleKind { Prep, Prove, Search, Diff, Check, Test, Index, Custom { name: str } }
+
+pub fn HandleKind.label(kind: HandleKind) -> str {
+    match kind {
+        .Prep => "prep", .Prove => "prove", .Search => "search", .Diff => "diff",
+        .Check => "check", .Test => "test", .Index => "index",
+        .Custom { name } => "custom:$name",
+    }
+}
+
+priv fn kind_from(label: str) -> Option<HandleKind> {
+    match label {
+        "prep" => .Some(.Prep), "prove" => .Some(.Prove), "search" => .Some(.Search), "diff" => .Some(.Diff),
+        "check" => .Some(.Check), "test" => .Some(.Test), "index" => .Some(.Index),
+        _ => if label.starts_with("custom:") { .Some(.Custom { name: label[7..].clone() }) } else { .None },
+    }
+}
+
+/// `payload_json` is one JSON value as text. `trace_id` may be empty; the other three names may not.
+@derive(Eq, Show)
+pub struct HandleEnvelope {
+    version: u32 = ENVELOPE_VERSION
+    kind: HandleKind
+    handle_id: str
+    repo_hash: str
+    tree_hash: str
+    trace_id: str = ""
+    created_epoch_ms: u64
+    ok: bool
+    summary: str = ""
+    payload_json: str = "null"
+}
+
+/// No variant holds text from the envelope. `field` is one of the names of `HandleEnvelope`.
+@derive(Eq, Show)
+pub enum EnvelopeErr {
+    Malformed, UnsupportedVersion { got: u64 }, BadField { field: str }, BadPayload, BadTag, TooLarge,
+}
+
+pub fn EnvelopeErr.message(e: EnvelopeErr) -> str {
+    match e {
+        .Malformed => "the envelope is not in the exact form that encode_envelope writes",
+        .UnsupportedVersion { got } => "envelope version $got is not supported",
+        .BadField { field } => "the envelope field $field is not valid",
+        .BadPayload => "the envelope payload is not JSON",
+        .BadTag => "the envelope does not match its integrity tag",
+        .TooLarge => "the envelope is too large",
+    }
+}
+
+@derive(std.Json)
+priv struct Wire {
+    v: u64, kind: str, id: str, repo: str, tree: str, trace: str, created_ms: u64, ok: bool,
+    summary: str, payload: str, tag: str,
+}
+
+@derive(std.Json)
+priv struct Audit {
+    audit: u64, v: u64, kind: str, id: str, repo: str, tree: str, trace: str, created_ms: u64, ok: bool,
+    summary: str, payload: str,
+}
+
+priv fn digest(label: str, parts: [str]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(label)
+    for part in parts { h.update("\0${part.len()}\0"); h.update(part) }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn wire_tag(w: Wire) -> str {
+    digest("bsafe.envelope", ["${w.v}", w.kind.clone(), w.id.clone(), w.repo.clone(), w.tree.clone(), w.trace.clone(),
+        "${w.created_ms}", "${w.ok}", w.summary.clone(), w.payload.clone()])
+}
+
+/// A name without room for a path: letters, digits, `.`, `_`, `-` and `:`, and nothing that `redact` would hide.
+priv fn is_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    for b in std.bytes.of_str(s) {
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == ':') { return false }
+    }
+    bsafe.redact.redact(s) == s && strip_home_paths(s) == s
+}
+
+priv fn is_custom(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 || !is_name(name) { return false }
+    for b in std.bytes.of_str(name) { if std.text.is_ascii_upper(b) || b == '.' || b == ':' { return false } }
+    for known in KINDS { if name == known { return false } }
+    true
+}
+
+priv fn check_names(env: HandleEnvelope) fails { EnvelopeErr } {
+    if env.kind is .Custom(name) { if !is_custom(name) { fail .BadField { field: "kind" } } }
+    if !is_name(env.handle_id) { fail .BadField { field: "handle_id" } }
+    if !is_name(env.repo_hash) { fail .BadField { field: "repo_hash" } }
+    if !is_name(env.tree_hash) { fail .BadField { field: "tree_hash" } }
+    if !env.trace_id.is_empty() && !is_name(env.trace_id) { fail .BadField { field: "trace_id" } }
+}
+
+/// One line of JSON with the fields in a fixed order and a SHA-256 tag, so equal envelopes give equal text. Secrets
+/// in `summary` and `payload_json` are redacted first. An envelope without secrets comes back exactly.
+pub fn encode_envelope(env: HandleEnvelope) -> str fails { EnvelopeErr } {
+    if env.version != ENVELOPE_VERSION { fail .UnsupportedVersion { got: env.version.to_u64() } }
+    check_names(env)?
+    if env.summary.len() + env.payload_json.len() > MAX_ENVELOPE_BYTES { fail .TooLarge }
+    let w = Wire {
+        v: env.version.to_u64(), kind: env.kind.label(), id: env.handle_id.clone(), repo: env.repo_hash.clone(),
+        tree: env.tree_hash.clone(), trace: env.trace_id.clone(), created_ms: env.created_epoch_ms, ok: env.ok,
+        summary: bsafe.redact.redact(env.summary), payload: clean_json(env.payload_json, false)?, tag: "",
+    }
+    w.tag = wire_tag(w)
+    let text = std.json.encode(w)
+    if text.len() > MAX_ENVELOPE_BYTES { fail .TooLarge }
+    text
+}
+
+/// Accepts exactly what `encode_envelope` writes. An unknown, missing or repeated field, another order, extra spaces
+/// or a changed byte is refused. The tag finds damage; it does not prove who wrote the envelope.
+pub fn decode_envelope(raw: str) -> HandleEnvelope fails { EnvelopeErr } {
+    if raw.len() > MAX_ENVELOPE_BYTES { fail .TooLarge }
+    // The version comes first: a later format may have other fields.
+    let v = try { std.json.Cursor.new(raw).field("v")?.as_u64()? } catch { std.json.Bad { .. } => fail .Malformed }
+    if v != ENVELOPE_VERSION.to_u64() { fail .UnsupportedVersion { got: v } }
+    let w = try { std.json.decode<Wire>(raw)? } catch { std.json.Bad { .. } => fail .Malformed }
+    if std.json.encode(w) != raw { fail .Malformed }
+    if !std.crypto.ct_eq(w.tag, wire_tag(w)) { fail .BadTag }
+    let .Some(kind) = kind_from(w.kind) else { fail .BadField { field: "kind" } }
+    try { std.json.Value.parse(w.payload)?; () } catch { std.json.Bad { .. } => fail .BadPayload }
+    let env = HandleEnvelope {
+        kind, handle_id: w.id.clone(), repo_hash: w.repo.clone(), tree_hash: w.tree.clone(), trace_id: w.trace.clone(),
+        created_epoch_ms: w.created_ms, ok: w.ok, summary: w.summary.clone(), payload_json: w.payload.clone(),
+    }
+    check_names(env)?
+    env
+}
+
+priv fn name_or_mark(s: str) -> str { if s.is_empty() || is_name(s) { s.clone() } else { bsafe.redact.MARK } }
+
+/// One line of JSON for a log or a person. It never fails: what cannot be shown safely becomes `[REDACTED]`. It holds
+/// no secret that `bsafe.redact` knows and no absolute home path. `decode_envelope` refuses it on purpose.
+pub fn audit_export_envelope(env: HandleEnvelope) -> str {
+    let named = !(env.kind is .Custom(name)) || is_custom(name)
+    std.json.encode(Audit {
+        audit: 1, v: env.version.to_u64(), kind: if named { env.kind.label() } else { bsafe.redact.MARK },
+        id: name_or_mark(env.handle_id), repo: name_or_mark(env.repo_hash), tree: name_or_mark(env.tree_hash),
+        trace: name_or_mark(env.trace_id), created_ms: env.created_epoch_ms, ok: env.ok,
+        summary: clean_text(env.summary, true), payload: clean_json(env.payload_json, true) ?? "\"${bsafe.redact.MARK}\"",
+    })
+}
+
+// ---- Redaction inside JSON
+
+/// `redact` works on text and may take the rest of a line. Inside JSON that would take the closing brackets too, so
+/// each string is judged on its own, after its escapes are read. Text without a finding comes back unchanged.
+priv fn clean_json(text: str, homes: bool) -> str fails { EnvelopeErr } {
+    let value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail .BadPayload }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let changed = false
+    write_clean(value, homes, false, mut out, mut changed)
+    if !changed { return text.clone() }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The home path goes first: `redact` may cut a path in two and leave a part that no longer looks like one.
+priv fn clean_text(s: str, homes: bool) -> str {
+    if !homes { return bsafe.redact.redact(s) }
+    strip_home_paths(bsafe.redact.redact(strip_home_paths(s)))
+}
+
+priv fn write_text(s: str, homes: bool, hide: bool, mut out: std.bytes.Bytes, mut changed: bool) {
+    let shown = if hide && !s.is_empty() { bsafe.redact.MARK } else { clean_text(s, homes) }
+    if shown != s { changed = true }
+    out.push_str(std.json.encode(shown))
+}
+
+/// `hide` holds for everything below a secret name, except `true`, `false` and `null`.
+priv fn write_clean(v: std.json.Value, homes: bool, hide: bool, mut out: std.bytes.Bytes, mut changed: bool) {
+    match v {
+        .Null | .Bool { .. } => out.push_str(v.encode()),
+        .Number { .. } => {
+            if hide { changed = true; out.push_str("\"${bsafe.redact.MARK}\"") } else { out.push_str(v.encode()) }
+        },
+        .Str { value } => write_text(value, homes, hide, mut out, mut changed),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                let after_name = i > 0 && names_next(items[i - 1], items.len())
+                write_clean(items[i], homes, hide || after_name, mut out, mut changed)
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            let named = names_secret(v)
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                write_text(keys[i], homes, false, mut out, mut changed)
+                out.push_byte(':')
+                let secret = bsafe.redact.is_secret_key(keys[i]) || (named && is_value_key(keys[i]))
+                write_clean(values[i], homes, hide || secret, mut out, mut changed)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// `["--password", "x"]` anywhere in a list, and `["DB_PASSWORD", "x"]` as a pair.
+priv fn names_next(v: std.json.Value, count: u64) -> bool {
+    let .Some(s) = v.as_str_view() else { return false }
+    (count == 2 || s.starts_with("-")) && !s.contains("=") && !s.contains(" ") && bsafe.redact.is_secret_key(s)
+}
+
+/// `{"name": "DB_PASSWORD", "value": "x"}`
+priv fn names_secret(v: std.json.Value) -> bool {
+    for key in ["name", "key", "header", "variable"] {
+        if v.get_view(key) is .Some(found) {
+            if found.as_str_view() is .Some(s) { if bsafe.redact.is_secret_key(s) { return true } }
+        }
+    }
+    false
+}
+
+priv fn is_value_key(key: str) -> bool { key == "value" || key == "val" || key == "values" || key == "default" }
+
+// ---- Home paths
+
+/// Stands in the place of a path under a home folder.
+pub const HOME_MARK: str = "[HOME]"
+
+/// The length of a separator at `at`: `/`, `\`, `%2F` or `%5C`. Zero when there is none.
+priv fn separator(s: [u8], at: u64) -> u64 {
+    if at >= s.len() { return 0 }
+    if s[at] == '/' || s[at] == '\\' { return 1 }
+    if s[at] != '%' || at + 2 >= s.len() { return 0 }
+    let hi = s[at + 1]
+    let lo = std.text.ascii_lower(s[at + 2])
+    if (hi == '2' && lo == 'f') || (hi == '5' && lo == 'c') { 3 } else { 0 }
+}
+
+priv fn separators(s: [u8], at: u64) -> u64 {
+    let i = at
+    while separator(s, i) > 0 { i += separator(s, i) }
+    i
+}
+
+/// What ends a path in running text.
+priv fn ends_path(b: u8) -> bool {
+    b <= ' ' || b == '"' || b == '\'' || b == '`' || b == '<' || b == '>' || b == '|' || b == ';' || b == ',' ||
+        b == ')' || b == ']' || b == '}'
+}
+
+/// What may stand before a path: `cwd=/home/x`, `file:/home/x`, `(/home/x`.
+priv fn opens_path(b: u8) -> bool { ends_path(b) || b == '=' || b == ':' || b == '(' || b == '[' || b == '{' || b == '@' || b == '#' || b == '?' || b == '&' }
+
+priv fn word_at(s: [u8], at: u64, word: str) -> bool {
+    at + word.len() <= s.len() && std.bytes.eq_ignore_ascii_case(s, at, at + word.len(), word)
+}
+
+/// The end of a home folder's name when the path from `at` leads into one, else `at`. `at` stands on a separator.
+priv fn home_name_end(s: [u8], at: u64) -> u64 {
+    let i = separators(s, at)
+    let windows = s[i - 1] == '\\'
+    let named = if word_at(s, i, "users") { i + 5 } else if word_at(s, i, "home") { i + 4 } else { i }
+    if named == i {
+        // The home folder of root has no name below it.
+        let end = i + 4
+        if word_at(s, i, "root") && (end == s.len() || separator(s, end) > 0 || opens_path(s[end])) { return end }
+        return at
+    }
+    let from = separators(s, named)
+    if from == named || from >= s.len() || ends_path(s[from]) { return at }
+    let to = from
+    // A Windows account name may hold spaces.
+    while to < s.len() && separator(s, to) == 0 && (!ends_path(s[to]) || (windows && s[to] == ' ')) { to += 1 }
+    to
+}
+
+/// Replaces every absolute path under `/Users/<name>`, `/home/<name>`, `/root` or `C:\Users\<name>` with `[HOME]`, to
+/// the end of the path. Also takes `~name/`, percent-encoded and doubled separators, and folder names such as
+/// `-Users-<name>-src`. A relative path like `src/home/index.ts` stays.
+pub fn strip_home_paths(text: str) -> str {
+    let s: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let shown: u64 = 0
+    // Where the word around `i` begins, and whether it began with a separator, a drive or a dash.
+    let start: u64 = 0
+    let absolute = true
+    let i: u64 = 0
+    while i < s.len() {
+        if i == start {
+            let drive = i + 2 < s.len() && std.text.is_ascii_alpha(s[i]) && s[i + 1] == ':' && separator(s, i + 2) > 0
+            absolute = drive || s[i] == '-' || separator(s, i) > 0
+            let to = if s[i] == '~' { tilde_end(s, i) } else if s[i] == '-' { dashed_end(s, i) } else { i }
+            if to > i { hide_path(s, i, to, mut shown, mut out); i = shown; start = i; continue }
+            if drive { i += 2 }
+        }
+        let step = separator(s, i)
+        if step > 0 {
+            let to = if absolute { home_name_end(s, i) } else { i }
+            let next = separators(s, i)
+            let folder = if to == i { dashed_end(s, next) } else { to }
+            if folder > next || to > i { hide_path(s, start, folder, mut shown, mut out); i = shown; start = i; continue }
+            i = next
+            continue
+        }
+        // Any other percent escape may stand for a quote, a space or `=`.
+        if s[i] == '%' && i + 2 < s.len() && std.text.is_ascii_hexdigit(s[i + 1]) && std.text.is_ascii_hexdigit(s[i + 2]) {
+            i += 3
+            start = i
+            continue
+        }
+        i += 1
+        if opens_path(s[i - 1]) { start = i }
+    }
+    if shown == 0 { return text.clone() }
+    out.push_bytes(s[shown..])
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Writes what stands before `from`, then the mark, and moves `shown` to the end of the path that goes on at `to`.
+priv fn hide_path(s: [u8], from: u64, to: u64, mut shown: u64, mut out: std.bytes.Bytes) {
+    out.push_bytes(s[shown..from])
+    out.push_str(HOME_MARK)
+    let end = to
+    while end < s.len() && !ends_path(s[end]) { end += 1 }
+    shown = end
+}
+
+/// `~name/`, but not `~/` and not `~3/4`.
+priv fn tilde_end(s: [u8], at: u64) -> u64 {
+    let i = at + 1
+    if i >= s.len() || !(std.text.is_ascii_alpha(s[i]) || s[i] == '_') { return at }
+    while i < s.len() && (std.text.is_ascii_alnum(s[i]) || s[i] == '_' || s[i] == '-' || s[i] == '.') { i += 1 }
+    if separator(s, i) > 0 { i } else { at }
+}
+
+/// `-Users-name`, how some tools name a folder after a path.
+priv fn dashed_end(s: [u8], at: u64) -> u64 {
+    let end = if word_at(s, at, "-users-") { at + 7 } else if word_at(s, at, "-home-") { at + 6 } else { return at }
+    if end < s.len() && std.text.is_ascii_alnum(s[end]) { end } else { at }
+}
+
+// ---- Cursors
+
+/// A position in a listing, never a permission to read. `scope_hash` and `tree_fingerprint` are lower-case hex, and
+/// `key_hint` is a plain word: `CursorToken.new` makes them so.
+@derive(Eq, Show)
+pub struct CursorToken {
+    scope_hash: str
+    tree_fingerprint: str
+    offset: u64
+    limit: u64
+    key_hint: str = ""
+    schema_ver: u32 = CURSOR_SCHEMA
+}
+
+/// No variant holds text from the cursor. After `StaleTree` the listing has to start again.
+@derive(Copy, Eq, Show)
+pub enum CursorErr { Malformed, UnsupportedVersion, ScopeMismatch, StaleTree }
+
+pub fn CursorErr.message(e: CursorErr) -> str {
+    match e {
+        .Malformed => "the cursor is damaged or is not a cursor",
+        .UnsupportedVersion => "the cursor has another format version; start the listing again",
+        .ScopeMismatch => "the cursor belongs to another scope",
+        .StaleTree => "the files changed after the cursor was made; start the listing again",
+    }
+}
+
+/// Hashes what a listing covers, such as its root, query and filters. The result shows none of it, but someone who can
+/// guess the parts can check the guess.
+pub fn scope_hash(parts: [str]) -> str { digest("bsafe.scope", parts)[0..32].clone() }
+
+/// Hashes what has to stay the same between two pages, such as a commit and the state of changed files.
+pub fn tree_fingerprint(parts: [str]) -> str { digest("bsafe.tree", parts)[0..32].clone() }
+
+/// A token that `encode_cursor` keeps exactly. A raw scope, tree or hint is hashed.
+pub fn CursorToken.new(scope: str, tree: str, offset: u64, limit: u64, key_hint: str) -> CursorToken {
+    CursorToken { scope_hash: hashed_scope(scope), tree_fingerprint: hashed_tree(tree), offset, limit, key_hint: safe_hint(key_hint) }
+}
+
+priv fn is_hash(s: str) -> bool { s.len() >= 16 && s.len() <= 64 && std.enc.is_lower_hex(s) }
+priv fn hashed_scope(s: str) -> str { if is_hash(s) { s.clone() } else { scope_hash([s.clone()]) } }
+priv fn hashed_tree(s: str) -> str { if is_hash(s) { s.clone() } else { tree_fingerprint([s.clone()]) } }
+
+/// Keeps a word of letters, digits, `_`, `-` and `:` with up to 64 characters. A dot or a separator may belong to a file
+/// name, and a secret has a known shape: those become `h:` and a hash.
+pub fn safe_hint(hint: str) -> str {
+    let plain = hint.len() <= 64
+    for b in std.bytes.of_str(hint) { if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == ':') { plain = false } }
+    if plain && (hint.is_empty() || is_name(hint)) { return hint.clone() }
+    "h:${digest("bsafe.hint", [hint.clone()])[0..16]}"
+}
+
+/// Text that is safe in a URL and in a log. A field that is not a hash or a plain word is hashed here too, so a path
+/// passed by mistake does not get out. It is base64 and not encrypted: the reader can see numbers and hashes.
+pub fn encode_cursor(tok: CursorToken) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(tok.schema_ver)
+    out.push_u64_be(tok.offset)
+    out.push_u64_be(tok.limit)
+    for part in [hashed_scope(tok.scope_hash), hashed_tree(tok.tree_fingerprint), safe_hint(tok.key_hint)] {
+        out.push_byte(part.len().to_u8())
+        out.push_str(part)
+    }
+    let sum = std.crypto.sha256(out)
+    out.push_bytes(sum[0..8])
+    "$CURSOR_PREFIX${std.enc.base64_str(out, .UrlNoPad)}"
+}
+
+/// Checks the form, the version, the scope and the tree, in that order. Call it before every page. The two expected
+/// values may be raw text or hashes, as long as they are what `CursorToken.new` got.
+pub fn decode_and_revalidate_cursor(opaque: str, expected_scope_hash: str, current_tree_fingerprint: str) -> Result<CursorToken, CursorErr> {
+    try {
+        let tok = decode_cursor(opaque)?
+        if tok.scope_hash != hashed_scope(expected_scope_hash) { fail CursorErr.ScopeMismatch }
+        if tok.tree_fingerprint != hashed_tree(current_tree_fingerprint) { fail CursorErr.StaleTree }
+        tok
+    }
+}
+
+priv fn decode_cursor(opaque: str) -> CursorToken fails { CursorErr } {
+    if opaque.len() > MAX_CURSOR_BYTES { fail .Malformed }
+    if !opaque.starts_with(CURSOR_PREFIX) { if is_other_version(opaque) { fail .UnsupportedVersion } else { fail .Malformed } }
+    let body: [u8] = opaque[CURSOR_PREFIX.len()..]
+    let data = std.enc.base64_decode_vec(body, .UrlNoPad) catch { std.Malformed { .. } => fail .Malformed }
+    if data.len() < 12 { fail .Malformed }
+    let end = data.len() - 8
+    let sum = std.crypto.sha256(data.view_of()[0..end])
+    if !std.bytes.eq(sum[0..8], data.view_of()[end..]) { fail .Malformed }
+    let r = std.bytes.Reader.new(data.view_of()[0..end])
+    let schema_ver = r.u32_be() ?? 0
+    if schema_ver != CURSOR_SCHEMA { fail .UnsupportedVersion }
+    let .Some(offset) = r.u64_be() else { fail .Malformed }
+    let .Some(limit) = r.u64_be() else { fail .Malformed }
+    let tok = CursorToken { scope_hash: short_text(mut r)?, tree_fingerprint: short_text(mut r)?, offset, limit, key_hint: short_text(mut r)? }
+    if r.remaining() != 0 || !is_hash(tok.scope_hash) || !is_hash(tok.tree_fingerprint) || safe_hint(tok.key_hint) != tok.key_hint { fail .Malformed }
+    tok
+}
+
+/// `bcur_v2_...`, from a later release.
+priv fn is_other_version(opaque: str) -> bool {
+    if !opaque.starts_with("bcur_v") { return false }
+    let s: [u8] = opaque
+    let i: u64 = 6
+    while i < s.len() && std.text.is_ascii_digit(s[i]) { i += 1 }
+    i > 6 && i < s.len() && s[i] == '_'
+}
+
+priv fn short_text(mut r: std.bytes.Reader) -> str fails { CursorErr } {
+    let .Some(n) = r.u8() else { fail .Malformed }
+    let .Some(raw) = r.take(n.to_u64()) else { fail .Malformed }
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail .Malformed }
+}

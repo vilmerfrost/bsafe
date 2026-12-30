@@ -1,0 +1,648 @@
+namespace bsafe.index
+
+// Every secret, name and path in this file is made up.
+
+fn facts(path: str, text: str) -> FileFacts fails { std.NotFound } {
+    match extract_file_facts(path, text, text.len(), 7) { .Some(f) => f, .None => fail std.NotFound {} }
+}
+
+fn kind_name(kind: SymbolKind) -> str { "$kind".replace("SymbolKind.", "") }
+
+/// One line for each fact, in the order of the file, so that a test shows all of them and nothing else gets in.
+fn shown(f: FileFacts) -> str {
+    let out: Vec<str> = []
+    for s in f.symbols { out.push("${kind_name(s.kind)} ${s.qualified_name} ${s.start_line}-${s.end_line}${if s.is_pub { " pub" } else { "" }}") }
+    for m in f.imports { out.push("import ${m.target}${if m.alias.is_empty() { "" } else { " as ${m.alias}" }} ${m.line}${if m.is_relative { " relative" } else { "" }}") }
+    for c in f.calls { out.push("${"${c.edge_kind}".replace("EdgeKind.", "")} ${if c.caller_sym.is_empty() { "-" } else { c.caller_sym }} > ${c.callee_name} ${c.line}") }
+    std.text.join(out, "\n")
+}
+
+fn expect(path: str, text: str, want: [str]) needs { std.test.Asserts } {
+    let got: Vec<str> = match extract_file_facts(path, text, text.len(), 7) { .Some(f) => shown(f).split("\n"), .None => [] }
+    for i in 0..std.num.max(got.len(), want.len()) {
+        let a = if i < got.len() { got[i].clone() } else { "nothing" }
+        let b = if i < want.len() { want[i].clone() } else { "nothing" }
+        if a != b { std.test.assert_eq("$path, fact $i: got `$a`, want `$b`", a, b) }
+    }
+}
+
+test "extract: Blood" {
+    let text = r##"namespace app.core
+
+// fn commented() { hidden() }
+pub struct Point { x: i64, y: i64 }
+@derive(Copy) pub enum Shape { Dot, Line { a: Point } }
+pub const LIMIT: u64 = 1_000
+const NAMES: [str; 2] = [
+    "a", "b",
+]
+type Percent = u64 where self <= 100
+pub fn area(s: Shape) -> i64 needs { std.sys.Fs } fails { std.Malformed } {
+    let open = '{'
+    let note = "a } ${width(s)?} b"
+    match s { .Dot => Shape.Line(1), _ => std.num.max<i64>(1, 2) }
+}
+pub fn Point.shift(mut p: Point, by: fn(i64) -> i64) { p.move_to(by(1)); r#"}"# }
+priv fn tiny() -> u64 { 1 }
+service Store {
+    fn load(key: str) -> str fails { std.NotFound };
+    fn save(key: str) { load(key) }
+}
+impl Show for Point { fn show(p: Point) -> str { render(p) } }
+test "area works" { assert area(Shape.Dot) == 0 }
+"##
+    expect("src/core.blood", text, [
+        "Struct app.core.Point 4-4 pub", "Enum app.core.Shape 5-5 pub", "Const app.core.LIMIT 6-6 pub", "Const app.core.NAMES 7-9", "Other app.core.Percent 10-10",
+        "Fn app.core.area 11-15 pub", "Method app.core.Point.shift 16-16 pub", "Fn app.core.tiny 17-17", "Trait app.core.Store 18-21",
+        "Method app.core.Store.load 19-19", "Method app.core.Store.save 20-20", "Method app.core.Point.show 22-22", "Test app.core.area works 23-23",
+        "Direct - > derive 5", "Direct app.core.area > width 13", "Method app.core.area > std.num.max 14", "Method app.core.Point.shift > p.move_to 16", "Direct app.core.Point.shift > by 16",
+        "Direct app.core.Store.save > load 20", "Direct app.core.Point.show > render 22", "Direct app.core.area works > area 23",
+    ])
+    let f = facts("src/core.blood", text)?
+    assert f.symbols[5].signature == "pub fn area(s: Shape) -> i64 needs { std.sys.Fs } fails { std.Malformed }"
+    assert f.symbols[3].signature == "const NAMES: [str; 2] = [ \"…\", \"…\", ]"
+    assert !f.symbols[0].is_test && f.symbols[12].is_test
+    expect("package.blood", "Package {\n    name: \"app\"\n    deps: [Dep { name: \"bsafe\", caps: [.Fs] }]\n}\n", ["import bsafe 3"])
+}
+
+test "extract: Python" {
+    let text = r##""""Doc: def hidden(): pass"""
+import os, a.b.c as abc
+from app.db import (connect as open_db,
+    close)
+from . import util
+from ..core.io import *
+
+LIMIT = 10  # def hidden()
+URL: str = "x"
+lower = 1
+
+@router.get("/users/{id}")
+@cached(60)
+async def read_user(id: int, q="a:b") -> dict:
+    row = await db.fetch(f"SELECT * FROM users u JOIN app.teams t ON t.id = u.team WHERE u.id = {id}")
+    send_mail.delay(row)
+    queue.enqueue("mail.sent", row)
+    return getattr(handlers, "on_read")(row)
+
+class Store(Base):
+    """
+    text
+    """
+    def save(self, x):
+        def inner():
+            return x
+        return inner()
+
+    def _hide(self): pass
+
+def test_save(client):
+    client.post("/users", json={})
+    with patch("app.db.connect"):
+        Store().save(1)
+"##
+    expect("app/web/views.py", text, [
+        "Const app.web.views.LIMIT 8-8 pub", "Const app.web.views.URL 9-9 pub", "Fn app.web.views.read_user 12-18 pub", "Route GET /users/{id} 12-18 pub",
+        "Class app.web.views.Store 20-29 pub", "Method app.web.views.Store.save 24-27 pub", "Fn app.web.views.Store.save.inner 25-26 pub", "Method app.web.views.Store._hide 29-29",
+        "Test app.web.views.test_save 31-34 pub",
+        "import os 2", "import a.b.c as abc 2", "import app.db.connect as open_db 3", "import app.db.close 3", "import app.web.util 5 relative", "import app.core.io as * 6 relative",
+        "Method - > router.get 12", "Direct - > cached 13", "Route GET /users/{id} > app.web.views.read_user 14",
+        "Method app.web.views.read_user > db.fetch 15", "Sql app.web.views.read_user > users 15", "Sql app.web.views.read_user > app.teams 15",
+        "Method app.web.views.read_user > send_mail.delay 16", "Queue app.web.views.read_user > send_mail 16",
+        "Method app.web.views.read_user > queue.enqueue 17", "Queue app.web.views.read_user > mail.sent 17",
+        "Direct app.web.views.read_user > getattr 18", "StringDispatch app.web.views.read_user > on_read 18",
+        "Direct app.web.views.Store.save > inner 27",
+        "Method app.web.views.test_save > client.post 32", "Route app.web.views.test_save > /users 32",
+        "Direct app.web.views.test_save > patch 33", "StringDispatch app.web.views.test_save > app.db.connect 33",
+        "Direct app.web.views.test_save > Store 34", "Method app.web.views.test_save > save 34",
+    ])
+    let f = facts("app/web/views.py", text)?
+    assert f.symbols[2].signature == "async def read_user(id: int, q=\"…\") -> dict"
+    assert !f.symbols[0].is_test && f.symbols[8].is_test
+}
+
+test "extract: a Python block goes on after a bracket at the start of a line" {
+    let f = facts("a.py", "def f(\n    a,\n):\n    return g(\n1,\n)\n\nx = 1\n")?
+    assert f.symbols.len() == 1 && f.symbols[0].start_line == 1 && f.symbols[0].end_line == 6
+    assert f.calls.len() == 1 && f.calls[0].caller_sym == "a.f"
+}
+
+test "extract: TypeScript" {
+    let text = r##"import React, { useState as s } from "react"
+import { api } from "../lib/api.js"
+import "./side.css"
+export { helper } from "./util/index"
+const lazy = () => import("./Panel.vue")
+/* function hidden() {} */
+export interface User { id: string; load(x: number): void }
+export type Id = string | number
+export enum Role { Admin, Guest }
+const LIMIT = 10, re = /["'`{]/g
+export const useUser = async (id: Id): Promise<{ a: string }> => {
+  const row = await api.get<User>(`/api/users/${key(id)}/posts`)
+  return row?.data.map((x) => format(x))
+}
+export default class Store<T> extends Base {
+  private items: T[] = []
+  static async save(x: T): Promise<void> { await this.push(new Item(x)) }
+  #hide() { return 1 / 2 }
+  onClick = (e) => { emit("x"); bus.emit("saved") }
+}
+export function* walk(a: { b: number }): Iterable<number> { yield* go(a) }
+router.post("/api/users", auth, createUser)
+const text = "it's ok", more = other(1)
+"##
+    expect("web/src/store.ts", text, [
+        "Fn lazy 5-5", "Trait User 7-7 pub", "Other Id 8-8 pub", "Enum Role 9-9 pub", "Const LIMIT 10-10", "Fn useUser 11-14 pub",
+        "Class Store 15-20 pub", "Method Store.save 17-17 pub", "Method Store.hide 18-18", "Method Store.onClick 19-19 pub", "Fn walk 21-21 pub", "Route POST /api/users 22-22 pub", "Const text 23-23",
+        "import react as React 1", "import web/lib/api 2 relative", "import web/src/side.css 3 relative", "import web/src/util 4 relative", "import web/src/Panel 5 relative",
+        "Method useUser > api.get 12", "Route useUser > /api/users/* 12", "Direct useUser > key 12", "Method useUser > row.data.map 13", "Direct useUser > format 13",
+        "Method Store.save > this.push 17", "Direct Store.save > Item 17", "Direct Store.onClick > emit 19", "Method Store.onClick > bus.emit 19", "StringDispatch Store.onClick > saved 19",
+        "Direct walk > go 21", "Method - > router.post 22", "Route POST /api/users > createUser 22", "Direct - > other 23",
+    ])
+    assert facts("web/src/store.ts", text)?.symbols[5].signature == "export const useUser = async (id: Id): Promise<{ a: string }> =>"
+    expect("web/src/store.test.tsx", "describe(\"store\", () => {\n  it.only('saves', async () => {\n    expect(save(1)).toBe(2)\n  })\n})\n", [
+        "Test store 1-5", "Test store.saves 2-4", "Direct store.saves > expect 3", "Direct store.saves > save 3", "Method store.saves > toBe 3",
+    ])
+}
+
+test "extract: TypeScript types with brackets of their own" {
+    let text = r##"type Client = Pool<any>
+export async function read(
+  id: string,
+): Promise<{ ok: boolean; rows: Row[] } | { ok: false }> {
+  return load(id)
+}
+export function wrap<T extends (...args: any[]) => Promise<Response>>(f: T): T {
+  return f
+}
+export interface Reply<T = unknown> {
+  data: T
+}
+const field = <T extends Base>(x: T) => {
+  use(x)
+}
+function hasText(e: unknown): e is { text: string } {
+  return true
+}
+class Api {
+  list = async (): Promise<Array<{ a: string }>> => {
+    return []
+  }
+  constructor(private x: string) {
+    super(x)
+  }
+}
+"##
+    expect("a.ts", text, [
+        "Other Client 1-1", "Fn read 2-6 pub", "Fn wrap 7-9 pub", "Trait Reply 10-12 pub", "Fn field 13-15", "Fn hasText 16-18", "Class Api 19-26", "Method Api.list 20-22 pub", "Method Api.constructor 23-25 pub",
+        "Direct read > load 5", "Direct field > use 14", "Direct Api.constructor > super 24",
+    ])
+}
+
+test "extract: Vue" {
+    let text = "<template>\n  <Row @click=\"go()\">don't</Row>\n</template>\n<script setup lang=\"ts\">\nimport Row from './Row.vue'\nconst props = defineProps<{ id: string }>()\nfunction go() {\n  fetch('/api/rows')\n}\n</script>\n<style>\n.a { }\n</style>\n"
+    expect("src/ui/Table.vue", text, [
+        "Class Table 1-13 pub", "Const Table.props 6-6", "Fn Table.go 7-9", "import src/ui/Row as Row 5 relative", "Direct Table.go > fetch 8", "Route Table.go > /api/rows 8",
+    ])
+}
+
+test "extract: SQL" {
+    let text = r##"-- CREATE TABLE hidden (id int);
+CREATE TABLE IF NOT EXISTS app.users (
+  id int PRIMARY KEY, team int REFERENCES teams(id), "from" text DEFAULT 'FROM x;'
+);
+create or replace function app.touch() returns trigger as $body$
+begin
+  update app.users set seen = now(); -- FROM hidden
+  insert into log (a) select extract(year from day) from "Events" e, days;
+end;
+$body$ language plpgsql;
+CREATE VIEW recent AS WITH r AS (SELECT * FROM app.users) SELECT * FROM r LEFT JOIN generate_series(1, 2) g ON true;
+SELECT 1 FROM app.users FOR UPDATE;
+ALTER TABLE app.users ADD x int;
+"##
+    expect("db/schema.sql", text, [
+        "Table app.users 2-4 pub", "Fn app.touch 5-10 pub", "Table recent 11-11 pub",
+        "Sql app.users > teams 3", "Sql app.touch > app.users 7", "Sql app.touch > log 8", "Sql app.touch > Events 8", "Sql app.touch > days 8",
+        "Sql recent > app.users 11", "Sql - > app.users 12", "Sql - > app.users 13",
+    ])
+    assert facts("db/schema.sql", text)?.symbols[0].name == "users"
+}
+
+test "extract: shell and Markdown" {
+    let text = "#!/bin/sh\n. ./lib.sh\nsource \"$$DIR/env.sh\"\nbuild_all() {\n  echo \"build_all }\"\n  cat <<'EOF'\nbuild_all() {\nEOF\n  run-one && run-one x # run-one\n}\nfunction run-one {\n  true\n}\nif build_all; then echo run-one; fi\n"
+    expect("bin/make.sh", text, [
+        "Fn build_all 4-10 pub", "Fn run-one 11-13 pub", "import ./lib.sh 2 relative", "import $$DIR/env.sh 3 relative",
+        "Direct build_all > run-one 9", "Direct build_all > run-one 9", "Direct - > build_all 14",
+    ])
+    let text = "# Guide\nintro\n## Set up\n```sh\n# not a heading\n```\n#hashtag\n### Deep `x` ##\n## Use\nend\n# Next\n"
+    expect("docs/guide.md", text, ["Heading Guide 1-10", "Heading Guide > Set up 3-8", "Heading Guide > Set up > Deep `x` ## 8-8", "Heading Guide > Use 9-10", "Heading Next 11-11"])
+}
+
+test "extract: SQL in a string needs the shape of a statement" {
+    for text in ["Select an item from the list", "select from the menu", "Update your profile into shape", "delete", "with love from me", "selected from users"] {
+        let f = facts("a.py", "x = ${std.json.encode(text)}\n")?
+        std.test.assert_eq(text, shown(f), "")
+    }
+    for text in ["select id from users", "INSERT INTO users (id) VALUES (1)", "\n  DELETE FROM users", "UPDATE users SET a = 1", "WITH x AS (SELECT 1) SELECT * FROM x, users"] {
+        for path in ["a.py", "a.ts", "a.blood"] {
+            let f = facts(path, "x = ${std.json.encode(text)}\n")?
+            std.test.assert_eq("$path: $text", shown(f), "Sql - > users 1")
+        }
+    }
+}
+
+test "extract: secret files give nothing, and secrets in names are hidden" {
+    for path in [".env", "app/.env.local", "certs/server.key", "id_rsa", "credentials.json", ".aws/config", "prod.tfvars", "../a.py", "/a.py", "a//b.py", "./a.py", "a/../b.py", "", "a\\b.py", "a\nb.py", "a/"] {
+        assert extract_file_facts(path, "def f(): pass", 13, 0).is_none()
+        assert !is_indexable(path)
+    }
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+    for (path, text) in [
+        ("a.py", "API_KEY = \"$token\"\ndef f(password=\"$token\"):\n    getattr(x, \"$token\")\n    q.publish(\"$token\")\n    c.get(\"/x?token=$token\")\n"),
+        ("a.ts", "export const KEY = '$token'\nimport x from 'https://u:$token@host/x'\nfetch(`/x?key=$token`)\n"),
+        ("a.blood", "const KEY: str = \"$token\"\ntest \"$token\" { }\n"),
+        ("a.md", "# Token $token\n"), ("a.sh", "source \"$token\"\n"),
+    ] {
+        let f = facts(path, text)?
+        assert f.symbols.len() + f.imports.len() + f.calls.len() > 0
+        if "$f".contains("ghp_") { std.test.assert_eq("left in $path", "$f", "") }
+    }
+}
+
+test "extract: the entry of a file" {
+    let f = facts("a/tests/data.bin", "ab\0\ncd")?
+    assert f.file == FileEntry { rel_path: "a/tests/data.bin", size_bytes: 6, mtime_ns: 7, content_hash: f.file.content_hash.clone(), lang: .Other, is_test: true, line_count: 2 }
+    assert facts("a.txt", "abc")?.file.content_hash == "ba7816bf8f01cfea414140de5dae2223"
+    assert facts("a.py", "")?.file.line_count == 0
+    assert facts("a.py", "x\n")?.file.line_count == 1
+    assert facts("a.py", "x")?.file.content_hash != facts("a.py", "y")?.file.content_hash
+    // A binary file and a very large one have no facts.
+    assert facts("a.py", "def f(): pass\0")?.symbols.is_empty()
+    assert facts("a.py", std.text.repeat("def f(): pass\n", MAX_SCAN_BYTES / 14 + 1))?.symbols.is_empty()
+    for path in ["test/a.py", "x/__tests__/a.ts", "test_a.py", "a_test.py", "a_tests.blood", "a.test.ts", "a.spec.js", "conftest.py"] { assert is_test_path(path) }
+    for path in ["a.py", "contest.py", "latest.ts", "testing/a.py", "attest_a.py", "docs/test_plan.md"] { assert !is_test_path(path) }
+}
+
+test "extract: broken and hostile text ends, in time" {
+    let start = std.perf.now_ns()
+    let pieces = ["(", ")", "{", "}", "((((}", "\"", "'", "`", "`$${", "/", "/[", "<<A\n", "$$a$$", "$$a$$ (", "r#", "r#\"", "a<", "a.b", "a.", "@", "class A{", "def f(\n", "fn f", "fn f(", "impl a ", "const a = (", "const a = b => ",
+        "function f(", "import a from ", "from a import (", "\\", "\u{E5}", "# ", "/*", "'''", "with a as (", "from a, ", "create table a ", "<script>", "a:", "test \"", " \n", "=>", "a => ", "it(\"a\", ", "-", "$$", "a?.", "xoxb-", "&&"]
+    for piece in pieces {
+        let text = std.text.repeat(piece, 24_000 / piece.len())
+        for path in ["a.blood", "a.py", "a.ts", "a.vue", "a.sql", "a.sh", "a.md"] {
+            let from = std.perf.now_ns()
+            let f = facts(path, text)?
+            for s in f.symbols { assert s.start_line >= 1 && s.end_line >= s.start_line && s.end_line <= f.file.line_count + 1 }
+            let ms = (std.perf.now_ns() - from) / 1_000_000
+            if ms > 3000 { std.test.assert_eq("$path: $piece", "$ms ms", "less") }
+        }
+    }
+    assert std.perf.now_ns() - start < 60_000_000_000
+}
+
+test "extract: any cut of a file is read without a failure" {
+    let texts = [("a.py", "@a.get(\"/x\")\nasync def f(a=(1, 2)):\n  '''x\n  '''\n  return g(a)[1:2]\n"), ("a.ts", "export const a = async (b: C<D>): Promise<{e: F}> => { g(`x$${h(1)}y`); return /[/]/.test(b) }\n"),
+        ("a.blood", "pub fn a(b: c) -> d needs { e } { f(\"g $${h(\"i\")} j\"); r#\"k\"# }\ntest \"l\" { 'm' }\n"), ("a.sql", "create function a() as $$b$$ select 'c''d' from \"e\"; $$b$$;"), ("a.vue", "<script>\nexport default { a() { b() } }\n</script>"), ("a.sh", "a() {\n cat <<X\nX\n b\n}\n")]
+    for (path, text) in texts { for i in 0..text.len() + 1 { facts(path, text[0..i])?; facts(path, text[i..])? } }
+}
+
+// ---- Files
+
+fn sample_facts() -> Vec<FileFacts> fails { std.NotFound } {
+    [
+        facts("src/util.ts", "export function clamp(x) { return max(x) }\n")?,
+        facts("app/db.py", "def connect():\n    return open_it()\ndef close(): pass\n")?,
+        facts("app/web.py", "from app.db import connect\nimport app.db\nimport app.db.deep.er\ndef page():\n    connect()\n    app.db.connect()\n")?,
+        facts("src/fence.blood", "namespace app.fence\npub fn Fence.check_path(f: Fence) -> bool { true }\npub fn check(f: Fence) { f.check_path(); app.fence.check(f) }\n")?,
+        facts("src/a.ts", "import { clamp } from './util'\nimport x from '@/util'\nimport t from './util.test'\nclamp(1)\n")?,
+    ]
+}
+
+fn sample() -> CodeSnapshot fails { std.NotFound } { CodeSnapshot.from_facts("c0ffee", "7ree", 123, sample_facts()?) }
+
+fn sample_overlay() -> WorktreeOverlay fails { std.NotFound } {
+    WorktreeOverlay.from_facts("w1", "c0ffee", 456, [facts("app/new.py", "from app.db import connect\nconnect()\n")?], [facts("app/db.py", "\n\ndef connect(url):\n    pass\n")?], ["src/a.ts"])
+}
+
+fn lines_of(calls: [view CallEdge]) -> str { let out: Vec<str> = []; for c in calls { out.push("${c.file_path}:${c.line}") }; std.text.join(out, " ") }
+fn names_of(symbols: [view SymbolEntry]) -> str { let out: Vec<str> = []; for s in symbols { out.push(s.qualified_name.clone()) }; std.text.join(out, " ") }
+fn import_files(imports: [view ImportEdge]) -> str { let out: Vec<str> = []; for m in imports { out.push("${m.file_path}:${m.line}") }; std.text.join(out, " ") }
+
+test "files: a snapshot and an overlay come back exactly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsafe-index")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.join("deep/er")?
+        assert (try read_snapshot(dir)) == .Err(.Missing)
+        assert (try read_overlay(dir, "w1")) == .Err(.Missing)
+        let snap = sample()?
+        snap.files[0].mtime_ns = -5
+        snap.files[1].size_bytes = std.u64.MAX
+        write_snapshot(dir, snap)?
+        assert read_snapshot(dir)? == snap
+        let overlay = sample_overlay()?
+        write_overlay(dir, overlay)?
+        assert read_overlay(dir, "w1")? == overlay
+        // The same content gives the same bytes, and nothing else is left in the folder.
+        let first = std.sys.Fs.read(snapshot_path(dir))?
+        write_snapshot(dir, snap)?
+        assert std.sys.Fs.read(snapshot_path(dir))? == first
+        let names = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+        assert names == ["snapshot.bidx", "wt-w1.overlay.bidx"]
+        // Lists in another order are sorted on the way out.
+        let mixed = snap.clone()
+        mixed.files.sort_by { a, b => std.text.cmp(b.rel_path, a.rel_path) }
+        mixed.calls.sort_by { a, b => a.line.cmp(b.line) }
+        write_snapshot(dir, mixed)?
+        assert read_snapshot(dir)? == snap
+        write_snapshot(dir, CodeSnapshot { commit_sha: "", tree_hash: "", built_epoch_ms: 0 })?
+        assert read_snapshot(dir)?.files.is_empty()
+        // The overlay of another worktree under this name.
+        std.sys.Fs.rename("$dir/wt-w1.overlay.bidx", "$dir/wt-w2.overlay.bidx")?
+        assert (try read_overlay(dir, "w2")) == .Err(.Corrupt)
+        // The two kinds do not stand in for each other.
+        std.sys.Fs.rename("$dir/wt-w2.overlay.bidx", snapshot_path(dir))?
+        assert (try read_snapshot(dir)) == .Err(.Corrupt)
+    }
+}
+
+test "files: what must not be written is refused, and the old file stays" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsafe-index")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let good = sample()?
+        write_snapshot(dir, good)?
+        for path in [".env", "../x.py", "/etc/x.py", "a/server.key"] {
+            let bad = sample()?
+            bad.files[0].rel_path = path.clone()
+            assert (try write_snapshot(dir, bad)) is .Err(.Invalid { .. })
+            let o = sample_overlay()?
+            o.added_files[0].rel_path = path.clone()
+            assert (try write_overlay(dir, o)) is .Err(.Invalid { .. })
+        }
+        let twice = sample()?
+        twice.files.push(twice.files[0].clone())
+        assert (try write_snapshot(dir, twice)) is .Err(.Invalid { .. })
+        let stray = sample()?
+        stray.symbols[0].file_path = "not/there.py"
+        assert (try write_snapshot(dir, stray)) is .Err(.Invalid { .. })
+        for (change, path) in [(0u64, "app/db.py"), (1, "app/new.py"), (1, "app/db.py"), (1, "../x")] {
+            let o = sample_overlay()?
+            if change == 0 { o.added_files.push(o.modified_files[0].clone()) } else { o.deleted_paths.push(path.clone()) }
+            assert (try write_overlay(dir, o)) is .Err(.Invalid { .. })
+        }
+        for name in ["", "../w", "a/b", "a.b", "a b", std.text.repeat("a", 65)] {
+            assert (try write_overlay(dir, WorktreeOverlay.empty(name, "c0ffee"))) == .Err(.BadWorktreeHash)
+            assert (try read_overlay(dir, name)) == .Err(.BadWorktreeHash)
+        }
+        assert read_snapshot(dir)? == good
+        assert std.sys.Fs.list(dir)?.len() == 1
+        assert worktree_hash("/srv/one") != worktree_hash("/srv/two") && worktree_hash("/srv/one").len() == 16
+        for e in [IndexErr.Missing, .Corrupt, .UnsupportedVersion { got: 2 }, .StaleOverlay, .BadWorktreeHash, .Invalid { why: "x" }, .Io { kind: .Denied }] { assert !e.message().is_empty() && !e.message().contains("/") }
+        // A link in the place of the index is not followed.
+        std.sys.Fs.rename(snapshot_path(dir), "$dir/other")?
+        std.sys.Fs.symlink("$dir/other", snapshot_path(dir))?
+        assert (try read_snapshot(dir)) is .Err(.Io { .. })
+        write_snapshot(dir, good)?
+        assert read_snapshot(dir)? == good
+    }
+}
+
+test "files: every damaged byte is noticed" {
+    let whole = encode_snapshot(sample()?)?
+    for i in 0..whole.len() {
+        let bad = whole.clone()
+        bad.set(i, whole.byte(i) ^ 1)
+        assert (try decode_snapshot(bad)) == .Err(.Corrupt)
+        assert (try decode_snapshot(whole.view_range(0, i))) == .Err(.Corrupt)
+    }
+    let later = whole.clone()
+    later.put_u32_le(6, 2)
+    later.put_u64_le(later.len() - 8, std.hash.xxh64(later.view_range(0, later.len() - 8), 0))
+    assert (try decode_snapshot(later)) == .Err(.UnsupportedVersion { got: 2 })
+}
+
+test "files: lists in the wrong order are refused, because the searches rely on it" {
+    let snap = sample()?
+    assert (try decode_snapshot(encode_snapshot(snap)?)) is .Ok(_)
+    for list in 0..3u64 {
+        let bad = snap.clone()
+        match list {
+            0 => bad.symbols.sort_by { a, b => std.text.cmp(b.name, a.name) },
+            1 => bad.imports.sort_by { a, b => std.text.cmp(b.target, a.target) },
+            _ => bad.calls.sort_by { a, b => std.text.cmp(b.callee_name, a.callee_name) },
+        }
+        assert (try decode_snapshot(encode_snapshot(bad)?)) == .Err(.Corrupt)
+    }
+}
+
+/// Damage under a right hash, as another writer could make it: an error or a valid index, never a trap or a huge
+/// allocation, and never a path that the fence refuses.
+test "files: a wrong index with a right hash" {
+    let whole = encode_snapshot(sample()?)?
+    let overlay = encode_overlay(sample_overlay()?)?
+    for value in [0u8, 1, 127, 128, 255] {
+        for i in 6..whole.len() - 8 {
+            let bad = whole.clone()
+            bad.set(i, value)
+            bad.put_u64_le(bad.len() - 8, std.hash.xxh64(bad.view_range(0, bad.len() - 8), 0))
+            if (try decode_snapshot(bad)) is .Ok(snap) {
+                for f in snap.files { assert is_indexable(f.rel_path) }
+                let clean = WorktreeOverlay.empty("w", snap.commit_sha)
+                merge_snapshot_and_overlay(move snap, move clean)?
+            }
+        }
+        for i in 6..overlay.len() - 8 {
+            let bad = overlay.clone()
+            bad.set(i, value)
+            bad.put_u64_le(bad.len() - 8, std.hash.xxh64(bad.view_range(0, bad.len() - 8), 0))
+            let _ = try decode_overlay(bad)
+        }
+    }
+}
+
+// ---- Merge and queries
+
+test "merge: changed and deleted files leave nothing behind" {
+    let v = merge_snapshot_and_overlay(sample()?, sample_overlay()?)?
+    assert v.commit_sha() == "c0ffee" && v.tree_hash() == "7ree" && v.worktree_hash() == "w1"
+    assert [f.rel_path.clone() for f in v.files()] == ["app/db.py", "app/new.py", "app/web.py", "src/fence.blood", "src/util.ts"]
+    assert v.file("src/a.ts").is_none() && v.file("app").is_none() && v.file("zzz").is_none()
+    assert v.file("app/new.py") is .Some(f) && f.line_count == 2
+    // `close` is gone and `connect` has moved.
+    assert v.find_symbols("close").is_empty()
+    assert v.find_symbols("connect")[0].start_line == 3
+    assert lines_of(v.find_callers("connect")) == "app/new.py:2 app/web.py:5 app/web.py:6"
+    assert v.find_callers("clamp").is_empty() && v.find_callers("open_it").is_empty()
+    assert v.file_symbols("src/a.ts").is_empty()
+    let s = v.stats()
+    assert s == IndexStats { files: 5, test_files: 0, lines: 4 + 2 + 6 + 3 + 1, symbols: v.symbols().len(), imports: v.imports().len(), calls: v.calls().len(), changed_files: 2, deleted_files: 1 }
+    // The same as an index of the files as they are now.
+    let now = [f for f in move sample_facts()? if f.file.rel_path != "src/a.ts" && f.file.rel_path != "app/db.py"]
+    now.push(facts("app/new.py", "from app.db import connect\nconnect()\n")?)
+    now.push(facts("app/db.py", "\n\ndef connect(url):\n    pass\n")?)
+    let fresh = CodeSnapshot.from_facts("c0ffee", "7ree", 0, move now)
+    assert v.files() == fresh.files && v.symbols() == fresh.symbols && v.imports() == fresh.imports && v.calls() == fresh.calls
+}
+
+test "merge: an overlay of another commit is refused, and an empty one changes nothing" {
+    let other = sample_overlay()?
+    other.base_commit_sha = "decade"
+    assert (try merge_snapshot_and_overlay(sample()?, move other)) is .Err(.StaleOverlay)
+    let snap = sample()?
+    let v = merge_snapshot_and_overlay(snap.clone(), WorktreeOverlay.empty("w1", "c0ffee"))?
+    assert v.files() == snap.files && v.symbols() == snap.symbols && v.imports() == snap.imports && v.calls() == snap.calls
+    // Lists that a caller filled in any order.
+    let mixed = snap.clone()
+    mixed.files.sort_by { a, b => std.text.cmp(b.rel_path, a.rel_path) }
+    mixed.symbols.sort_by { a, b => std.text.cmp(b.name, a.name) }
+    let again = merge_snapshot_and_overlay(move mixed, WorktreeOverlay.empty("w1", "c0ffee"))?
+    assert again.files() == v.files() && again.symbols() == v.symbols()
+}
+
+test "queries: names, prefixes, callers and importers" {
+    let v = merge_snapshot_and_overlay(sample()?, WorktreeOverlay.empty("w1", "c0ffee"))?
+    assert names_of(v.find_symbols("check")) == "app.fence.check app.fence.Fence.check_path"
+    assert names_of(v.find_symbols("check_")) == "app.fence.Fence.check_path"
+    assert names_of(v.find_symbols("Fence.check")) == "app.fence.Fence.check_path"
+    assert names_of(v.find_symbols("app.fence.")) == "app.fence.check app.fence.Fence.check_path"
+    assert v.find_symbols("").is_empty() && v.find_symbols("heck").is_empty() && v.find_symbols("ence.check").is_empty()
+    assert names_of(v.file_symbols("src/fence.blood")) == "app.fence.Fence.check_path app.fence.check"
+    assert names_of(v.file_symbols("app/db.py")) == "app.db.connect app.db.close"
+    assert lines_of(v.find_callers("connect")) == "app/web.py:5 app/web.py:6"
+    assert lines_of(v.find_callers("db.connect")) == "app/web.py:6"
+    assert lines_of(v.find_callers("app.fence.check")) == "src/fence.blood:3"
+    assert v.find_callers("b.connect").is_empty() && v.find_callers("").is_empty() && v.find_callers("con").is_empty()
+    assert import_files(v.find_importers("src/util.ts")) == "src/a.ts:1 src/a.ts:2"
+    assert import_files(v.find_importers("src/util")) == "src/a.ts:1 src/a.ts:2"
+    assert import_files(v.find_importers("app/db.py")) == "app/web.py:2 app/web.py:1"
+    assert import_files(v.find_importers("app.db")) == "app/web.py:2 app/web.py:1"
+    assert import_files(v.find_importers("app.db.connect")) == "app/web.py:1"
+    assert v.find_importers("").is_empty() && v.find_importers("db").is_empty()
+}
+
+test "queries: routes, tables and queues are found by their whole name" {
+    let snap = CodeSnapshot.from_facts("c", "t", 0, [
+        facts("api/users.py", "@app.get(\"/v1.0/users\")\ndef users():\n    run(\"SELECT * FROM app.users\")\n    q.publish(\"user.read\")\n")?,
+        facts("web/a.ts", "function show() { fetch(\"/v1.0/users\") }\n")?,
+        facts("db/a.sql", "CREATE TABLE app.users (id int);\n")?,
+    ])
+    let v = merge_snapshot_and_overlay(move snap, WorktreeOverlay.empty("w", "c"))?
+    // The screen, the route, the handler and the table, one step after the other.
+    assert v.find_callers("/v1.0/users")[0].caller_sym == "show"
+    assert v.find_symbols("/v1.0/users")[0].qualified_name == "GET /v1.0/users"
+    assert v.find_callers("api.users.users")[0].caller_sym == "GET /v1.0/users"
+    assert v.find_callers("app.users")[0].caller_sym == "api.users.users"
+    assert v.find_symbols("app.users")[0].file_path == "db/a.sql"
+    assert v.find_callers("user.read")[0].edge_kind == .Queue
+}
+
+test "files: readers beside a writer always see a whole index" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsafe-index")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let small = sample()?
+        let large = CodeSnapshot.from_facts("large", "t", 9, repo_facts(40)?)
+        write_snapshot(dir, small)?
+        write_overlay(dir, sample_overlay()?)?
+        let seen = std.tasks.par_map([0u64, 1, 2, 3, 4, 5]) { worker =>
+            let wrong: u64 = 0
+            for round in 0..60u64 {
+                if worker < 2 {
+                    let next = if (round + worker) % 2 == 0 { small.clone() } else { large.clone() }
+                    if (try write_snapshot(dir, next)).is_err() { wrong += 1 }
+                    if (try write_overlay(dir, sample_overlay() ?? WorktreeOverlay.empty("w1", "x"))).is_err() { wrong += 1 }
+                } else {
+                    match try read_snapshot(dir) { .Ok(got) => if got != small && got != large { wrong += 1 }, .Err(_) => { wrong += 1 } }
+                    match try read_overlay(dir, "w1") { .Ok(got) => if got.files_changed() != 3 { wrong += 1 }, .Err(_) => { wrong += 1 } }
+                }
+            }
+            wrong
+        }
+        assert seen == [0u64, 0, 0, 0, 0, 0]
+        assert std.sys.Fs.list(dir)?.len() == 2
+    }
+}
+
+fn WorktreeOverlay.files_changed(o: WorktreeOverlay) -> u64 { o.added_files.len() + o.modified_files.len() + o.deleted_paths.len() }
+
+// ---- Time
+
+/// A made-up repository in five languages: 30 to 60 lines in each file, with calls between the files.
+fn repo_files(count: u64) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
+    for i in 0..count {
+        let next = (i + 5) % count
+        let body = std.bytes.Bytes.new()
+        match i % 5 {
+            0 => {
+                body.push_str("namespace app.mod$i\n\n")
+                for k in 0..10u64 { body.push_str("/// Step $k.\npub fn step_${i}_$k(x: u64, name: str) -> u64 fails { std.Malformed } {\n    let y = app.mod$next.step_${next}_$k(x, \"a $${name}\")?\n    helper(y)\n}\n") }
+                files.push(("src/mod$i.blood", body.to_str() ?? ""))
+            },
+            1 => {
+                body.push_str("import os\nfrom app.mod$next import load_$next as load\n\n")
+                for k in 0..8u64 { body.push_str("@router.get(\"/api/$i/$k\")\nasync def read_${i}_$k(id: int):\n    \"\"\"Reads one row.\"\"\"\n    rows = await db.fetch(\"SELECT id, name FROM table_$next WHERE id = 1\")\n    return load(rows)\n\n") }
+                files.push(("app/mod$i.py", body.to_str() ?? ""))
+            },
+            2 => {
+                body.push_str("import { call$next } from './mod$next'\n\n")
+                for k in 0..8u64 { body.push_str("export const call${i}_$k = async (id: string): Promise<Row> => {\n  const row = await api.get(`/api/$i/$${id}`)\n  return format(row)\n}\n") }
+                files.push(("web/mod$i.ts", body.to_str() ?? ""))
+            },
+            3 => {
+                body.push_str("<template>\n  <Row :id=\"id\" />\n</template>\n<script setup lang=\"ts\">\nimport Row from './View$next.vue'\n")
+                for k in 0..8u64 { body.push_str("function open${i}_$k(e: Event) {\n  if (e) { emit('open'); refresh(e) }\n}\n") }
+                body.push_str("</script>\n")
+                files.push(("web/View$i.vue", body.to_str() ?? ""))
+            },
+            _ => {
+                for k in 0..6u64 { body.push_str("CREATE TABLE table_${i}_$k (\n  id bigint PRIMARY KEY,\n  other bigint REFERENCES table_${next}_$k(id),\n  name text NOT NULL\n);\n") }
+                files.push(("db/mod$i.sql", body.to_str() ?? ""))
+            },
+        }
+    }
+    files
+}
+
+fn repo_facts(count: u64) -> Vec<FileFacts> fails { std.NotFound } { [facts(f.0, f.1)? for f in repo_files(count)] }
+
+test "time: 200 files in five languages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsafe-index")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let files = repo_files(200)
+        let changed = [(files[k * 20].0.clone(), "${files[k * 20].1}\n") for k in 0..10u64]
+
+        let start = std.perf.now_ns()
+        let snap = CodeSnapshot.from_facts("c0ffee", "tree", 1, [facts(f.0, f.1)? for f in files])
+        let built = std.perf.now_ns()
+        write_snapshot(dir, snap)?
+        let cold = std.perf.now_ns()
+        write_overlay(dir, WorktreeOverlay.from_facts("w1", "c0ffee", 2, [], [facts(f.0, f.1)? for f in changed], ["db/mod4.sql"]))?
+
+        let warm_start = std.perf.now_ns()
+        let v = merge_snapshot_and_overlay(read_snapshot(dir)?, read_overlay(dir, "w1")?)?
+        let merged_at = std.perf.now_ns()
+        let symbols = v.find_symbols("step_5_").len()
+        let callers = v.find_callers("helper").len()
+        let importers = v.find_importers("web/mod7.ts").len()
+        let in_file = v.file_symbols("app/mod1.py").len()
+        let s = v.stats()
+        let warm = std.perf.now_ns()
+
+        assert symbols == 10 && callers == 400 && importers == 1 && in_file == 16
+        assert s.files == 199 && s.changed_files == 10 && s.deleted_files == 1
+        // 40 files in each language. The overlay deletes one SQL file with six tables.
+        assert s.symbols == 40 * (10 + 16 + 8 + 9 + 6) - 6 && s.imports == 40 * (2 + 1 + 1)
+        let size = std.sys.Fs.stat(snapshot_path(dir))?.len
+        std.sys.Stdio.eprintln("index: 200 files, ${snap.symbols.len()} symbols, ${snap.calls.len()} calls, $size bytes; extract ${(built - start) / 1000} us, write ${(cold - built) / 1000} us, read and merge ${(merged_at - warm_start) / 1000} us, five queries ${(warm - merged_at) / 1000} us")
+        assert cold - start < 500_000_000
+        assert warm - warm_start < 100_000_000
+    }
+}

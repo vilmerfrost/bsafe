@@ -1,7 +1,7 @@
 # bsafe
 
-The Blood tools share `bsafe` 0.3.0. It uses pure Blood `0.0.28`, has no dependencies or program, and needs
-only the `.Fs` capability. Existing 0.2.0 dependency grants still work.
+The Blood tools share `bsafe` 0.4.0. It uses pure Blood `0.0.28`, has no dependencies or program, and needs
+only the `.Fs` capability. Dependency grants for 0.2.0 and 0.3.0 still work, and no earlier function has changed.
 
 | Module | Question |
 |---|---|
@@ -10,6 +10,8 @@ only the `.Fs` capability. Existing 0.2.0 dependency grants still work.
 | `bsafe.redact` | Which parts of this text must nobody see? |
 | `bsafe.fixture` | How can a test create thousands of disposable files quickly? |
 | `bsafe.coverage` | Did the operation cover the requested scope and return all its results? |
+| `bsafe.handle` | How does one tool hand a result or a position to the next without a path or a secret in it? |
+| `bsafe.index` | Which files, symbols, imports and calls does this repository have, with the changes of this worktree? |
 
 ```blood
 namespace app
@@ -253,6 +255,207 @@ operation cannot cover the scope, even when the missing count is unknown. The tw
 reason. A scan of an empty directory can report zero items. `EnvelopeMeta.is_complete()` also requires an
 untruncated result with no next cursor. Check it before treating zero matches as proof of absence.
 
+## `bsafe.handle`
+
+Envelopes (V04) name a result. Cursors (V14) name a position in a listing. Neither proves who made it: the hashes in
+them find damage, and anyone can compute them. Do not use either as a permission.
+
+### Envelopes
+
+```blood
+pub enum HandleKind { Prep, Prove, Search, Diff, Check, Test, Index, Custom { name: str } }
+pub struct HandleEnvelope {
+    version: u32 = ENVELOPE_VERSION, kind: HandleKind, handle_id: str, repo_hash: str, tree_hash: str,
+    trace_id: str = "", created_epoch_ms: u64, ok: bool, summary: str = "", payload_json: str = "null",
+}
+pub enum EnvelopeErr { Malformed, UnsupportedVersion { got: u64 }, BadField { field: str }, BadPayload, BadTag, TooLarge }
+pub fn encode_envelope(env: HandleEnvelope) -> str fails { EnvelopeErr }
+pub fn decode_envelope(raw: str) -> HandleEnvelope fails { EnvelopeErr }
+pub fn audit_export_envelope(env: HandleEnvelope) -> str
+pub fn strip_home_paths(text: str) -> str
+pub fn HandleKind.label(kind: HandleKind) -> str
+pub fn EnvelopeErr.message(e: EnvelopeErr) -> str
+```
+
+```blood
+let text = bsafe.handle.encode_envelope(bsafe.handle.HandleEnvelope {
+    kind: .Search, handle_id: "search:7f3a", repo_hash: "a1b2c3d4", tree_hash: "0f1e2d3c", created_epoch_ms: 1_750_000_000_000,
+    ok: true, summary: "3 matches", payload_json: "{\"count\":3}"
+})?
+let env = bsafe.handle.decode_envelope(text)?
+```
+
+`encode_envelope` writes one line of JSON with the fields in a fixed order and a SHA-256 tag, so equal envelopes give equal
+text. `decode_envelope` accepts only that exact form: an unknown, missing or repeated field, another order, extra spaces or a
+changed byte is refused. The limit is `MAX_ENVELOPE_BYTES`, 8 MiB.
+
+- **Names:** `handle_id`, `repo_hash`, `tree_hash` and `trace_id` have up to 128 letters, digits, `.`, `_`, `-` and `:`. Only
+  `trace_id` may be empty. A path or a known token shape fails with `BadField`. A custom kind has 1 to 32 characters from
+  `a-z`, `0-9`, `_` and `-`.
+- **Secrets:** `encode_envelope` redacts the summary and the payload. The payload is redacted string by string, after its
+  escapes are read, so it is still JSON. Everything below a secret name goes, except `true`, `false` and `null`. So do
+  `["--password", "x"]` and `{"name": "DB_PASSWORD", "value": "x"}`. Without a finding, the text comes back exactly.
+- **Audit export:** `audit_export_envelope` is for logs and people. It never fails: what cannot be shown becomes `[REDACTED]`.
+  It also replaces absolute home paths with `[HOME]`, as `strip_home_paths` does. `decode_envelope` refuses an export.
+
+`strip_home_paths` knows `/Users/<name>`, `/home/<name>`, `/root`, `C:\Users\<name>` and `~name/`, also percent-encoded, with
+doubled separators, or as a folder name like `-Users-<name>-src`. The path goes to its end. A relative path such as
+`src/home/index.ts` stays. The [limits of `redact`](#limits) hold here too: a secret with no known shape and no telling name is
+not found.
+
+### Cursors
+
+```blood
+pub struct CursorToken {
+    scope_hash: str, tree_fingerprint: str, offset: u64, limit: u64, key_hint: str = "", schema_ver: u32 = CURSOR_SCHEMA,
+}
+pub enum CursorErr { Malformed, UnsupportedVersion, ScopeMismatch, StaleTree }
+pub fn CursorToken.new(scope: str, tree: str, offset: u64, limit: u64, key_hint: str) -> CursorToken
+pub fn encode_cursor(tok: CursorToken) -> str
+pub fn decode_and_revalidate_cursor(opaque: str, expected_scope_hash: str, current_tree_fingerprint: str) -> Result<CursorToken, CursorErr>
+pub fn scope_hash(parts: [str]) -> str
+pub fn tree_fingerprint(parts: [str]) -> str
+pub fn safe_hint(hint: str) -> str
+pub fn CursorErr.message(e: CursorErr) -> str
+```
+
+```blood
+let scope = bsafe.handle.scope_hash(["/srv/app", "query=find"])
+let tree = bsafe.handle.tree_fingerprint(["<commit>", "<state of changed files>"])
+let next = bsafe.handle.encode_cursor(bsafe.handle.CursorToken.new(scope, tree, 50, 50, "parse_line"))
+match bsafe.handle.decode_and_revalidate_cursor(next, scope, tree) {
+    .Ok(tok) => show_page(tok.offset, tok.limit),
+    .Err(e) => std.sys.Stdio.eprintln(e.message()),
+}
+```
+
+A cursor looks like `bcur_v1_<base64url>`. Check it before every page: the form, the version, the scope and the tree are
+checked in that order, and each has its own error. After `StaleTree`, start the listing again.
+
+`CursorToken.new` hashes a raw scope and tree, and keeps lower-case hex of 16 to 64 digits as it is. A hint is kept when it is a
+word of up to 64 letters, digits, `_`, `-` and `:`. Any other hint, such as a file name, becomes `h:` and a hash; compare it with
+`safe_hint(name)`. A token from `CursorToken.new` comes back exactly. `encode_cursor` applies the same rules to a token built by
+hand, so a path that lands in the wrong field does not get out. The text is encoded, not encrypted: a reader can see the numbers,
+the hashes and a plain hint, and can test a guess at a path against its hash.
+
+## `bsafe.index`
+
+One index (V06) that all tools read, so that they do not each scan the repository. A snapshot holds the facts of a commit. An
+overlay for each worktree holds the facts of the files that differ from it.
+
+```blood
+let facts: Vec<bsafe.index.FileFacts> = []
+for path in paths {
+    let data = std.sys.Fs.read("$root/$path")?
+    if bsafe.index.extract_file_facts(path, data, data.len(), 0) is .Some(found) { facts.push(found.clone()) }
+}
+bsafe.index.write_snapshot(dir, bsafe.index.CodeSnapshot.from_facts(commit, tree, now_ms, move facts))?
+
+let snap = bsafe.index.read_snapshot(dir)?
+let wt = bsafe.index.worktree_hash(root)
+let overlay = try { bsafe.index.read_overlay(dir, wt)? } catch {
+    bsafe.index.IndexErr.Missing => bsafe.index.WorktreeOverlay.empty(wt, snap.commit_sha),
+    _ => ?,
+}
+let view = bsafe.index.merge_snapshot_and_overlay(move snap, move overlay)?
+for call in view.find_callers("check_path") { show(call.file_path, call.line) }
+```
+
+### Reading files
+
+```blood
+pub fn extract_file_facts(rel_path: str, content: [u8], size_bytes: u64, mtime_ns: i64) -> Option<FileFacts>
+pub fn is_indexable(rel_path: str) -> bool
+pub fn language_of(rel_path: str) -> IndexLang
+pub fn is_test_path(rel_path: str) -> bool
+pub struct FileFacts { file: FileEntry, symbols: Vec<SymbolEntry>, imports: Vec<ImportEdge>, calls: Vec<CallEdge> }
+pub struct FileEntry { rel_path, size_bytes, mtime_ns, content_hash, lang, is_test, line_count }
+pub struct SymbolEntry { name, qualified_name, kind, file_path, start_line, end_line, signature, is_pub, is_test }
+pub struct ImportEdge { file_path, target, alias, line, is_relative }
+pub struct CallEdge { file_path, caller_sym, callee_name, line, edge_kind }
+```
+
+`extract_file_facts` gives `.None` for a path that the default `bsafe.fence` refuses, and for one that is absolute or holds `..`,
+an empty segment, `\` or a control character. A binary file, a file over 4 MiB and an unknown language give an entry without
+facts. Signatures show strings as `"…"`, and names that come from strings are redacted.
+
+| Language | Symbols | Imports |
+|---|---|---|
+| Blood | functions, methods, structs, enums, traits, services, constants, types, tests | `Dep` in `package.blood` |
+| Python | functions, methods, classes, upper-case constants, `test_*`, routes from decorators | `import`, `from`, relative ones resolved |
+| TypeScript, JavaScript | functions, arrow functions, methods, classes, interfaces, enums, types, constants, tests, router calls | `import`, `export from`, `require`, relative ones resolved |
+| Vue | the component, and its scripts as TypeScript | as TypeScript |
+| SQL | tables, views, functions, triggers, types, indexes | none |
+| Shell | functions | `source` |
+| Markdown | headings with their sections | none |
+
+Calls have a kind. `Direct` and `Method` are `f()` and `a.f()`. `Route` goes from `fetch("/x")` to `/x` and from `GET /x` to the
+function that answers. `Sql` goes to a table, also from SQL in a string. `Queue` covers names such as `enqueue`, `publish` and
+`.delay()`. `StringDispatch` covers `getattr`, `patch`, `import_module` and `emit`.
+
+It matches shapes and does not resolve names or types, so treat the result as a map and not as proof. It does not see calls inside
+Python f-strings, routes that are put together at run time, or component use in templates, and it may take text in JSX for a call.
+Two other parsers served as a check. Name and line range agree with Python's `ast` for all 64,392 functions and classes of one
+code base, and with the TypeScript compiler for 4,695 of 4,696 declarations in two others.
+
+### Files
+
+```blood
+pub fn write_snapshot(dir: str, snap: CodeSnapshot) needs { std.sys.Fs } fails { IndexErr }
+pub fn read_snapshot(dir: str) -> CodeSnapshot needs { std.sys.Fs } fails { IndexErr }
+pub fn write_overlay(dir: str, overlay: WorktreeOverlay) needs { std.sys.Fs } fails { IndexErr }
+pub fn read_overlay(dir: str, worktree_hash: str) -> WorktreeOverlay needs { std.sys.Fs } fails { IndexErr }
+pub fn CodeSnapshot.from_facts(commit_sha: str, tree_hash: str, built_epoch_ms: u64, move facts: Vec<FileFacts>) -> CodeSnapshot
+pub fn WorktreeOverlay.from_facts(worktree_hash: str, base_commit_sha: str, built_epoch_ms: u64, move added: Vec<FileFacts>, move modified: Vec<FileFacts>, move deleted_paths: Vec<str>) -> WorktreeOverlay
+pub fn WorktreeOverlay.empty(worktree_hash: str, base_commit_sha: str) -> WorktreeOverlay
+pub fn worktree_hash(worktree_path: str) -> str
+pub fn snapshot_path(dir: str) -> str
+pub fn overlay_path(dir: str, worktree_hash: str) -> str fails { IndexErr }
+pub enum IndexErr { Missing, Corrupt, UnsupportedVersion { got: u64 }, StaleOverlay, BadWorktreeHash, Invalid { why: str }, Io { kind: std.sys.IoKind } }
+```
+
+The files are `<dir>/snapshot.bidx` and `<dir>/wt-<worktree_hash>.overlay.bidx`. Each begins with `BIDX1`, a schema number, the
+kind of file and the lengths of two sections, and ends with an XXH64 of everything before it. One section holds numbers, the other
+each different text once. The same facts give the same bytes. The lists are stored in the order in which they are searched.
+
+A writer renames a finished file into place, so there is no lock to wait for: a reader gets the old index or the new one, whole.
+When two writers finish at once, the last one wins. There is no `fsync`, because the index can always be built again.
+
+Writers refuse a path that `is_indexable` refuses, a file that is there twice and a fact about an unknown file. Readers check the
+same again and answer `Corrupt`. The hash finds damage, not forgery: keep the folder where only the user can write. An index holds
+relative paths, names and signatures of the source, so treat it like the source.
+
+### Queries
+
+```blood
+pub fn merge_snapshot_and_overlay(move snap: CodeSnapshot, move overlay: WorktreeOverlay) -> MergedIndexView fails { IndexErr }
+pub fn MergedIndexView.find_symbols(v: MergedIndexView, name_or_prefix: str) -> Vec<view SymbolEntry>
+pub fn MergedIndexView.find_callers(v: MergedIndexView, callee_name: str) -> Vec<view CallEdge>
+pub fn MergedIndexView.find_importers(v: MergedIndexView, target: str) -> Vec<view ImportEdge>
+pub fn MergedIndexView.file_symbols(v: MergedIndexView, rel_path: str) -> Vec<view SymbolEntry>
+pub fn MergedIndexView.file(v: MergedIndexView, rel_path: str) -> Option<view FileEntry>
+pub fn MergedIndexView.stats(v: MergedIndexView) -> IndexStats
+```
+
+`files`, `symbols`, `imports`, `calls`, `commit_sha`, `tree_hash` and `worktree_hash` lend the parts of a view.
+
+The merge takes both arguments and copies nothing. Every fact of a changed or deleted file leaves the snapshot. An overlay for
+another commit fails with `StaleOverlay`.
+
+- `find_symbols` takes a name or its beginning, exact names first. `Fence.check` also finds `app.fence.Fence.check_path`.
+- `find_callers("check_path")` finds `fence.check_path()` too. With a dot, only calls written with at least that much count.
+- `find_importers` takes a module or a file: `src/util.ts` finds `./util` and `@/util`, and `app/db.py` finds `from app.db import x`.
+
+### Time
+
+| | Build and write | Read, merge and five queries |
+|---|---|---|
+| Limit in the test, 200 files in five languages | 500 ms | 100 ms |
+| Measured, 200 files, 186 KB index | 7 to 27 ms | 1 to 2 ms |
+| Measured, 3,082 files with 1,005,304 lines, 19 MB index | 0.9 s, files already in memory | 90 ms, index already in memory, no queries |
+
+Measured with `blood test --release` on an Apple silicon Mac.
+
 ## Develop
 
 ```sh
@@ -260,6 +463,7 @@ blood check && blood lint && blood test
 blood test --seeds 3000 -k "redact: no part"   # random passwords and keys cut anywhere
 blood test --seeds 1000 -k "fence parity"      # random paths and patterns against the fence of 0.1.0
 BLOOD_NO_VERDICT_CACHE=1 blood test -k "fixture: 2000" --show-output
+BLOOD_NO_VERDICT_CACHE=1 blood test -k "time: 200" --release --show-output   # the time of the index
 blood bench -k fence
 bsynth scan --repo . --json
 ```

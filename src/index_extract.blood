@@ -1,0 +1,927 @@
+namespace bsafe.index
+
+// Turns one file into facts: the entry of the file, its symbols, imports and calls. The parsers below read the tokens
+// of `index_lex.blood` once and look for the shapes of declarations and calls. They do not resolve names.
+
+/// A larger file gets its entry only.
+pub const MAX_SCAN_BYTES: u64 = 4_194_304
+const MAX_SIGNATURE: u64 = 240
+const MAX_NAME: u64 = 200
+
+// ---- Paths
+
+/// The language by the ending of the name.
+pub fn language_of(rel_path: str) -> IndexLang {
+    let s: [u8] = rel_path
+    let .Some(dot) = std.bytes.rfind_byte(s, '.') else { return .Other }
+    match std.text.ascii_lower_str(std.text.from_utf8_lossy(s[dot + 1..])) {
+        "blood" => .Blood,
+        "py" | "pyi" => .Python,
+        "ts" | "tsx" | "mts" | "cts" => .TypeScript,
+        "js" | "jsx" | "mjs" | "cjs" => .JavaScript,
+        "vue" => .Vue,
+        "sql" => .Sql,
+        "sh" | "bash" | "zsh" => .Shell,
+        "md" | "mdx" | "markdown" => .Markdown,
+        _ => .Other,
+    }
+}
+
+/// Whether a path names a test by the usual rules: a `test`, `tests` or `__tests__` folder, `test_x.py`, `x_test.py`,
+/// `x_tests.blood`, `x.test.ts`, `x.spec.ts` and `conftest.py`.
+pub fn is_test_path(rel_path: str) -> bool {
+    let parts = std.text.split_views(rel_path, "/")
+    for i in 0..parts.len() - 1 { if parts[i] == "test" || parts[i] == "tests" || parts[i] == "__tests__" { return true } }
+    let name = parts[parts.len() - 1]
+    if name.contains(".test.") || name.contains(".spec.") || name == "conftest.py" { return true }
+    let s: [u8] = name
+    let stem = s[0..std.bytes.rfind_byte(s, '.') ?? s.len()]
+    language_of(rel_path) != .Markdown && (std.bytes.starts_with(stem, "test_") || std.bytes.ends_with(stem, "_test") || std.bytes.ends_with(stem, "_tests"))
+}
+
+/// A path as imports name it: `src/ui/index.ts` is `src/ui`, and `app/__init__.py` is `app`.
+priv fn module_path(path: str) -> str {
+    let lang = language_of(path)
+    if !(lang == .Python || lang == .TypeScript || lang == .JavaScript || lang == .Vue) { return path.clone() }
+    let s: [u8] = path
+    let end = std.bytes.rfind_byte(s, '.') ?? s.len()
+    let bare = s[0..end]
+    if lang == .Python && std.bytes.ends_with(bare, "/__init__") { end -= 9 }
+    if lang != .Python && std.bytes.ends_with(bare, "/index") { end -= 6 }
+    std.text.from_utf8_lossy(s[0..end])
+}
+
+// ---- One file
+
+/// A symbol that is still open. `rows` are the symbols that end where it ends.
+priv struct Scope { name: str, holder: bool, body: u64, end: u64, col: u64, row: u64, rows: u64 }
+
+priv struct Ctx {
+    path: str, lang: IndexLang, is_test: bool, module: str,
+    scopes: Vec<Scope>, symbols: Vec<SymbolEntry>, imports: Vec<ImportEdge>, calls: Vec<CallEdge>,
+}
+
+/// Reads one file. `.None` when `is_indexable` refuses the path, so that no fact of a secret file gets out. A binary file,
+/// a file over `MAX_SCAN_BYTES` and an unknown language give an entry without facts. Signatures hold no text of strings,
+/// and names that come from strings are redacted.
+pub fn extract_file_facts(rel_path: str, content: [u8], size_bytes: u64, mtime_ns: i64) -> Option<FileFacts> {
+    if !is_indexable(rel_path) { return .None }
+    let lang = language_of(rel_path)
+    let is_test = is_test_path(rel_path)
+    let sum = std.crypto.sha256(content)
+    let lines = std.bytes.count_byte(content, '\n')
+    if content.len() > 0 && content[content.len() - 1] != '\n' { lines += 1 }
+    let file = FileEntry { rel_path: rel_path.clone(), size_bytes, mtime_ns, content_hash: std.enc.hex_str(sum[0..16]), lang, is_test, line_count: lines }
+    let binary = std.bytes.find_byte(content, 0, std.num.min(content.len(), 8192), 0) < std.num.min(content.len(), 8192)
+    if binary || content.len() > MAX_SCAN_BYTES || lang == .Other { return .Some(FileFacts { file }) }
+    let c = Ctx { path: rel_path.clone(), lang, is_test, module: "", scopes: [], symbols: [], imports: [], calls: [] }
+    match lang {
+        .Blood => read_blood(mut c, lex(content, .Blood, 1)),
+        .Python => { c.module = module_path(rel_path).replace("/", "."); read_python(mut c, lex(content, .Python, 1)) },
+        .TypeScript | .JavaScript => read_js(mut c, lex(content, .Js, 1)),
+        .Vue => read_vue(mut c, content, lines),
+        .Sql => read_sql(mut c, lex(content, .Sql, 1)),
+        .Shell => read_shell(mut c, lex(content, .Shell, 1)),
+        .Markdown => read_markdown(mut c, content, lines),
+        .Other => (),
+    }
+    let Ctx { symbols, imports, calls, .. } = move c
+    .Some(FileFacts { file, symbols, imports, calls })
+}
+
+// ---- Tokens
+
+priv fn text_of(code: Code, i: u64) -> [u8] from { code } { code.src[code.toks[i].from..code.toks[i].to] }
+priv fn is_mark(code: Code, i: u64, ch: u8) -> bool { i < code.toks.len() && code.toks[i].kind == .Mark && code.toks[i].ch == ch }
+priv fn is_kind(code: Code, i: u64, kind: TokKind) -> bool { i < code.toks.len() && code.toks[i].kind == kind }
+priv fn is_word(code: Code, i: u64, w: str) -> bool { is_kind(code, i, .Word) && std.bytes.eq(text_of(code, i), w) }
+
+priv fn is_any(code: Code, i: u64, words: [str]) -> bool {
+    if !is_kind(code, i, .Word) { return false }
+    let s = text_of(code, i)
+    for w in words { if std.bytes.eq(s, w) { return true } }
+    false
+}
+
+/// `=>`, written without a space.
+priv fn is_arrow(code: Code, i: u64) -> bool { is_mark(code, i, '=') && is_mark(code, i + 1, '>') && code.toks[i].end == code.toks[i + 1].at }
+
+/// The token after `i`, or after the bracket that closes `i`.
+priv fn over(code: Code, i: u64) -> u64 { std.num.min(code.toks[i].mate, code.toks.len() - 1) + 1 }
+
+/// The last token of `a.b.c` that begins at `i`.
+priv fn chain_end(code: Code, i: u64) -> u64 {
+    let k = i
+    while is_mark(code, k + 1, '.') && is_kind(code, k + 2, .Word) { k += 2 }
+    k
+}
+
+/// The first token of the chain that ends with the word `i`.
+priv fn chain_start(code: Code, i: u64) -> u64 {
+    let k = i
+    while k >= 2 && is_mark(code, k - 1, '.') && is_kind(code, k - 2, .Word) { k -= 2 }
+    k
+}
+
+/// `a.b.c` without the spaces and line ends that may stand in it.
+priv fn chain_text(code: Code, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let k = from
+    while k <= to && out.len() < MAX_NAME { out.push_bytes(text_of(code, k)); k += 1 }
+    cut_text(out, MAX_NAME)
+}
+
+priv fn cut_text(s: [u8], max: u64) -> str {
+    if s.len() <= max { std.text.from_utf8_lossy(s) } else { std.text.from_utf8_lossy(s[0..std.bytes.utf8_safe_prefix_len(s, max)]) }
+}
+
+/// A name that stood in a string or a heading, without secrets and on one line.
+priv fn safe_name(s: [u8]) -> str {
+    let trimmed = std.bytes.trim_ascii(s)
+    let end = std.bytes.find_byte(trimmed, 0, trimmed.len(), '\n')
+    // Redacted before it is cut: a secret has to be seen whole.
+    cut_text(bsafe.redact.redact_bytes(trimmed[0..std.num.min(end, 4 * MAX_NAME)]), MAX_NAME)
+}
+
+/// The tokens `from..to` with single spaces. A string shows as `"…"`: it may hold a secret.
+priv fn signature(code: Code, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let k = from
+    while k < to && k < code.toks.len() && out.len() < MAX_SIGNATURE {
+        let t = code.toks[k]
+        if k > from && t.at > code.toks[k - 1].end { out.push_byte(' ') }
+        if t.kind == .Text { out.push_str("\"…\"") } else { out.push_bytes(code.src[t.at..t.end]) }
+        k += 1
+    }
+    cut_text(out, MAX_SIGNATURE)
+}
+
+// ---- Facts
+
+priv fn holder_name(c: Ctx) -> str { if c.scopes.is_empty() { c.module.clone() } else { c.scopes[c.scopes.len() - 1].name.clone() } }
+priv fn caller_name(c: Ctx) -> str { if c.scopes.is_empty() { "" } else { c.scopes[c.scopes.len() - 1].name.clone() } }
+priv fn qualified(c: Ctx, name: str) -> str { let holder = holder_name(c); if holder.is_empty() { name.clone() } else { "$holder.$name" } }
+
+priv fn add_symbol(mut c: Ctx, move name: str, move qualified_name: str, kind: SymbolKind, start_line: u64, end_line: u64, move signature: str, is_pub: bool) {
+    if name.is_empty() { return }
+    c.symbols.push(SymbolEntry { name, qualified_name, kind, file_path: c.path.clone(), start_line, end_line: std.num.max(start_line, end_line), signature, is_pub, is_test: c.is_test || kind == .Test })
+}
+
+priv fn add_call(mut c: Ctx, move callee_name: str, line: u64, edge_kind: EdgeKind) {
+    if callee_name.is_empty() { return }
+    c.calls.push(CallEdge { file_path: c.path.clone(), caller_sym: caller_name(c), callee_name, line, edge_kind })
+}
+
+priv fn add_import(mut c: Ctx, move target: str, move alias: str, line: u64, is_relative: bool) {
+    if target.is_empty() { return }
+    c.imports.push(ImportEdge { file_path: c.path.clone(), target, alias, line, is_relative })
+}
+
+/// Opens a scope for the symbol that was added last. `body` is its opening bracket and `end` its last token.
+priv fn open_scope(mut c: Ctx, move name: str, holder: bool, body: u64, end: u64) {
+    c.scopes.push(Scope { name, holder, body, end, col: 0, row: 0, rows: 0 })
+}
+
+priv fn close_scopes(mut c: Ctx, i: u64) {
+    while c.scopes.len() > 0 && c.scopes[c.scopes.len() - 1].end < i { c.scopes.truncate(c.scopes.len() - 1) }
+}
+
+priv fn line_at(code: Code, i: u64) -> u64 { code.toks[std.num.min(i, code.toks.len() - 1)].last_line }
+
+/// The last token of a declaration without a body: before `;`, or before a line that does not go on with it.
+priv fn statement_end(code: Code, from: u64) -> u64 {
+    let k = from
+    while k < code.toks.len() {
+        let t = code.toks[k]
+        if t.kind == .Mark && t.ch == ';' { return k }
+        if t.kind == .Mark && t.mate < k { return k - 1 }
+        if t.first && k > from {
+            let before = code.toks[k - 1]
+            // `>` closes a type, unless it ends `=>`.
+            let closed = before.ch == ')' || before.ch == ']' || before.ch == '}' || (before.ch == '>' && !is_arrow(code, k - 2))
+            let goes_on = (t.kind == .Mark && !(t.ch == '@' || t.ch == '[' || t.ch == '{' || t.ch == '#')) || (before.kind == .Mark && !closed)
+            if !goes_on { return k - 1 }
+        }
+        k = over(code, k)
+    }
+    code.toks.len() - 1
+}
+
+// ---- Calls
+
+const NOT_CALLED: [str; 48] = [
+    "if", "for", "while", "match", "return", "fail", "in", "is", "and", "or", "not", "catch", "switch", "typeof", "await", "yield", "elif", "except",
+    "lambda", "del", "raise", "else", "do", "provide", "requires", "ensures", "fn", "def", "function", "class", "void", "delete", "throw", "case", "try",
+    "loop", "break", "continue", "with", "assert", "import", "scope", "needs", "from", "async",
+    "extends", "keyof", "infer",
+]
+const QUEUE_NAMES: [str; 9] = ["enqueue", "enqueue_in", "enqueue_at", "publish", "send_task", "sendToQueue", "send_message", "add_job", "addJob"]
+const VERBS: [str; 7] = ["get", "post", "put", "patch", "delete", "head", "options"]
+const ROUTERS: [str; 7] = ["app", "router", "server", "fastify", "blueprint", "bp", "routes"]
+
+/// The `(` of a call to the word `i`, also behind type arguments: `f<T>(x)`.
+priv fn call_open(code: Code, i: u64, lang: IndexLang) -> Option<u64> {
+    if is_mark(code, i + 1, '(') { return .Some(i + 1) }
+    if lang == .Python || !is_mark(code, i + 1, '<') { return .None }
+    let depth: u64 = 0
+    for k in i + 1..std.num.min(i + 26, code.toks.len()) {
+        let t = code.toks[k]
+        if t.kind == .Text || t.kind == .Number { return .None }
+        if t.kind == .Word { continue }
+        if t.ch == '<' { depth += 1 } else if t.ch == '>' {
+            depth -= 1
+            if depth == 0 { return if is_mark(code, k + 1, '(') { .Some(k + 1) } else { .None } }
+        } else if !(t.ch == ',' || t.ch == '.' || t.ch == '[' || t.ch == ']' || t.ch == '|') { return .None }
+    }
+    .None
+}
+
+/// Records the call at the word `i`, if it is one, with what its first argument tells.
+priv fn read_call(mut c: Ctx, code: Code, i: u64) {
+    let .Some(open) = call_open(code, i, c.lang) else { return }
+    let start = chain_start(code, i)
+    let dotted = i > 0 && is_mark(code, i - 1, '.')
+    if !dotted {
+        if is_any(code, i, NOT_CALLED) { return }
+    }
+    // The name in a declaration.
+    if start > 0 && is_any(code, start - 1, ["fn", "def", "function", "class"]) { return }
+    // `Shape.Dot(1)` and `.Some(x)` make a value.
+    if c.lang == .Blood && dotted && std.text.is_ascii_upper(code.src[code.toks[i].from]) { return }
+    let line = code.toks[i].line
+    add_call(mut c, chain_text(code, start, i), line, if dotted { .Method } else { .Direct })
+    read_first_argument(mut c, code, start, i, open)
+}
+
+priv fn read_first_argument(mut c: Ctx, code: Code, start: u64, i: u64, open: u64) {
+    let line = code.toks[i].line
+    let arg = open + 1
+    let quoted = is_kind(code, arg, .Text)
+    let word = is_kind(code, arg, .Word)
+    let dotted = start < i
+    if c.lang == .Python && dotted && is_any(code, i, ["delay", "apply_async"]) { add_call(mut c, chain_text(code, start, i - 2), line, .Queue); return }
+    if !quoted && !word { return }
+    if is_any(code, i, QUEUE_NAMES) {
+        if quoted { add_call(mut c, safe_name(text_of(code, arg)), line, .Queue) } else { add_call(mut c, chain_text(code, arg, chain_end(code, arg)), line, .Queue) }
+        return
+    }
+    if c.lang == .Python && is_any(code, i, ["getattr", "setattr", "object"]) {
+        // `getattr(handlers, "on_close")`, `monkeypatch.setattr("app.db.connect", ..)` and `patch.object(db, "connect")`.
+        if !quoted && is_word(code, i, "object") && !(dotted && is_word(code, i - 2, "patch")) { return }
+        let name = if quoted { arg } else { chain_end(code, arg) + 2 }
+        if is_kind(code, name, .Text) { add_call(mut c, safe_name(text_of(code, name)), line, .StringDispatch) }
+        return
+    }
+    if !quoted { return }
+    if c.lang == .Python && is_any(code, i, ["patch", "import_module", "import_string"]) {
+        add_call(mut c, safe_name(text_of(code, arg)), line, .StringDispatch)
+        return
+    }
+    if c.lang != .Python && c.lang != .Blood && dotted && is_word(code, i, "emit") { add_call(mut c, safe_name(text_of(code, arg)), line, .StringDispatch); return }
+    read_route(mut c, code, start, i, arg)
+}
+
+/// `/users/` before `${id}` becomes `/users/*`.
+priv fn route_text(code: Code, i: u64) -> str {
+    let name = safe_name(text_of(code, i))
+    if code.toks[i].open { "$name*" } else { name }
+}
+
+/// `router.get("/x", handler)` declares a route. `fetch("/x")` and `api.get("/x")` call one.
+priv fn read_route(mut c: Ctx, code: Code, start: u64, i: u64, arg: u64) {
+    if code.toks[arg].to == code.toks[arg].from || code.src[code.toks[arg].from] != '/' { return }
+    let verb = start < i && is_any(code, i, VERBS)
+    // `@app.get("/x")` stands above the function that answers: see `python_route`.
+    if start > 0 && is_mark(code, start - 1, '@') { return }
+    if !verb && !is_any(code, i, ["fetch", "$$fetch", "useFetch", "request", "axios"]) { return }
+    let path = route_text(code, arg)
+    let line = code.toks[i].line
+    let declares = verb && c.lang != .Python && is_any(code, i - 2, ROUTERS) && is_mark(code, arg + 1, ',')
+    if !declares { add_call(mut c, move path, line, .Route); return }
+    let full = "${std.text.ascii_upper_str(std.text.from_utf8_lossy(text_of(code, i)))} $path"
+    let open = code.toks[arg].up
+    add_symbol(mut c, move path, full.clone(), .Route, line, line_at(code, code.toks[open].mate), signature(code, start, arg + 1), true)
+    // The last argument handles the request when it is a name.
+    let last = std.num.min(code.toks[open].mate, code.toks.len()) - 1
+    if last > arg && is_kind(code, last, .Word) {
+        c.calls.push(CallEdge { file_path: c.path.clone(), caller_sym: full, callee_name: chain_text(code, chain_start(code, last), last), line, edge_kind: .Route })
+    }
+}
+
+/// SQL that stands in a string. The first word has to be a statement in one case, because prose begins `Select a`.
+priv fn read_sql_text(mut c: Ctx, code: Code, i: u64) {
+    let t = code.toks[i]
+    let from = t.from
+    // Spaces, and line ends as they are written in a string.
+    while from < t.to && (code.src[from] <= ' ' || (code.src[from] == '\\' && from + 1 < t.to)) { from += if code.src[from] == '\\' { 2 } else { 1 } }
+    let s = code.src[from..t.to]
+    if s.len() < 12 || !std.text.is_ascii_alpha(s[0]) { return }
+    let end: u64 = 0
+    while end < s.len() && end < 9 && std.text.is_ascii_alpha(s[end]) { end += 1 }
+    if end < 4 || end == s.len() || s[end] > ' ' { return }
+    let upper = std.text.is_ascii_upper(s[0])
+    for b in s[0..end] { if std.text.is_ascii_upper(b) != upper { return } }
+    for w in ["select", "insert", "update", "delete", "with", "create", "alter", "truncate", "merge"] {
+        if !std.bytes.eq_ignore_ascii_case(s, 0, end, w) { continue }
+        let sql = lex(code.src[t.from..t.to], .Sql, t.line)
+        if is_statement(sql) { read_sql(mut c, sql) }
+        return
+    }
+}
+
+/// `with love from me` begins like SQL and is none.
+priv fn is_statement(code: Code) -> bool {
+    if is_sql(code, 0, "insert") || is_sql(code, 0, "merge") { return is_any_sql(code, 1, ["into", "or"]) }
+    if is_sql(code, 0, "delete") { return is_sql(code, 1, "from") }
+    if is_sql(code, 0, "with") { return is_sql(code, 1, "recursive") || is_sql(code, 2, "as") || is_mark(code, 2, '(') }
+    if !is_sql(code, 0, "update") { return true }
+    for i in 0..code.toks.len() { if is_sql(code, i, "set") { return true } }
+    // `UPDATE ${table} SET` ends before the name.
+    code.toks.len() <= 2
+}
+
+// ---- Blood
+
+priv fn read_blood(mut c: Ctx, code: Code) {
+    for i in 0..code.toks.len() {
+        close_scopes(mut c, i)
+        let t = code.toks[i]
+        match t.kind {
+            .Text => read_sql_text(mut c, code, i),
+            .Word => if !read_blood_symbol(mut c, code, i) { read_call(mut c, code, i) },
+            .Mark | .Number => (),
+        }
+    }
+}
+
+const BLOOD_BEFORE: [str; 7] = ["pub", "priv", "linear", "extern", "shareable", "default", "test"]
+
+priv fn read_blood_symbol(mut c: Ctx, code: Code, i: u64) -> bool {
+    let from = i
+    while from > 0 && is_any(code, from - 1, BLOOD_BEFORE) && !is_mark(code, from, '.') { from -= 1 }
+    let t = code.toks[i]
+    if !(code.toks[from].first || (from > 0 && code.toks[from - 1].kind == .Mark && code.toks[from - 1].ch != '.')) { return false }
+    if is_word(code, i, "test") && is_kind(code, i + 1, .Text) {
+        let name = safe_name(text_of(code, i + 1))
+        let body = blood_body(code, i + 2) ?? i + 1
+        let full = qualified(c, name)
+        add_symbol(mut c, move name, full.clone(), .Test, t.line, line_at(code, code.toks[body].mate), signature(code, i, i + 2), false)
+        open_scope(mut c, move full, false, body, code.toks[body].mate)
+        return true
+    }
+    // `package.blood` names what the package depends on.
+    if is_word(code, i, "Dep") && is_mark(code, i + 1, '{') && is_word(code, i + 2, "name") && is_kind(code, i + 4, .Text) {
+        add_import(mut c, safe_name(text_of(code, i + 4)), "", t.line, false)
+        return true
+    }
+    if !is_kind(code, i + 1, .Word) { return false }
+    let last = chain_end(code, i + 1)
+    if is_word(code, i, "namespace") { c.module = chain_text(code, i + 1, last); return true }
+    if is_word(code, i, "impl") {
+        let body = blood_body(code, i + 1) ?? return false
+        let at = i + 1
+        for k in i + 1..body { if is_word(code, k, "for") && is_kind(code, k + 1, .Word) { at = k + 1 } }
+        let full = qualified(c, chain_text(code, at, chain_end(code, at)))
+        open_scope(mut c, move full, true, body, code.toks[body].mate)
+        return true
+    }
+    let inside = !c.scopes.is_empty() && c.scopes[c.scopes.len() - 1].holder
+    let kind: SymbolKind = if is_word(code, i, "fn") { if last > i + 1 || inside { .Method } else { .Fn } }
+        else if is_any(code, i, ["struct", "layer"]) { .Struct }
+        else if is_word(code, i, "enum") { .Enum }
+        else if is_any(code, i, ["trait", "service"]) { .Trait }
+        else if is_word(code, i, "const") { .Const }
+        else if is_word(code, i, "type") { .Other }
+        else { return false }
+    let plain = kind == .Const || kind == .Other
+    let body: Option<u64> = if plain { .None } else { blood_body(code, last + 1) }
+    let end = match body { .Some(b) => code.toks[b].mate, .None => statement_end(code, i) }
+    let full = qualified(c, chain_text(code, i + 1, last))
+    let is_pub = false
+    for k in from..i { if is_word(code, k, "pub") { is_pub = true } }
+    add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, last)), full.clone(), kind, code.toks[from].line, line_at(code, end), signature(code, from, body ?? end + 1), is_pub)
+    if body is .Some(b) { open_scope(mut c, move full, kind == .Trait, b, end) }
+    true
+}
+
+/// The `{` of a body, past the braces of `needs`, `fails`, `from` and `ensures`. `.None` for a declaration without one.
+priv fn blood_body(code: Code, from: u64) -> Option<u64> {
+    let k = from
+    while k < code.toks.len() {
+        let t = code.toks[k]
+        if t.kind == .Mark {
+            if t.ch == '{' { return .Some(k) }
+            if t.ch == ';' || t.mate < k { return .None }
+        }
+        if t.first && k > from && is_any(code, k, ["pub", "priv", "fn", "test", "struct", "enum", "const", "namespace", "trait", "service", "impl"]) { return .None }
+        let clause = is_any(code, k, ["needs", "fails", "from", "ensures"]) && is_mark(code, k + 1, '{')
+        k = over(code, if clause { k + 1 } else { k })
+    }
+    .None
+}
+
+// ---- Python
+
+priv fn read_python(mut c: Ctx, code: Code) {
+    let n = code.toks.len()
+    let route: Option<u64> = .None
+    let decorated: Option<u64> = .None
+    for i in 0..n {
+        let t = code.toks[i]
+        // A line that begins with `)` ends one that is still going on.
+        let begins = t.first && t.up == n && t.mate >= i
+        if begins {
+            close_blocks(mut c, code, i, t.col)
+            if t.kind == .Mark && t.ch == '@' {
+                if decorated.is_none() { decorated = .Some(i) }
+                if python_route(code, i) is .Some(path) { route = .Some(path) }
+            } else {
+                let at = if is_word(code, i, "async") { i + 1 } else { i }
+                if is_any(code, at, ["def", "class"]) && is_kind(code, at + 1, .Word) {
+                    read_python_block(mut c, code, i, at, decorated ?? i, route)
+                } else if is_any(code, i, ["import", "from"]) { read_python_import(mut c, code, i) }
+                else if t.col == 0 && t.kind == .Word && is_constant(text_of(code, i)) && (is_mark(code, i + 1, ':') || (is_mark(code, i + 1, '=') && !is_mark(code, i + 2, '='))) {
+                    let end = python_line_end(code, i)
+                    let name = std.text.from_utf8_lossy(text_of(code, i))
+                    let full = qualified(c, name)
+                    add_symbol(mut c, move name, move full, .Const, t.line, line_at(code, end), signature(code, i, end + 1), t.ch != '_')
+                }
+                route = .None
+                decorated = .None
+            }
+        }
+        match t.kind { .Text => read_sql_text(mut c, code, i), .Word => read_call(mut c, code, i), .Mark | .Number => () }
+    }
+    close_blocks(mut c, code, n, 0)
+}
+
+/// Ends the blocks that a line at column `col` closes: they reach to the token before it.
+priv fn close_blocks(mut c: Ctx, code: Code, i: u64, col: u64) {
+    while c.scopes.len() > 0 && (c.scopes[c.scopes.len() - 1].col >= col) {
+        let s = c.scopes[c.scopes.len() - 1]
+        let row = s.row
+        let rows = s.rows
+        c.scopes.truncate(c.scopes.len() - 1)
+        for k in row..row + rows { c.symbols[k].end_line = std.num.max(c.symbols[k].start_line, line_at(code, i - 1)) }
+    }
+}
+
+priv fn is_constant(s: [u8]) -> bool {
+    let letters = false
+    for b in s {
+        if std.text.is_ascii_upper(b) { letters = true } else if !(b == '_' || std.text.is_ascii_digit(b)) { return false }
+    }
+    letters
+}
+
+/// The last token of the logical line that begins at `i`.
+priv fn python_line_end(code: Code, i: u64) -> u64 {
+    let k = i + 1
+    while k < code.toks.len() && !(code.toks[k].first && code.toks[k].up == code.toks.len()) { k = over(code, k) }
+    std.num.min(k, code.toks.len()) - 1
+}
+
+/// The path in `@app.get("/x")`, `@bp.route("/x")` and `@app.websocket("/x")`: the place of its string.
+priv fn python_route(code: Code, i: u64) -> Option<u64> {
+    if !is_kind(code, i + 1, .Word) { return .None }
+    let last = chain_end(code, i + 1)
+    if last == i + 1 || !is_mark(code, last + 1, '(') || !is_kind(code, last + 2, .Text) { return .None }
+    if is_any(code, last, VERBS) || is_any(code, last, ["route", "api_route", "websocket"]) { .Some(last + 2) } else { .None }
+}
+
+priv fn read_python_block(mut c: Ctx, code: Code, i: u64, at: u64, from: u64, route: Option<u64>) {
+    let n = code.toks.len()
+    let colon = at + 2
+    while colon < n && !is_mark(code, colon, ':') { colon = over(code, colon) }
+    let name = std.text.from_utf8_lossy(text_of(code, at + 1))
+    let full = qualified(c, name)
+    let is_class = is_word(code, at, "class")
+    let in_class = !c.scopes.is_empty() && c.scopes[c.scopes.len() - 1].holder
+    let kind: SymbolKind = if is_class { .Class } else if name.starts_with("test_") { .Test } else if in_class { .Method } else { .Fn }
+    let row = c.symbols.len()
+    add_symbol(mut c, name.clone(), full.clone(), kind, code.toks[from].line, code.toks[at].line, signature(code, i, colon), !name.starts_with("_"))
+    if route is .Some(at_path) {
+        let path = safe_name(text_of(code, at_path))
+        let verb = std.text.ascii_upper_str(std.text.from_utf8_lossy(text_of(code, at_path - 2)))
+        let label = "$verb $path"
+        add_symbol(mut c, move path, label.clone(), .Route, code.toks[from].line, code.toks[at].line, signature(code, from, at_path + 1), true)
+        c.calls.push(CallEdge { file_path: c.path.clone(), caller_sym: label, callee_name: full.clone(), line: code.toks[at].line, edge_kind: .Route })
+    }
+    c.scopes.push(Scope { name: full, holder: is_class, body: n, end: n, col: code.toks[i].col, row, rows: c.symbols.len() - row })
+}
+
+/// One edge for each name: `from a import b as c` gives `a.b` with the alias `c`.
+priv fn read_python_import(mut c: Ctx, code: Code, i: u64) {
+    let line = code.toks[i].line
+    let end = python_line_end(code, i)
+    let k = i + 1
+    if is_word(code, i, "import") {
+        while k <= end && is_kind(code, k, .Word) {
+            let last = chain_end(code, k)
+            let aliased = is_word(code, last + 1, "as") && is_kind(code, last + 2, .Word)
+            add_import(mut c, chain_text(code, k, last), if aliased { std.text.from_utf8_lossy(text_of(code, last + 2)) } else { "" }, line, false)
+            k = last + if aliased { 4 } else { 2 }
+        }
+        return
+    }
+    let dots: u64 = 0
+    while is_mark(code, k, '.') { dots += 1; k += 1 }
+    let base = ""
+    if is_kind(code, k, .Word) && !is_word(code, k, "import") { let last = chain_end(code, k); base = chain_text(code, k, last); k = last + 1 }
+    if !is_word(code, k, "import") { return }
+    if dots > 0 { base = python_relative(c.path, dots, base) }
+    k += 1
+    if is_mark(code, k, '*') { add_import(mut c, move base, "*", line, dots > 0); return }
+    if is_mark(code, k, '(') { k += 1 }
+    while k <= end && is_kind(code, k, .Word) {
+        let name = std.text.from_utf8_lossy(text_of(code, k))
+        let aliased = is_word(code, k + 1, "as") && is_kind(code, k + 2, .Word)
+        let alias = if aliased { std.text.from_utf8_lossy(text_of(code, k + 2)) } else { "" }
+        add_import(mut c, if base.is_empty() { name } else { "$base.$name" }, move alias, line, dots > 0)
+        k += if aliased { 4 } else { 2 }
+    }
+}
+
+/// `..db` in `app/web/views.py` is `app.db`.
+priv fn python_relative(path: str, dots: u64, base: str) -> str {
+    let parts = std.text.split_views(path, "/")
+    let keep = std.num.max(parts.len(), dots) - dots
+    let out: Vec<str> = [parts[k].to_owned() for k in 0..keep]
+    if !base.is_empty() { out.push(base.clone()) }
+    std.text.join(out, ".")
+}
+
+// ---- JavaScript, TypeScript and Vue
+
+const JS_BEFORE: [str; 14] = ["export", "default", "async", "declare", "abstract", "public", "private", "protected", "static", "readonly", "get", "set", "override", "const"]
+
+priv fn read_js(mut c: Ctx, code: Code) {
+    let skip = std.u64.MAX
+    for i in 0..code.toks.len() {
+        close_scopes(mut c, i)
+        let t = code.toks[i]
+        if t.kind == .Text { read_sql_text(mut c, code, i); continue }
+        if t.kind != .Word { continue }
+        if read_js_import(mut c, code, i) { continue }
+        if read_js_symbol(mut c, code, i) is .Some(name) { skip = name; continue }
+        if i == skip { continue }
+        // `{ save() { .. } }` declares, and so does a line in an interface.
+        let after = if is_mark(code, i + 1, '(') { over(code, i + 1) } else { 0 }
+        let starts = i == 0 || is_mark(code, i - 1, '{') || is_mark(code, i - 1, ',') || is_any(code, i - 1, JS_BEFORE)
+        if after > 0 && starts && is_mark(code, after, '{') && !is_any(code, i, NOT_CALLED) { continue }
+        if c.scopes.len() > 0 && c.scopes[c.scopes.len() - 1].holder && c.scopes[c.scopes.len() - 1].body == t.up { continue }
+        read_call(mut c, code, i)
+    }
+}
+
+/// `import x from "m"`, `import "m"`, `export { x } from "m"`, `import("m")` and `require("m")`.
+priv fn read_js_import(mut c: Ctx, code: Code, i: u64) -> bool {
+    let line = code.toks[i].line
+    if is_any(code, i, ["import", "require"]) && is_mark(code, i + 1, '(') {
+        if is_kind(code, i + 2, .Text) && !code.toks[i + 2].open { add_js_import(mut c, text_of(code, i + 2), "", line) }
+        return true
+    }
+    if !code.toks[i].first && !(i > 0 && is_mark(code, i - 1, ';')) { return false }
+    let exports = is_word(code, i, "export")
+    if !exports && !is_word(code, i, "import") { return false }
+    if is_kind(code, i + 1, .Text) { add_js_import(mut c, text_of(code, i + 1), "", line); return true }
+    if exports && !(is_mark(code, i + 1, '{') || is_mark(code, i + 1, '*') || (is_word(code, i + 1, "type") && is_mark(code, i + 2, '{'))) { return false }
+    let k = i + 1
+    let alias = ""
+    while k < code.toks.len() && k < i + 12 && !is_word(code, k, "from") {
+        if is_mark(code, k, ';') || is_mark(code, k, '=') || is_mark(code, k, '(') { return false }
+        if alias.is_empty() && is_kind(code, k, .Word) && !is_any(code, k, ["type", "as"]) { alias = std.text.from_utf8_lossy(text_of(code, k)) }
+        k = over(code, k)
+    }
+    if is_word(code, k, "from") && is_kind(code, k + 1, .Text) { add_js_import(mut c, text_of(code, k + 1), move alias, line); return true }
+    exports
+}
+
+priv fn add_js_import(mut c: Ctx, target: [u8], move alias: str, line: u64) {
+    let name = safe_name(target)
+    let relative = name.starts_with("./") || name.starts_with("../") || name == "." || name == ".."
+    if !relative { add_import(mut c, module_path(name), move alias, line, false); return }
+    let parts: Vec<str> = [p.to_owned() for p in std.text.split_views(c.path, "/")]
+    parts.truncate(parts.len() - 1)
+    for p in std.text.split_views(name, "/") {
+        if p == "." || p.is_empty() { continue }
+        if p != ".." { parts.push(p.to_owned()); continue }
+        // It leads out of the repository: keep it as written.
+        if parts.is_empty() { add_import(mut c, move name, move alias, line, true); return }
+        parts.truncate(parts.len() - 1)
+    }
+    let path = module_path(std.text.join(parts, "/"))
+    add_import(mut c, if path.ends_with("/index") { path[0..path.len() - 6].clone() } else { path }, move alias, line, true)
+}
+
+/// What follows the type parameters at `i`: `<T extends (x: A) => B = C>`. `i` itself when they do not end.
+priv fn over_types(code: Code, i: u64) -> u64 {
+    let depth: u64 = 0
+    let k = i
+    let limit = std.num.min(i + 300, code.toks.len())
+    while k < limit {
+        if is_arrow(code, k) { k += 2; continue }
+        if is_mark(code, k, ';') { return i }
+        if is_mark(code, k, '<') { depth += 1 }
+        if is_mark(code, k, '>') { depth -= 1; if depth == 0 { return k + 1 } }
+        k = over(code, k)
+    }
+    i
+}
+
+/// The `(` of the parameters after the name `i` of a declaration.
+priv fn js_open(code: Code, i: u64) -> Option<u64> {
+    let k = if is_mark(code, i + 1, '<') { over_types(code, i + 1) } else { i + 1 }
+    if is_mark(code, k, '(') { .Some(k) } else { .None }
+}
+
+/// The place of the declared name when a declaration begins at `i`.
+priv fn read_js_symbol(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
+    let n = code.toks.len()
+    let from = i
+    while from > 0 && is_any(code, from - 1, JS_BEFORE) && !code.toks[from].first { from -= 1 }
+    let begins = code.toks[from].first || (from > 0 && code.toks[from - 1].kind == .Mark && (code.toks[from - 1].ch == ';' || code.toks[from - 1].ch == '{' || code.toks[from - 1].ch == '}'))
+    let exported = false
+    let hidden = false
+    for k in from..i { if is_word(code, k, "export") { exported = true }; if is_word(code, k, "private") { hidden = true } }
+    let member = !c.scopes.is_empty() && c.scopes[c.scopes.len() - 1].holder && c.scopes[c.scopes.len() - 1].body == code.toks[i].up
+    if member {
+        let sharp = i > 0 && is_mark(code, i - 1, '#')
+        if !begins && !sharp && !is_mark(code, i - 1, '*') { return .None }
+        let body: Option<u64> = if is_mark(code, i + 1, '=') { js_arrow(code, i + 2) } else { match js_open(code, i) { .Some(open) => js_body(code, over(code, open)), .None => .None } }
+        let .Some(b) = body else { return .None }
+        add_js(mut c, code, .Method, from, i, b, !hidden && !sharp)
+        return .Some(i)
+    }
+    if is_word(code, i, "function") {
+        let name = if is_mark(code, i + 1, '*') { i + 2 } else { i + 1 }
+        if !is_kind(code, name, .Word) { return .None }
+        let .Some(open) = js_open(code, name) else { return .None }
+        add_js(mut c, code, .Fn, from, name, js_body(code, over(code, open)) ?? statement_end(code, i), exported)
+        return .Some(name)
+    }
+    if c.is_test && is_any(code, i, ["test", "it", "describe"]) && !(i > 0 && is_mark(code, i - 1, '.')) {
+        let open = chain_end(code, i) + 1
+        if !is_mark(code, open, '(') || !is_kind(code, open + 1, .Text) { return .None }
+        let name = safe_name(text_of(code, open + 1))
+        let full = qualified(c, name)
+        let end = code.toks[open].mate
+        add_symbol(mut c, move name, full.clone(), .Test, code.toks[i].line, line_at(code, end), signature(code, i, open + 2), false)
+        open_scope(mut c, move full, false, open, end)
+        return .Some(open - 1)
+    }
+    if !begins || !is_kind(code, i + 1, .Word) { return .None }
+    let name = i + 1
+    if is_any(code, i, ["class", "interface", "enum"]) && !is_any(code, name, ["extends", "implements"]) {
+        let b = if is_mark(code, name + 1, '<') { over_types(code, name + 1) } else { name + 1 }
+        while b < n && !is_mark(code, b, '{') { if is_mark(code, b, ';') || is_mark(code, b, '=') { return .None }; b = over(code, b) }
+        if b == n { return .None }
+        add_js(mut c, code, if is_word(code, i, "class") { .Class } else if is_word(code, i, "enum") { .Enum } else { .Trait }, from, name, b, exported)
+        return .Some(name)
+    }
+    if is_word(code, i, "type") && (is_mark(code, name + 1, '=') || is_mark(code, name + 1, '<')) {
+        add_js(mut c, code, .Other, from, name, statement_end(code, i), exported)
+        return .Some(name)
+    }
+    if !is_any(code, i, ["const", "let", "var"]) { return .None }
+    let value = js_value(code, name + 1) ?? return .None
+    if js_arrow(code, value) is .Some(b) { add_js(mut c, code, .Fn, from, name, b, exported); return .Some(name) }
+    if code.toks[i].up == n && (exported || is_word(code, i, "const")) {
+        let full = qualified(c, std.text.from_utf8_lossy(text_of(code, name)))
+        add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, name)), move full, .Const, code.toks[from].line, line_at(code, statement_end(code, i)), signature(code, from, value), exported)
+    }
+    .Some(name)
+}
+
+/// `b` is the bracket of the body, or the last token when there is none.
+priv fn add_js(mut c: Ctx, code: Code, kind: SymbolKind, from: u64, name: u64, b: u64, is_pub: bool) {
+    let braced = is_mark(code, b, '{')
+    let end = if braced { code.toks[b].mate } else { b }
+    let full = qualified(c, std.text.from_utf8_lossy(text_of(code, name)))
+    let shown = if braced { b } else { std.num.min(b + 1, name + 40) }
+    add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, name)), full.clone(), kind, code.toks[from].line, line_at(code, end), signature(code, from, shown), is_pub)
+    if kind != .Other { open_scope(mut c, move full, kind == .Class || kind == .Trait || kind == .Enum, b, end) }
+}
+
+/// The first token of the value in `x = 1` and `x: T = 1`, from the token after the name.
+priv fn js_value(code: Code, from: u64) -> Option<u64> {
+    let k = from
+    if !is_mark(code, k, '=') && !is_mark(code, k, ':') { return .None }
+    while k < code.toks.len() {
+        if is_arrow(code, k) { k += 2; continue }
+        if is_mark(code, k, '=') { return .Some(k + 1) }
+        if is_mark(code, k, ';') || (code.toks[k].first && is_kind(code, k, .Word)) { return .None }
+        k = over(code, k)
+    }
+    .None
+}
+
+/// The body of `(a) => ..`, `a => ..` and `function (a) {..}` at `from`, also inside one wrapper: `useMemo(() => ..)`.
+priv fn js_arrow(code: Code, from: u64) -> Option<u64> {
+    let k = if is_word(code, from, "async") { from + 1 } else { from }
+    if is_word(code, k, "function") {
+        while k < code.toks.len() && !is_mark(code, k, '(') { if is_mark(code, k, '{') { return .None }; k += 1 }
+        return if k < code.toks.len() { js_body(code, over(code, k)) } else { .None }
+    }
+    if is_mark(code, k, '<') { k = over_types(code, k) }
+    if is_mark(code, k, '(') { k = over(code, k) } else if is_kind(code, k, .Word) { k += 1 } else { return .None }
+    if is_mark(code, k, ':') {
+        let limit = std.num.min(k + 40, code.toks.len())
+        while k < limit && !is_arrow(code, k) { if is_mark(code, k, ';') { return .None }; k = over(code, k) }
+    }
+    if !is_arrow(code, k) || k + 2 >= code.toks.len() { return .None }
+    if is_mark(code, k + 2, '{') { .Some(k + 2) } else { .Some(statement_end(code, k + 2)) }
+}
+
+/// The `{` of a body after the parameters, past a return type such as `: { a: string }`.
+priv fn js_body(code: Code, from: u64) -> Option<u64> {
+    if is_mark(code, from, '{') { return .Some(from) }
+    if !is_mark(code, from, ':') { return .None }
+    let k = from + 1
+    let limit = std.num.min(from + 60, code.toks.len())
+    while k < limit {
+        if is_mark(code, k, ';') { return .None }
+        if is_mark(code, k, '{') {
+            let before = code.toks[k - 1]
+            let typed = is_any(code, k - 1, ["is", "extends", "asserts"]) || (before.kind == .Mark && (before.ch == ':' || before.ch == '|' || before.ch == '&' || before.ch == '<' || before.ch == ',' || (before.ch == '>' && is_arrow(code, k - 2))))
+            if !typed { return .Some(k) }
+        }
+        if code.toks[k].kind == .Mark && code.toks[k].mate < k { return .None }
+        k = over(code, k)
+    }
+    .None
+}
+
+/// The component itself, and the facts of its scripts with the lines of the file.
+priv fn read_vue(mut c: Ctx, content: [u8], lines: u64) {
+    let stem = std.path.file_name(module_path(c.path)) ?? c.path.clone()
+    add_symbol(mut c, stem.clone(), stem.clone(), .Class, 1, lines, "", true)
+    let at: u64 = 0
+    while at < content.len() {
+        let open = std.bytes.find(content, at, content.len(), "<script")
+        if open == content.len() { return }
+        let from = std.num.min(std.bytes.find_byte(content, open, content.len(), '>') + 1, content.len())
+        let to = std.bytes.find(content, from, content.len(), "</script")
+        c.scopes.clear()
+        c.module = stem.clone()
+        let line = 1 + std.bytes.count_byte(content[0..from], '\n')
+        read_js(mut c, lex(content[from..to], .Js, line))
+        at = to + 1
+    }
+}
+
+// ---- SQL
+
+priv fn is_sql(code: Code, i: u64, w: str) -> bool {
+    if !is_kind(code, i, .Word) { return false }
+    let t = code.toks[i]
+    t.to - t.from == w.len() && t.at == t.from && std.bytes.eq_ignore_ascii_case(code.src, t.from, t.to, w)
+}
+
+priv fn is_any_sql(code: Code, i: u64, words: [str]) -> bool { for w in words { if is_sql(code, i, w) { return true } }; false }
+
+/// Words that may stand where a table could: `FOR UPDATE OF`, `DO UPDATE SET`, and prose.
+const NOT_TABLES: [str; 26] = ["select", "set", "of", "skip", "nowait", "values", "where", "on", "as", "with", "case", "null", "the", "a", "an", "this", "that", "your", "our", "its", "it", "to", "each", "all", "unnest", "then"]
+
+priv fn read_sql(mut c: Ctx, code: Code) {
+    let n = code.toks.len()
+    // `WITH recent AS (..)` names a result, not a table.
+    let local: Vec<str> = []
+    let outside = c.scopes.len()
+    let created: u64 = 0
+    for i in 0..n {
+        while c.scopes.len() > outside && c.scopes[c.scopes.len() - 1].end < i { c.scopes.truncate(c.scopes.len() - 1) }
+        if code.toks[i].kind != .Word || i < created { continue }
+        if is_sql(code, i, "create") { created = read_sql_create(mut c, code, i); continue }
+        if is_sql(code, i + 1, "as") && (is_mark(code, i + 2, '(') || is_any_sql(code, i + 2, ["materialized", "not"])) && local.len() < 64 {
+            local.push(std.text.ascii_lower_str(std.text.from_utf8_lossy(text_of(code, i))))
+        }
+        let table = is_sql(code, i, "table") && i > 0 && is_any_sql(code, i - 1, ["alter", "drop", "truncate"])
+        if !table && !is_any_sql(code, i, ["from", "join", "into", "update", "references"]) { continue }
+        if is_sql(code, i, "from") && !is_table_from(code, i) { continue }
+        read_tables(mut c, code, i, local)
+    }
+    c.scopes.truncate(outside)
+}
+
+/// Not `EXTRACT(year FROM day)` and not `IS DISTINCT FROM x`.
+priv fn is_table_from(code: Code, i: u64) -> bool {
+    if i > 0 && is_sql(code, i - 1, "distinct") { return false }
+    let up = code.toks[i].up
+    !(up < code.toks.len() && up > 0 && is_any_sql(code, up - 1, ["extract", "substring", "trim", "overlay", "position"]))
+}
+
+/// The names after `FROM`, with the rest of a list: `FROM a x, b`.
+priv fn read_tables(mut c: Ctx, code: Code, i: u64, local: [str]) {
+    let k = i + 1
+    while is_any_sql(code, k, ["only", "if", "exists", "lateral"]) { k += 1 }
+    while is_kind(code, k, .Word) {
+        if code.toks[k].at == code.toks[k].from && is_any_sql(code, k, NOT_TABLES) { return }
+        let last = chain_end(code, k)
+        // `FROM generate_series(..)` calls a function. `INTO t (a, b)` lists columns.
+        let call = is_mark(code, last + 1, '(') && !is_any_sql(code, i, ["into", "references"])
+        let name = chain_text(code, k, last)
+        let lower = std.text.ascii_lower_str(name)
+        let known = false
+        for one in local { if one == lower { known = true } }
+        if !call && !known { add_call(mut c, move name, code.toks[k].line, .Sql) }
+        if !is_any_sql(code, i, ["from"]) { return }
+        k = if call { over(code, last + 1) } else { last + 1 }
+        if is_sql(code, k, "as") { k += 1 }
+        if is_kind(code, k, .Word) && is_mark(code, k + 1, ',') { k += 1 }
+        if !is_mark(code, k, ',') { return }
+        k += 1
+    }
+}
+
+/// `CREATE TABLE a.b (..)`. Returns the token after the name, or after `CREATE` when it makes nothing that has a name.
+priv fn read_sql_create(mut c: Ctx, code: Code, i: u64) -> u64 {
+    let k = i + 1
+    while is_any_sql(code, k, ["or", "replace", "temp", "temporary", "unlogged", "global", "local", "materialized", "recursive", "constraint", "unique", "virtual"]) { k += 1 }
+    let kind: SymbolKind = if is_any_sql(code, k, ["table", "view"]) { .Table } else if is_any_sql(code, k, ["function", "procedure", "trigger"]) { .Fn }
+        else if is_any_sql(code, k, ["type", "index"]) { .Other } else { return i + 1 }
+    k += 1
+    while is_any_sql(code, k, ["concurrently", "if", "not", "exists"]) { k += 1 }
+    if !is_kind(code, k, .Word) || is_sql(code, k, "on") { return i + 1 }
+    let last = chain_end(code, k)
+    let end = k
+    while end < code.toks.len() && !is_mark(code, end, ';') { end = over(code, end) }
+    if end >= code.toks.len() { end = code.toks.len() - 1 }
+    let full = chain_text(code, k, last)
+    add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, last)), full.clone(), kind, code.toks[i].line, line_at(code, end), signature(code, i, last + 1), true)
+    // Outside SQL files the caller is the function around the string.
+    if c.lang == .Sql { open_scope(mut c, move full, false, k, end) }
+    last + 1
+}
+
+// ---- Shell
+
+priv fn read_shell(mut c: Ctx, code: Code) {
+    let known: Set<str> = Set.new()
+    for i in 0..code.toks.len() { if shell_function(code, i) is .Some(name) { known.insert(std.text.from_utf8_lossy(text_of(code, name))) } }
+    for i in 0..code.toks.len() {
+        close_scopes(mut c, i)
+        if code.toks[i].kind == .Text { read_sql_text(mut c, code, i); continue }
+        if code.toks[i].kind != .Word { continue }
+        if shell_function(code, i) is .Some(name) {
+            let body = name + 1
+            while body < code.toks.len() && !is_mark(code, body, '{') { body += 1 }
+            let full = std.text.from_utf8_lossy(text_of(code, name))
+            add_symbol(mut c, full.clone(), full.clone(), .Fn, code.toks[i].line, line_at(code, code.toks[body].mate), signature(code, i, body), true)
+            open_scope(mut c, move full, false, body, code.toks[body].mate)
+            continue
+        }
+        let command = code.toks[i].first || is_any(code, i - 1, ["then", "do", "else", "if", "elif", "while", "until", "!", "&&"]) ||
+            (code.toks[i - 1].kind == .Mark && (code.toks[i - 1].ch == ';' || code.toks[i - 1].ch == '|' || code.toks[i - 1].ch == '&' || code.toks[i - 1].ch == '(' || code.toks[i - 1].ch == '{' || code.toks[i - 1].ch == '!'))
+        if !command { continue }
+        if is_any(code, i, ["source", "."]) && i + 1 < code.toks.len() && code.toks[i + 1].kind != .Mark && !code.toks[i + 1].first {
+            add_import(mut c, safe_name(text_of(code, i + 1)), "", code.toks[i].line, !std.bytes.starts_with(text_of(code, i + 1), "/"))
+            continue
+        }
+        let name = std.text.from_utf8_lossy(text_of(code, i))
+        if known.contains(name) { add_call(mut c, move name, code.toks[i].line, .Direct) }
+    }
+}
+
+/// The name in `name() {` and `function name {`.
+priv fn shell_function(code: Code, i: u64) -> Option<u64> {
+    if is_word(code, i, "function") && code.toks[i].first && is_kind(code, i + 1, .Word) {
+        let k = if is_mark(code, i + 2, '(') { i + 4 } else { i + 2 }
+        return if is_mark(code, k, '{') { .Some(i + 1) } else { .None }
+    }
+    if is_kind(code, i, .Word) && is_mark(code, i + 1, '(') && is_mark(code, i + 2, ')') && is_mark(code, i + 3, '{') && !(i > 0 && is_word(code, i - 1, "function")) { .Some(i) } else { .None }
+}
+
+// ---- Markdown
+
+/// Headings outside code fences. A section ends before the next heading of its level or a higher one.
+priv fn read_markdown(mut c: Ctx, content: [u8], lines: u64) {
+    // The open headings: level and place in the list.
+    let open: Vec<(u64, u64)> = []
+    let fence: u8 = 0
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < content.len() {
+        let end = std.bytes.find_byte(content, at, content.len(), '\n')
+        let text = std.bytes.trim_ascii(content[at..end])
+        at = end + 1
+        line += 1
+        if text.len() >= 3 && (text[0] == '`' || text[0] == '~') && text[1] == text[0] && text[2] == text[0] {
+            if fence == 0 { fence = text[0] } else if fence == text[0] { fence = 0 }
+            continue
+        }
+        if fence != 0 || text.is_empty() || text[0] != '#' { continue }
+        let level: u64 = 0
+        while level < text.len() && text[level] == '#' { level += 1 }
+        if level > 6 || level >= text.len() || text[level] > ' ' { continue }
+        while open.len() > 0 && open[open.len() - 1].0 >= level {
+            c.symbols[open[open.len() - 1].1].end_line = line - 1
+            open.truncate(open.len() - 1)
+        }
+        let name = safe_name(text[level..])
+        let full = if open.is_empty() { name.clone() } else { "${c.symbols[open[open.len() - 1].1].qualified_name} > $name" }
+        if name.is_empty() { continue }
+        add_symbol(mut c, move name, move full, .Heading, line, lines, "", false)
+        open.push((level, c.symbols.len() - 1))
+    }
+}
