@@ -37,9 +37,9 @@ const HARMLESS_ENDS: [str; 114] = [
     "matcher", "filter", "schema", "query", "message", "messages", "reason", "reasons", "title", "summary", "description",
     "state", "level", "levels", "metric", "metrics", "visible", "visibility", "toggle",
 ]
-/// First words of error/diagnostic names (`InvalidToken`, `MissingSecret`), not secret holders.
-const DIAG_STARTS: [str; 9] = [
-    "invalid", "missing", "unknown", "unexpected", "expired", "malformed", "bad", "wrong", "empty",
+/// First words of error/diagnostic names (`InvalidToken`, `MissingSecret`, `ExpectedToken`), not secret holders.
+const DIAG_STARTS: [str; 10] = [
+    "invalid", "missing", "unknown", "unexpected", "expected", "expired", "malformed", "bad", "wrong", "empty",
 ]
 
 priv fn one_of(word: str, list: [str]) -> bool {

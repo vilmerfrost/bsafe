@@ -614,8 +614,173 @@ test "redact: strict idempotency regressions from real corpus" {
     )
     // Cross-quote parity and backtick headers.
     expect("password=\"don't\" say('token:')", "password=\"[REDACTED]\" say('token:')")
+    expect("expect(\"password = \\\"abc\\\" + \\\"def\\\"\", \"password = \\\"[REDACTED]\\\"\")", "expect(\"password = \\\"[REDACTED]\\\"\", \"password = \\\"[REDACTED]\\\"\")")
     same("All endpoints need `Authorization: Bearer` with scope `app:read`.")
     same("All endpoints need `Authorization: [REDACTED]` with scope `app:read`.")
+}
+
+test "redact: wrapper calls and prefixed string literals redact secrets while preserving lookups" {
+    // Wrapper / constructor calls holding secret string literals must redact the inner literal.
+    expect("let api_key = Some(\"hunter2\");", "let api_key = Some(\"[REDACTED]\");")
+    expect("let token = Ok(\"s3cr3t\");", "let token = Ok(\"[REDACTED]\");")
+    expect("let api_key = Option.Some(\"hunter2\");", "let api_key = Option.Some(\"[REDACTED]\");")
+    expect("let api_key = Option::Some(\"hunter2\");", "let api_key = Option::Some(\"[REDACTED]\");")
+    expect("let api_key = .Some(\"hunter2\");", "let api_key = .Some(\"[REDACTED]\");")
+    expect("let api_key = String.from(\"hunter2\");", "let api_key = String.from(\"[REDACTED]\");")
+    expect("let api_key = String::from(\"hunter2\");", "let api_key = String::from(\"[REDACTED]\");")
+    expect("let api_key = Secret(\"hunter2\");", "let api_key = Secret(\"[REDACTED]\");")
+    expect("let api_key = SecretStr(\"hunter2\");", "let api_key = SecretStr(\"[REDACTED]\");")
+    expect("let api_key = SecretString::new(\"hunter2\");", "let api_key = SecretString::new(\"[REDACTED]\");")
+    expect("let api_key = bytes(\"hunter2\");", "let api_key = bytes(\"[REDACTED]\");")
+    expect("let api_key = bytes(\"hunter2\", \"utf-8\");", "let api_key = bytes(\"[REDACTED]\", \"utf-8\");")
+    expect("let api_key = Buffer.from(\"hunter2\", \"utf8\");", "let api_key = Buffer.from(\"[REDACTED]\", \"utf8\");")
+    expect("let api_key = Arc.new(\"hunter2\");", "let api_key = Arc.new(\"[REDACTED]\");")
+    expect("let api_key = Box.new(\"hunter2\");", "let api_key = Box.new(\"[REDACTED]\");")
+    expect("let api_key = str(\"hunter2\");", "let api_key = str(\"[REDACTED]\");")
+    expect("let api_key = b\"hunter2\";", "let api_key = b\"[REDACTED]\";")
+    expect("let api_key = r#\"hunter2\"#;", "let api_key = r#\"[REDACTED]\"#;")
+    expect("let api_key = format!(\"hunter2\");", "let api_key = format!(\"[REDACTED]\");")
+    expect("let api_key = format!(\"s3cr3t-{}\", id);", "let api_key = format!(\"[REDACTED]\", id);")
+    expect("let api_key = Some(String.from(\"hunter2\"));", "let api_key = Some(String.from(\"[REDACTED]\"));")
+    expect("let api_key = Some(b\"hunter2\");", "let api_key = Some(b\"[REDACTED]\");")
+    expect("let api_key = Some(\"hunter2\".to_string());", "let api_key = Some(\"[REDACTED]\".to_string());")
+    expect("let api_key = \"hunter2\".to_string();", "let api_key = \"[REDACTED]\".to_string();")
+    expect("let api_key: Option<str> = Some(\"hunter2\");", "let api_key: Option<str> = Some(\"[REDACTED]\");")
+    expect("let password: str = \"hunter2\";", "let password: str = \"[REDACTED]\";")
+    expect("if api_key == Some(\"hunter2\") {", "if api_key == Some(\"[REDACTED]\") {")
+    expect("let api_key = Some(\"hunter2\"); let token = Ok(\"s3cr3t\");", "let api_key = Some(\"[REDACTED]\"); let token = Ok(\"[REDACTED]\");")
+
+    // Lookup/env/header/dict/config calls and benign wrapper args must stay untouched.
+    for line in [
+        "let api_key = os.environ.get(\"TOKEN\");",
+        "let secret = env.var(\"SECRET\");",
+        "let token = process.env.get(\"API_KEY\");",
+        "let auth = headers.get(\"Authorization\");",
+        "let auth = req.headers.get(\"Authorization\");",
+        "let api_key = config.get(\"api_key\");",
+        "let password = dict.get(\"password\");",
+        "let token = getattr(obj, \"token\");",
+        "let api_key = getenv(\"API_KEY\");",
+        "let token = lookup(\"token\");",
+        "let token = fetch(\"https://example.com\");",
+        "let secret = read(\"/etc/app.conf\");",
+        "let token = query(\"SELECT id FROM tokens\");",
+        "let token = select(\"token_name\");",
+        "let token = std.sys.Env.var(\"API_KEY\")?;",
+        "const token = lexer.next();",
+        "let api_key = Some(other_var);",
+        "let api_key = Some(env.get(\"KEY\"));",
+        "let api_key = Some(os.environ.get(\"TOKEN\"));",
+        "let api_key = Some(\"same-origin\");",
+        "let api_key = Some(\"null\");",
+        "let api_key = Some(\"\");",
+        "let api_key = Some(\"$${API_KEY}\");",
+        "let auth = format!(\"Bearer {}\", tok);",
+        "let auth = f\"Bearer {tok}\";",
+        "let api_key: Option<str> = None;",
+    ] {
+        same(line)
+    }
+}
+
+test "redact: diagnostic expected/unexpected token and Q1 delimiter preservation" {
+    same("expected token: identifier")
+    same("unexpected token: EOF")
+    same("ExpectedToken: identifier")
+    same("expected_token: identifier")
+    same("UnexpectedToken: ')'")
+    assert !bsafe.redact.is_secret_key("expected_token")
+    assert !bsafe.redact.is_secret_key("ExpectedToken")
+    assert !bsafe.redact.is_secret_key("unexpected_token")
+
+    // Q1 syntax and delimiter preservation across JSON, YAML, TOML, .env, shell, URLs, headers and inline lists.
+    let tail = "aB3dE5gH7jK9mN1pQ3sT"
+    let scheme = "Bearer"
+    let tok = "tok123"
+    let basic_val = "dXNlcjpwYXNz"
+    let url_user = "u"
+    let url_pass = "p"
+    expect("{\"password\": \"hunter2\", \"next\": 1}", "{\"password\": \"[REDACTED]\", \"next\": 1}")
+    expect("password: hunter2", "password: [REDACTED]")
+    expect("api_key = \"sk-$tail\"", "api_key = \"[REDACTED]\"")
+    expect("SECRET=hunter2", "SECRET=[REDACTED]")
+    expect("export TOKEN=\"hunter2\"; echo ok", "export TOKEN=\"[REDACTED]\"; echo ok")
+    let mark = bsafe.redact.MARK
+    let url_head = "https:"
+    expect("$url_head//$url_user:$url_pass@host/path", "$url_head//$url_user:$mark@host/path")
+    expect("Authorization: $scheme $tok", "Authorization: [REDACTED]")
+    expect("Authorization: Basic $basic_val", "Authorization: [REDACTED]")
+    expect("{\"Authorization\": \"$scheme $tok\", \"Accept\": \"application/json\"}", "{\"Authorization\": \"[REDACTED]\", \"Accept\": \"application/json\"}")
+    expect("curl -H 'Authorization: $scheme $tok' https://example.com", "curl -H 'Authorization: [REDACTED]' https://example.com")
+    expect("foo(password=hunter2)", "foo(password=[REDACTED])")
+    expect("foo(user=bob, password=hunter2);", "foo(user=bob, password=[REDACTED]);")
+    expect("{password: hunter2, next: 1}", "{password: [REDACTED], next: 1}")
+    expect("{user: bob, password: hunter2}", "{user: bob, password: [REDACTED]}")
+    expect("x password=hunter2; token=s3cr3t; host=db", "x password=[REDACTED]; token=[REDACTED]; host=db")
+    expect("user=bob password=hunter2 token=s3cr3t host=db", "user=bob password=[REDACTED] token=[REDACTED] host=db")
+}
+
+fn stream_chunked(data: [u8], chunk_size: u64) -> Vec<u8> {
+    let r = bsafe.redact.Redactor.new()
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let i: u64 = 0
+    while i < data.len() {
+        let to = std.num.min(i + chunk_size, data.len())
+        r.feed(data[i..to], mut out)
+        i = to
+    }
+    r.finish(mut out)
+    out.into_vec()
+}
+
+test "redact: strict streaming parity on over-8MiB lines and secrets straddling the boundary" {
+    // 1. Synthetic 8,388,609-byte single line of ASCII 'a' (MAX_LINE + 1): 64B & 4096B chunks == one-shot.
+    let n: u64 = bsafe.redact.MAX_LINE + 1
+    let plain = std.bytes.Bytes.with_capacity(n)
+    let block = std.text.repeat("a", 4096)
+    while plain.len() + 4096 <= n { plain.push_str(block) }
+    while plain.len() < n { plain.push_byte('a') }
+    let plain_vec = plain.into_vec()
+    let one_plain = bsafe.redact.redact_bytes(plain_vec)
+    assert one_plain.len() == n
+    assert stream_chunked(plain_vec, 64) == one_plain
+    assert stream_chunked(plain_vec, 4096) == one_plain
+
+    // 2. Real >8 MiB line with a secret key-value and a token straddling the 8 MiB flush boundary.
+    let near = std.bytes.Bytes.with_capacity(bsafe.redact.MAX_LINE + 256)
+    while near.len() + 4096 <= bsafe.redact.MAX_LINE - 16 { near.push_str(block) }
+    while near.len() < bsafe.redact.MAX_LINE - 10 { near.push_byte('a') }
+    let tok_tail = "aB3dE5gH7jK9mN1pQ3sT"
+    near.push_str(" password=hunter2 host=db ghp_$tok_tail tail")
+    let near_vec = near.into_vec()
+    let one_near = bsafe.redact.redact_bytes(near_vec)
+    let near_tail = std.text.from_utf8_lossy(one_near[one_near.len() - 60..])
+    assert near_tail.contains("password=[REDACTED] host=db [REDACTED] tail")
+    assert !near_tail.contains("hunter2") && !near_tail.contains("aB3dE5")
+    assert stream_chunked(near_vec, 64) == one_near
+    assert stream_chunked(near_vec, 4096) == one_near
+
+    // 3. >8 MiB minified JSON line carrying open-quote state across the flush boundary.
+    let json = std.bytes.Bytes.with_capacity(bsafe.redact.MAX_LINE + 128)
+    json.push_str("{\"blob\":\"")
+    while json.len() + 4096 <= bsafe.redact.MAX_LINE + 8 { json.push_str(block) }
+    json.push_str("\",\"password\":\"hunter2\",\"next\":1}")
+    let json_vec = json.into_vec()
+    let one_json = bsafe.redact.redact_bytes(json_vec)
+    let json_tail = std.text.from_utf8_lossy(one_json[one_json.len() - 40..])
+    assert json_tail.ends_with("\",\"password\":\"[REDACTED]\",\"next\":1}")
+    assert stream_chunked(json_vec, 64) == one_json
+    assert stream_chunked(json_vec, 4096) == one_json
+
+    // 4. Whole-line >8 MiB secret value must never leak tail bytes across flush boundaries.
+    let big_secret = std.bytes.Bytes.with_capacity(bsafe.redact.MAX_LINE + 64)
+    big_secret.push_str("DB_PASSWORD=")
+    while big_secret.len() + 4096 <= bsafe.redact.MAX_LINE + 16 { big_secret.push_str(block) }
+    big_secret.push_str("\nHOST=db\n")
+    let big_vec = big_secret.into_vec()
+    let one_big = bsafe.redact.redact_bytes(big_vec)
+    assert std.text.from_utf8_lossy(one_big) == "DB_PASSWORD=[REDACTED]\nHOST=db\n"
+    assert stream_chunked(big_vec, 4096) == one_big
 }
 
 /// Printable ASCII from the tape,the awkward characters more often, with `Q7` at both ends to look for.
