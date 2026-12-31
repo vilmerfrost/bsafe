@@ -1155,6 +1155,277 @@ test "redact: oversized unquoted values match one-shot across 64KiB and 8MiB bou
     check_bare_stream_parity(pem_big.into_vec(), 65_536, "[REDACTED]\nafter = 1\n", [64u64, 4096])
 }
 
+test "redact: oversized bare values with long whitespace runs preserve trailing text and bound memory" {
+    // 1. Exact Stress Test #5 boundary repros (1017, 1018, 1024, 1025, 5000 spaces) at 64 KiB window.
+    for (q_len, sp_len, chunks) in [
+        (64_507u64, 1017u64, [1u64, 4093, 65_536, 100_000]),
+        (64_506u64, 1018u64, [1u64, 4093, 65_536, 100_000]),
+        (64_506u64, 1024u64, [7u64, 4093, 65_536, 100_000]),
+        (64_506u64, 1025u64, [7u64, 4093, 65_536, 100_000]),
+        (64_506u64, 5000u64, [1u64, 4093, 65_536, 100_000]),
+    ] {
+        let input = std.bytes.Bytes.with_capacity(6 + q_len + sp_len + 7)
+        input.push_str("TOKEN=")
+        push_repeat(mut input, 'q', q_len)
+        push_repeat(mut input, ' ', sp_len)
+        input.push_str("DEBUG=1")
+        let want = std.bytes.Bytes.with_capacity(16 + sp_len + 7)
+        want.push_str("TOKEN=[REDACTED]")
+        push_repeat(mut want, ' ', sp_len)
+        want.push_str("DEBUG=1")
+        check_bare_stream_parity(input.into_vec(), 65_536, want.to_str()?, chunks)
+    }
+
+    // 2. 100,000 spaces (> 64 KiB window) + DEBUG=1, plus 8 MiB MAX_LINE window repro (1018 and 5000 spaces).
+    let huge_sp = std.bytes.Bytes.with_capacity(165_000)
+    huge_sp.push_str("TOKEN=")
+    push_repeat(mut huge_sp, 'q', 64_506)
+    push_repeat(mut huge_sp, ' ', 100_000)
+    huge_sp.push_str("DEBUG=1")
+    let huge_want = std.bytes.Bytes.with_capacity(100_032)
+    huge_want.push_str("TOKEN=[REDACTED]")
+    push_repeat(mut huge_want, ' ', 100_000)
+    huge_want.push_str("DEBUG=1")
+    check_bare_stream_parity(huge_sp.into_vec(), 65_536, huge_want.to_str()?, [4093u64, 65_536, 200_000])
+
+    for (q_len, sp_len) in [(8_387_578u64, 1018u64), (8_387_578u64, 5000u64)] {
+        let big = std.bytes.Bytes.with_capacity(6 + q_len + sp_len + 7)
+        big.push_str("TOKEN=")
+        push_repeat(mut big, 'q', q_len)
+        push_repeat(mut big, ' ', sp_len)
+        big.push_str("DEBUG=1")
+        let big_want = std.bytes.Bytes.with_capacity(16 + sp_len + 7)
+        big_want.push_str("TOKEN=[REDACTED]")
+        push_repeat(mut big_want, ' ', sp_len)
+        big_want.push_str("DEBUG=1")
+        check_bare_stream_parity(big.into_vec(), bsafe.redact.MAX_LINE, big_want.to_str()?, [65_536u64, 10_000_000])
+    }
+
+    // 3. Second secret AFTER long whitespace run MUST be redacted while trailing DEBUG=1 is preserved.
+    let sec2 = std.bytes.Bytes.with_capacity(70_000)
+    sec2.push_str("TOKEN=")
+    push_repeat(mut sec2, 'q', 64_506)
+    push_repeat(mut sec2, ' ', 5000)
+    sec2.push_str("API_KEY=my_second_secret_val DEBUG=1")
+    let sec2_want = std.bytes.Bytes.with_capacity(5064)
+    sec2_want.push_str("TOKEN=[REDACTED]")
+    push_repeat(mut sec2_want, ' ', 5000)
+    sec2_want.push_str("API_KEY=[REDACTED] DEBUG=1")
+    check_bare_stream_parity(sec2.into_vec(), 65_536, sec2_want.to_str()?, [1u64, 4093, 65_536, 100_000])
+
+    let pw_sec2 = std.bytes.Bytes.with_capacity(70_000)
+    pw_sec2.push_str("PASSWORD=")
+    push_repeat(mut pw_sec2, 'q', 64_506)
+    push_repeat(mut pw_sec2, ' ', 5000)
+    pw_sec2.push_str("API_KEY=secret123\n")
+    let pw_sec2_want = std.bytes.Bytes.with_capacity(5064)
+    pw_sec2_want.push_str("PASSWORD=[REDACTED]")
+    push_repeat(mut pw_sec2_want, ' ', 5000)
+    pw_sec2_want.push_str("API_KEY=[REDACTED]\n")
+    check_bare_stream_parity(pw_sec2.into_vec(), 65_536, pw_sec2_want.to_str()?, [4093u64, 65_536, 100_000])
+
+    // 4. Whitespace straddling the exact cut=49152 boundary, mixed spaces+tabs (including 1-byte final run), CRLF, bare \r, shell sep.
+    let straddle = std.bytes.Bytes.with_capacity(70_000)
+    straddle.push_str("TOKEN=")
+    push_repeat(mut straddle, 'q', 48_000)
+    push_repeat(mut straddle, ' ', 20_000)
+    straddle.push_str("DEBUG=1\n")
+    let straddle_want = std.bytes.Bytes.with_capacity(20_040)
+    straddle_want.push_str("TOKEN=[REDACTED]")
+    push_repeat(mut straddle_want, ' ', 20_000)
+    straddle_want.push_str("DEBUG=1\n")
+    check_bare_stream_parity(straddle.into_vec(), 65_536, straddle_want.to_str()?, [4093u64, 65_536, 100_000])
+
+    let mixed_ws = std.bytes.Bytes.with_capacity(70_000)
+    mixed_ws.push_str("TOKEN=")
+    push_repeat(mut mixed_ws, 'q', 64_506)
+    push_repeat(mut mixed_ws, ' ', 2000)
+    push_repeat(mut mixed_ws, '\t', 2000)
+    mixed_ws.push_byte(' ')
+    mixed_ws.push_str("DEBUG=1\n")
+    let mixed_want = std.bytes.Bytes.with_capacity(4064)
+    mixed_want.push_str("TOKEN=[REDACTED]")
+    push_repeat(mut mixed_want, ' ', 2000)
+    push_repeat(mut mixed_want, '\t', 2000)
+    mixed_want.push_byte(' ')
+    mixed_want.push_str("DEBUG=1\n")
+    check_bare_stream_parity(mixed_ws.into_vec(), 65_536, mixed_want.to_str()?, [7u64, 4093, 65_536])
+
+    let crlf_ws = std.bytes.Bytes.with_capacity(70_000)
+    crlf_ws.push_str("TOKEN=")
+    push_repeat(mut crlf_ws, 'q', 64_506)
+    push_repeat(mut crlf_ws, ' ', 5000)
+    crlf_ws.push_str("\r\n")
+    let crlf_want = std.bytes.Bytes.with_capacity(5032)
+    crlf_want.push_str("TOKEN=[REDACTED]")
+    push_repeat(mut crlf_want, ' ', 5000)
+    crlf_want.push_str("\r\n")
+    check_bare_stream_parity(crlf_ws.into_vec(), 65_536, crlf_want.to_str()?, [1u64, 4093, 65_536])
+
+    let bare_cr = std.bytes.Bytes.with_capacity(70_000)
+    bare_cr.push_str("TOKEN=")
+    push_repeat(mut bare_cr, 'q', 64_506)
+    push_repeat(mut bare_cr, ' ', 5000)
+    bare_cr.push_str("DEBUG=\rFOO=1\n")
+    let bare_cr_want = std.bytes.Bytes.with_capacity(5040)
+    bare_cr_want.push_str("TOKEN=[REDACTED]")
+    push_repeat(mut bare_cr_want, ' ', 5000)
+    bare_cr_want.push_str("DEBUG=\rFOO=1\n")
+    check_bare_stream_parity(bare_cr.into_vec(), 65_536, bare_cr_want.to_str()?, [7u64, 4093, 65_536])
+
+    let shell_ws = std.bytes.Bytes.with_capacity(70_000)
+    shell_ws.push_str("TOKEN=")
+    push_repeat(mut shell_ws, 'q', 64_506)
+    push_repeat(mut shell_ws, ' ', 5000)
+    shell_ws.push_str("&& echo ok\n")
+    let shell_want = std.bytes.Bytes.with_capacity(5040)
+    shell_want.push_str("TOKEN=[REDACTED]")
+    push_repeat(mut shell_want, ' ', 5000)
+    shell_want.push_str("&& echo ok\n")
+    check_bare_stream_parity(shell_ws.into_vec(), 65_536, shell_want.to_str()?, [4093u64, 65_536])
+
+    // 5. Fail-closed cases (multi-word secret, WholeShell --flag, Authorization header) + 2 MiB whitespace O(1) memory proof.
+    for (head, tail, want_s) in [
+        ("TOKEN=", "secret_word\n", "TOKEN=[REDACTED]\n"),
+        ("TOKEN=", "--next-flag\n", "TOKEN=[REDACTED]\n"),
+        ("Authorization: Bearer ", "DEBUG=1\n", "Authorization: [REDACTED]\n"),
+    ] {
+        let buf = std.bytes.Bytes.with_capacity(70_000)
+        buf.push_str(head)
+        push_repeat(mut buf, 'q', 64_506)
+        push_repeat(mut buf, ' ', 5000)
+        buf.push_str(tail)
+        check_bare_stream_parity(buf.into_vec(), 65_536, want_s, [4093u64, 65_536, 100_000])
+    }
+
+    let dos_ws = std.bytes.Bytes.with_capacity(2_070_000)
+    dos_ws.push_str("TOKEN=")
+    push_repeat(mut dos_ws, 'q', 64_506)
+    push_repeat(mut dos_ws, ' ', 2_000_000)
+    dos_ws.push_str("secret_tail\n")
+    check_bare_stream_parity(dos_ws.into_vec(), 65_536, "TOKEN=[REDACTED]\n", [65_536u64, 2_100_000])
+
+    // 6. Bare Inside (comma-list continuation & signature type annotation), List, Flag, Query, Json, and standalone tokens.
+    let inside_cont = std.bytes.Bytes.with_capacity(75_000)
+    inside_cont.push_str("x TOKEN=")
+    push_repeat(mut inside_cont, 'q', 64_506)
+    inside_cont.push_str(",")
+    push_repeat(mut inside_cont, ' ', 3000)
+    inside_cont.push_str("second_secret")
+    push_repeat(mut inside_cont, ' ', 3000)
+    inside_cont.push_str("DEBUG=1\n")
+    let inside_cont_want = std.bytes.Bytes.with_capacity(3040)
+    inside_cont_want.push_str("x TOKEN=[REDACTED]")
+    push_repeat(mut inside_cont_want, ' ', 3000)
+    inside_cont_want.push_str("DEBUG=1\n")
+    check_bare_stream_parity(inside_cont.into_vec(), 65_536, inside_cont_want.to_str()?, [4093u64, 65_536])
+
+    let inside_sig = std.bytes.Bytes.with_capacity(70_000)
+    inside_sig.push_str("fn(password: ")
+    push_repeat(mut inside_sig, 'q', 64_506)
+    inside_sig.push_str(",")
+    push_repeat(mut inside_sig, ' ', 5000)
+    inside_sig.push_str("secret: MyType)\n")
+    let inside_sig_want = std.bytes.Bytes.with_capacity(5064)
+    inside_sig_want.push_str("fn(password: [REDACTED],")
+    push_repeat(mut inside_sig_want, ' ', 5000)
+    inside_sig_want.push_str("secret: MyType)\n")
+    check_bare_stream_parity(inside_sig.into_vec(), 65_536, inside_sig_want.to_str()?, [4093u64, 65_536])
+
+    let list_ws = std.bytes.Bytes.with_capacity(75_000)
+    list_ws.push_str("secrets: [")
+    push_repeat(mut list_ws, 'q', 64_506)
+    push_repeat(mut list_ws, ' ', 2000)
+    list_ws.push_str("]")
+    push_repeat(mut list_ws, ' ', 5000)
+    list_ws.push_str("API_KEY=sec123 DEBUG=1\n")
+    let list_want = std.bytes.Bytes.with_capacity(5064)
+    list_want.push_str("secrets: [REDACTED]")
+    push_repeat(mut list_want, ' ', 5000)
+    list_want.push_str("API_KEY=[REDACTED] DEBUG=1\n")
+    check_bare_stream_parity(list_ws.into_vec(), 65_536, list_want.to_str()?, [4093u64, 65_536])
+
+    let flag_ws = std.bytes.Bytes.with_capacity(70_000)
+    flag_ws.push_str("cli --token ")
+    push_repeat(mut flag_ws, 'q', 64_506)
+    push_repeat(mut flag_ws, ' ', 5000)
+    flag_ws.push_str("--next-flag\n")
+    let flag_want = std.bytes.Bytes.with_capacity(5064)
+    flag_want.push_str("cli --token [REDACTED]")
+    push_repeat(mut flag_want, ' ', 5000)
+    flag_want.push_str("--next-flag\n")
+    check_bare_stream_parity(flag_ws.into_vec(), 65_536, flag_want.to_str()?, [4093u64, 65_536])
+
+    let query_ws = std.bytes.Bytes.with_capacity(70_000)
+    query_ws.push_str("https://host/p?token=")
+    push_repeat(mut query_ws, 'q', 64_506)
+    push_repeat(mut query_ws, ' ', 5000)
+    query_ws.push_str("DEBUG=1\n")
+    let query_want = std.bytes.Bytes.with_capacity(5064)
+    query_want.push_str("https://host/p?token=[REDACTED]")
+    push_repeat(mut query_want, ' ', 5000)
+    query_want.push_str("DEBUG=1\n")
+    check_bare_stream_parity(query_ws.into_vec(), 65_536, query_want.to_str()?, [4093u64, 65_536])
+
+    let json_ws = std.bytes.Bytes.with_capacity(70_000)
+    json_ws.push_str("{\"token\": ")
+    push_repeat(mut json_ws, 'q', 64_506)
+    push_repeat(mut json_ws, ' ', 5000)
+    json_ws.push_str(", \"next\": 1}\n")
+    check_bare_stream_parity(json_ws.into_vec(), 65_536, "{\"token\": [REDACTED], \"next\": 1}\n", [4093u64, 65_536])
+
+    let tok_ws = std.bytes.Bytes.with_capacity(70_000)
+    tok_ws.push_str("ghp_")
+    push_repeat(mut tok_ws, 'q', 64_506)
+    push_repeat(mut tok_ws, ' ', 5000)
+    tok_ws.push_str("DEBUG=1\n")
+    let tok_want = std.bytes.Bytes.with_capacity(5040)
+    tok_want.push_str("[REDACTED]")
+    push_repeat(mut tok_want, ' ', 5000)
+    tok_want.push_str("DEBUG=1\n")
+    check_bare_stream_parity(tok_ws.into_vec(), 65_536, tok_want.to_str()?, [4093u64, 65_536])
+
+    let bearer_ws = std.bytes.Bytes.with_capacity(70_000)
+    bearer_ws.push_str("x Bearer ")
+    push_repeat(mut bearer_ws, 'q', 64_506)
+    push_repeat(mut bearer_ws, ' ', 5000)
+    bearer_ws.push_str("DEBUG=1\n")
+    let bearer_want = std.bytes.Bytes.with_capacity(5048)
+    bearer_want.push_str("x Bearer [REDACTED]")
+    push_repeat(mut bearer_want, ' ', 5000)
+    bearer_want.push_str("DEBUG=1\n")
+    check_bare_stream_parity(bearer_ws.into_vec(), 65_536, bearer_want.to_str()?, [4093u64, 65_536])
+
+    // 7. `hoba,` separator across cut=49152 must NOT be misclassified as an auth scheme, and hostile alternating
+    // space/tab runs exceeding MAX_BLANK_RUNS must stay bounded and never leak a trailing secret.
+    let auth_sep = std.bytes.Bytes.with_capacity(70_000)
+    push_repeat(mut auth_sep, 'v', 49_137)
+    auth_sep.push_str(" x token=hoba,")
+    push_repeat(mut auth_sep, ' ', 5000)
+    auth_sep.push_str("DEBUG=1 ")
+    push_repeat(mut auth_sep, 'w', 16_384)
+    auth_sep.push_str("\n")
+    let auth_sep_vec = auth_sep.into_vec()
+    let one_as = bsafe.redact.redact_bytes(auth_sep_vec)
+    assert std.text.from_utf8_lossy(one_as).contains(" x token=[REDACTED],")
+    assert std.text.from_utf8_lossy(one_as).contains("DEBUG=1 ")
+    assert stream_chunked_limit(auth_sep_vec, 65_536, 4093) == one_as
+    assert stream_chunked_limit(auth_sep_vec, 65_536, 65_536) == one_as
+
+    for head in ["TOKEN=", "x TOKEN="] {
+        let alt = std.bytes.Bytes.with_capacity(80_000)
+        alt.push_str(head)
+        push_repeat(mut alt, 'q', 64_506)
+        let k: u64 = 0
+        while k < 5000 { alt.push_str(" \t"); k += 1 }
+        alt.push_str("API_KEY=must_never_leak_999\n")
+        let got = std.text.from_utf8_lossy(stream_chunked_limit(alt.into_vec(), 65_536, 4093))
+        assert !got.contains("must_never_leak_999")
+        assert !got.contains("qqqq")
+        assert got.contains("[REDACTED]")
+    }
+}
+
 /// Printable ASCII from the tape,the awkward characters more often, with `Q7` at both ends to look for.
 fn nasty(mut t: std.Tape, spaces: bool) -> str {
     let hard = "@:/?#)('\"\\&=;,]}[{<>`$$|+-_%!*~^."

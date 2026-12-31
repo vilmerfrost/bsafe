@@ -38,8 +38,15 @@ priv struct SwallowQuote {
     last_cr: bool,
 }
 
-/// Maximum lookahead buffered while deciding a shell/assignment boundary inside an oversized bare secret.
+/// Maximum token lookahead buffered after whitespace while deciding a shell/assignment boundary inside an oversized bare secret.
 const MAX_BARE_PENDING: u64 = 1024
+/// Maximum distinct space/tab runs tracked inside `.AfterBlank` before failing closed (`O(1)` memory bound).
+const MAX_BLANK_RUNS: u64 = 4096
+/// Maximum blank bytes pushed back into `r.line` on `exit_bare`; longer runs emit directly to `out`.
+const MAX_INLINE_BLANKS: u64 = 1024
+
+@derive(Copy)
+priv struct BlankRun { ch: u8, count: u64 }
 
 @derive(Copy, Eq)
 priv enum BareMode {
@@ -93,8 +100,8 @@ priv struct SwallowBare {
     auth_head: [u8; 10],
     auth_len: u8,
     pend: PendingKind,
-    pend_has_sep: bool,
-    pend_blank_end: u64,
+    pend_sep: u8,
+    pend_seen_tok: bool,
     pend_cr: bool,
     last_cr: bool,
 }
@@ -130,7 +137,11 @@ pub struct Redactor {
     priv mid_swallow: Option<SwallowQuote>,
     /// Active unquoted secret value or token that exceeded a mid-line flush boundary; swallow until its boundary.
     priv mid_bare: Option<SwallowBare>,
-    /// Bounded lookahead buffer (`<= MAX_BARE_PENDING`) for boundaries split across chunks during `mid_bare`.
+    /// Delimiter emitted immediately before leading blanks when `exit_bare` flushes a long blank run directly to `out`.
+    priv mid_before_blanks: u8,
+    /// Run-length encoded whitespace runs buffered during `.AfterBlank` (`<= MAX_BLANK_RUNS` entries).
+    priv bare_blanks: Vec<BlankRun>,
+    /// Bounded lookahead buffer (`<= MAX_BARE_PENDING`) for non-blank boundary bytes split across chunks during `mid_bare`.
     priv bare_pending: std.bytes.Bytes,
 }
 
@@ -144,7 +155,7 @@ pub fn Redactor.with_max_line(bytes: u64) -> Redactor {
         pem: false, quote: .None, block: .None, named: 0,
         mid_line: false, mid_has_text: false, mid_alnum: false,
         mid_quote: 0, mid_slashes: 0, mid_parens: 0, mid_braces: 0, mid_in_block: false,
-        mid_swallow: .None, mid_bare: .None, bare_pending: std.bytes.Bytes.new(),
+        mid_swallow: .None, mid_bare: .None, mid_before_blanks: 0, bare_blanks: [], bare_pending: std.bytes.Bytes.new(),
     }
 }
 
@@ -159,6 +170,8 @@ priv fn reset_mid(mut r: Redactor) {
     r.mid_in_block = false
     r.mid_swallow = .None
     r.mid_bare = .None
+    r.mid_before_blanks = 0
+    r.bare_blanks.clear()
     r.bare_pending.clear()
 }
 
@@ -445,8 +458,41 @@ priv fn blank_swallow_bare(mode: BareMode, tie: Tie, colon: bool, enclosing: u8,
         inner_quote: 0, inner_slashes: 0, inner_triple: false, inner_triple_seen: 0,
         maybe_apostrophe: false, prev_byte: 0, has_prev: false,
         auth_head: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], auth_len: 0,
-        pend: .None, pend_has_sep: false, pend_blank_end: 0, pend_cr: false, last_cr: false,
+        pend: .None, pend_sep: 0, pend_seen_tok: false, pend_cr: false, last_cr: false,
     }
+}
+
+priv fn push_blank_run(mut blanks: Vec<BlankRun>, b: u8) -> bool {
+    let n = blanks.len()
+    if n > 0 && blanks[n - 1].ch == b {
+        blanks[n - 1].count += 1
+        return true
+    }
+    if n >= MAX_BLANK_RUNS { return false }
+    blanks.push(BlankRun { ch: b, count: 1 })
+    true
+}
+
+priv fn push_repeat_byte(mut dst: std.bytes.Bytes, ch: u8, count: u64) {
+    if count == 0 { return }
+    if count <= 64 {
+        let i: u64 = 0
+        while i < count { dst.push_byte(ch); i += 1 }
+        return
+    }
+    let unit_len = std.num.min(count, 4096)
+    let unit = std.bytes.Bytes.with_capacity(unit_len)
+    let i: u64 = 0
+    while i < unit_len { unit.push_byte(ch); i += 1 }
+    let left = count
+    while left >= unit_len { dst.push_bytes(unit); left -= unit_len }
+    if left > 0 { dst.push_bytes(unit.view_range(0, left)) }
+}
+
+priv fn total_blank_count(blanks: [BlankRun]) -> u64 {
+    let total: u64 = 0
+    for run in blanks { total += run.count }
+    total
 }
 
 priv fn sw_record_auth(mut sw: SwallowBare, b: u8) {
@@ -467,6 +513,9 @@ priv fn sw_record_auth_slice(mut sw: SwallowBare, data: [u8]) {
 
 priv fn sw_is_auth_scheme(sw: SwallowBare) -> bool {
     let n = sw.auth_len.to_u64()
+    if sw.pend_sep != 0 {
+        return n >= 5 && std.bytes.eq_ignore_ascii_case(sw.auth_head, 0, 5, "aws4-")
+    }
     if n < 10 { is_auth_scheme(sw.auth_head[0..n]) } else { std.bytes.eq_ignore_ascii_case(sw.auth_head, 0, 5, "aws4-") }
 }
 
@@ -476,7 +525,8 @@ priv fn sw_drop_eol(s: [u8], from: u64, open: Quotes) -> SwallowBare {
     sw
 }
 
-priv fn sw_token(mode: BareMode, prev: u8, with_dot: bool, mut pending: std.bytes.Bytes) -> SwallowBare {
+priv fn sw_token(mode: BareMode, prev: u8, with_dot: bool, mut blanks: Vec<BlankRun>, mut pending: std.bytes.Bytes) -> SwallowBare {
+    blanks.clear()
     pending.clear()
     let sw = blank_swallow_bare(mode, .Inside, false, 0, Quotes { at: 0, active: 0, slashes: 0, parens: 0, braces: 0 })
     sw.prev_byte = prev
@@ -523,15 +573,59 @@ priv fn sw_list(s: [u8], from: u64, open: Quotes) -> SwallowBare {
     sw
 }
 
-priv fn exit_bare(mut r: Redactor, sw: SwallowBare, emit_from: u64) {
+priv fn exit_bare(mut r: Redactor, sw: SwallowBare, emit_from: u64, mut out: std.bytes.Bytes) {
     let pend = std.mem.take(mut r.bare_pending)
-    let prev_alnum = if emit_from > 0 && emit_from <= pend.len() {
-        std.text.is_ascii_alnum(pend.byte(emit_from - 1))
+    let blanks = std.mem.take(mut r.bare_blanks)
+    let prev_alnum = false
+    r.mid_before_blanks = 0
+    if sw.pend == .AfterBlank {
+        let emit_sep = sw.pend_sep != 0 && emit_from == 0
+        let total_blanks = total_blank_count(blanks)
+        if total_blanks <= MAX_INLINE_BLANKS {
+            if emit_sep { r.line.push_byte(sw.pend_sep) }
+            for run in blanks { push_repeat_byte(mut r.line, run.ch, run.count) }
+            if pend.len() > 0 { r.line.push_bytes(pend) }
+            prev_alnum = if sw.pend_sep != 0 && !emit_sep {
+                false
+            } else {
+                sw.has_prev && std.text.is_ascii_alnum(sw.prev_byte)
+            }
+        } else if pend.len() == 0 {
+            if emit_sep { out.push_byte(sw.pend_sep) }
+            for run in blanks { push_repeat_byte(mut out, run.ch, run.count) }
+            prev_alnum = false
+        } else {
+            if emit_sep {
+                out.push_byte(sw.pend_sep)
+                r.mid_before_blanks = sw.pend_sep
+            }
+            let keep_byte: u8 = ' '
+            let n = blanks.len()
+            let idx: u64 = 0
+            while idx < n {
+                let run = blanks[idx]
+                if idx + 1 == n {
+                    if run.count > 1 { push_repeat_byte(mut out, run.ch, run.count - 1) }
+                    keep_byte = run.ch
+                } else {
+                    push_repeat_byte(mut out, run.ch, run.count)
+                }
+                idx += 1
+            }
+            r.line.push_byte(keep_byte)
+            r.line.push_bytes(pend)
+            prev_alnum = false
+        }
+        if sw.pend_cr { r.line.push_byte('\r') }
     } else {
-        sw.has_prev && std.text.is_ascii_alnum(sw.prev_byte)
+        prev_alnum = if emit_from > 0 && emit_from <= pend.len() {
+            std.text.is_ascii_alnum(pend.byte(emit_from - 1))
+        } else {
+            sw.has_prev && std.text.is_ascii_alnum(sw.prev_byte)
+        }
+        if emit_from < pend.len() { r.line.push_bytes(pend.view_range(emit_from, pend.len())) }
+        if sw.pend_cr { r.line.push_byte('\r') }
     }
-    if emit_from < pend.len() { r.line.push_bytes(pend.view_range(emit_from, pend.len())) }
-    if sw.pend_cr { r.line.push_byte('\r') }
     r.mid_bare = .None
     r.mid_alnum = prev_alnum
     r.mid_quote = sw.open_quote
@@ -540,28 +634,55 @@ priv fn exit_bare(mut r: Redactor, sw: SwallowBare, emit_from: u64) {
     r.mid_braces = sw.open_braces
 }
 
-priv fn fail_after_blank(mut sw: SwallowBare, mut pending: std.bytes.Bytes, b: u8) -> bool {
+priv fn fail_after_blank(mut sw: SwallowBare, mut blanks: Vec<BlankRun>, mut pending: std.bytes.Bytes, b: u8) -> bool {
     if sw.mode == .WholeShell {
         sw.mode = .DropEol
         sw.pend = .None
+        sw.pend_sep = 0
+        sw.pend_seen_tok = false
         sw.pend_cr = false
+        blanks.clear()
         pending.clear()
         sw.last_cr = b == '\r'
         return true
     }
+    if sw.pend_sep != 0 {
+        sw_record_auth(mut sw, sw.pend_sep)
+        sw.prev_byte = sw.pend_sep
+        sw.has_prev = true
+    }
+    for run in blanks {
+        let k: u64 = 0
+        while k < run.count && sw.auth_len < 10 {
+            sw_record_auth(mut sw, run.ch)
+            k += 1
+        }
+        if run.count > 0 {
+            sw.prev_byte = run.ch
+            sw.has_prev = true
+        }
+    }
     if pending.len() > 0 {
         sw_record_auth_slice(mut sw, pending)
-        sw.prev_byte = if sw.pend_cr { '\r' } else { pending.byte(pending.len() - 1) }
+        sw.prev_byte = pending.byte(pending.len() - 1)
+        sw.has_prev = true
+    }
+    if sw.pend_cr {
+        sw_record_auth(mut sw, '\r')
+        sw.prev_byte = '\r'
         sw.has_prev = true
     }
     sw.slashes = 0
     sw.pend = .None
+    sw.pend_sep = 0
+    sw.pend_seen_tok = false
     sw.pend_cr = false
+    blanks.clear()
     pending.clear()
     false
 }
 
-priv fn step_bare_pending(mut sw: SwallowBare, mut pending: std.bytes.Bytes, b: u8) -> (bool, bool, u64) {
+priv fn step_bare_pending(mut sw: SwallowBare, mut blanks: Vec<BlankRun>, mut pending: std.bytes.Bytes, b: u8) -> (bool, bool, u64) {
     // Returns (exited, consumed_b, emit_from).
     match sw.pend {
         .None => (false, false, 0),
@@ -600,10 +721,12 @@ priv fn step_bare_pending(mut sw: SwallowBare, mut pending: std.bytes.Bytes, b: 
         },
         .Comma => {
             if is_blank(b) {
-                pending.push_byte(b)
+                sw.pend_sep = pending.byte(0)
+                pending.clear()
+                blanks.clear()
+                let _ = push_blank_run(mut blanks, b)
                 sw.pend = .AfterBlank
-                sw.pend_has_sep = true
-                sw.pend_blank_end = 0
+                sw.pend_seen_tok = false
                 sw.pend_cr = false
                 sw.last_cr = false
                 return (false, true, 0)
@@ -661,46 +784,51 @@ priv fn step_bare_pending(mut sw: SwallowBare, mut pending: std.bytes.Bytes, b: 
             let is_whole = sw.mode == .WholeShell
             let allow_shell = is_whole || (!sw.colon && sw.open_quote == 0 && sw.enclosing == 0 && sw.local_parens == 0 && sw.local_braces == 0 && sw.slashes % 2 == 0)
             let allow_eq = !sw_is_auth_scheme(sw)
-            let allow_colon = !is_whole && sw.colon && sw.pend_has_sep
+            let allow_colon = !is_whole && sw.colon && sw.pend_sep != 0
             if sw.pend_cr {
-                let consumed = fail_after_blank(mut sw, mut pending, b)
+                let consumed = fail_after_blank(mut sw, mut blanks, mut pending, b)
                 return (false, consumed, 0)
             }
+            if !sw.pend_seen_tok && is_blank(b) {
+                if !push_blank_run(mut blanks, b) {
+                    let consumed = fail_after_blank(mut sw, mut blanks, mut pending, b)
+                    return (false, consumed, 0)
+                }
+                sw.last_cr = false
+                return (false, true, 0)
+            }
             if b == '\r' {
-                let tok_start = if sw.pend_blank_end > 0 { sw.pend_blank_end } else { pending.len() }
-                let dec = classify_after_blank(pending.view_range(tok_start, pending.len()), allow_shell, allow_eq, allow_colon, is_whole, true)
+                if sw.pend_seen_tok && pending.len() < MAX_BARE_PENDING {
+                    pending.push_byte('\r')
+                    let mid_dec = classify_after_blank(pending, allow_shell, allow_eq, allow_colon, is_whole, false)
+                    if mid_dec == .MatchShell { return (true, true, if sw.pend_sep != 0 { 1 } else { 0 }) }
+                    if mid_dec == .MatchPair { return (true, true, 0) }
+                    pending.truncate(pending.len() - 1)
+                }
+                let dec = classify_after_blank(pending, allow_shell, allow_eq, allow_colon, is_whole, true)
                 if dec == .MatchShell || dec == .MatchPair {
                     sw.pend_cr = true
                     sw.last_cr = true
                     return (false, true, 0)
                 }
-                let consumed = fail_after_blank(mut sw, mut pending, b)
+                let consumed = fail_after_blank(mut sw, mut blanks, mut pending, b)
                 return (false, consumed, 0)
             }
-            if sw.pend_blank_end == 0 && is_blank(b) {
-                if pending.len() >= MAX_BARE_PENDING {
-                    let consumed = fail_after_blank(mut sw, mut pending, b)
-                    return (false, consumed, 0)
-                }
-                pending.push_byte(b)
-                sw.last_cr = false
-                return (false, true, 0)
-            }
-            if sw.pend_blank_end == 0 { sw.pend_blank_end = pending.len() }
+            sw.pend_seen_tok = true
             if pending.len() >= MAX_BARE_PENDING {
-                let consumed = fail_after_blank(mut sw, mut pending, b)
+                let consumed = fail_after_blank(mut sw, mut blanks, mut pending, b)
                 return (false, consumed, 0)
             }
             pending.push_byte(b)
             sw.last_cr = false
-            let dec = classify_after_blank(pending.view_range(sw.pend_blank_end, pending.len()), allow_shell, allow_eq, allow_colon, is_whole, false)
+            let dec = classify_after_blank(pending, allow_shell, allow_eq, allow_colon, is_whole, false)
             match dec {
                 .NeedMore => (false, true, 0),
-                .MatchShell => (true, true, if sw.pend_has_sep { 1 } else { 0 }),
+                .MatchShell => (true, true, if sw.pend_sep != 0 { 1 } else { 0 }),
                 .MatchPair => (true, true, 0),
                 .Fail => {
                     pending.truncate(pending.len() - 1)
-                    let consumed = fail_after_blank(mut sw, mut pending, b)
+                    let consumed = fail_after_blank(mut sw, mut blanks, mut pending, b)
                     (false, consumed, 0)
                 },
             }
@@ -708,7 +836,7 @@ priv fn step_bare_pending(mut sw: SwallowBare, mut pending: std.bytes.Bytes, b: 
     }
 }
 
-priv fn step_bare_normal(mut sw: SwallowBare, mut pending: std.bytes.Bytes, b: u8) -> (bool, bool, u64) {
+priv fn step_bare_normal(mut sw: SwallowBare, mut blanks: Vec<BlankRun>, mut pending: std.bytes.Bytes, b: u8) -> (bool, bool, u64) {
     // Returns (exited, consumed_b, emit_from).
     match sw.mode {
         .DropEol => { sw.last_cr = b == '\r'; return (false, true, 0) },
@@ -798,10 +926,11 @@ priv fn step_bare_normal(mut sw: SwallowBare, mut pending: std.bytes.Bytes, b: u
                 return (false, true, 0)
             }
             if is_blank(b) {
-                pending.push_byte(b)
+                blanks.clear()
+                let _ = push_blank_run(mut blanks, b)
                 sw.pend = .AfterBlank
-                sw.pend_has_sep = false
-                sw.pend_blank_end = 0
+                sw.pend_sep = 0
+                sw.pend_seen_tok = false
                 sw.pend_cr = false
                 sw.last_cr = false
                 return (false, true, 0)
@@ -869,10 +998,11 @@ priv fn step_bare_normal(mut sw: SwallowBare, mut pending: std.bytes.Bytes, b: u
     if is_blank(b) {
         if sw.tie is .Flag | .Query { return (true, false, 0) }
         if sw.tie is .Inside {
-            pending.push_byte(b)
+            blanks.clear()
+            let _ = push_blank_run(mut blanks, b)
             sw.pend = .AfterBlank
-            sw.pend_has_sep = false
-            sw.pend_blank_end = 0
+            sw.pend_sep = 0
+            sw.pend_seen_tok = false
             sw.pend_cr = false
             sw.last_cr = false
             return (false, true, 0)
@@ -908,20 +1038,20 @@ priv fn step_bare_normal(mut sw: SwallowBare, mut pending: std.bytes.Bytes, b: u
 }
 
 /// Runs the bare-value swallow state machine over `data[from..end]`, exiting and restoring any boundary bytes into
-/// `r.line` as soon as the secret value terminates.
-priv fn swallow_bare(mut r: Redactor, data: [u8], from: u64, end: u64) -> u64 {
+/// `r.line` (or emitting long whitespace runs directly to `out`) as soon as the secret value terminates.
+priv fn swallow_bare(mut r: Redactor, data: [u8], from: u64, end: u64, mut out: std.bytes.Bytes) -> u64 {
     let .Some(sw) = std.mem.take(mut r.mid_bare) else { return from }
     let i = from
     while i < end {
         let b = data[i]
         let (exited, consumed, emit_from) = if sw.pend != .None {
-            step_bare_pending(mut sw, mut r.bare_pending, b)
+            step_bare_pending(mut sw, mut r.bare_blanks, mut r.bare_pending, b)
         } else {
-            step_bare_normal(mut sw, mut r.bare_pending, b)
+            step_bare_normal(mut sw, mut r.bare_blanks, mut r.bare_pending, b)
         }
         if exited {
             let next_i = if consumed { i + 1 } else { i }
-            exit_bare(mut r, sw, emit_from)
+            exit_bare(mut r, sw, emit_from, mut out)
             return next_i
         }
         if consumed { i += 1 }
@@ -931,7 +1061,8 @@ priv fn swallow_bare(mut r: Redactor, data: [u8], from: u64, end: u64) -> u64 {
 }
 
 /// Builds the active bare-value swallow state for an unquoted secret value that ran to a mid-line flush boundary.
-priv fn start_swallow_bare(s: [u8], from: u64, tie: Tie, colon: bool, enclosing: u8, open: Quotes, mut pending: std.bytes.Bytes) -> SwallowBare {
+priv fn start_swallow_bare(s: [u8], from: u64, tie: Tie, colon: bool, enclosing: u8, open: Quotes, mut blanks: Vec<BlankRun>, mut pending: std.bytes.Bytes) -> SwallowBare {
+    blanks.clear()
     pending.clear()
     if tie is .Whole && (colon || open.active != 0 || enclosing != 0) {
         return sw_drop_eol(s, from, open)
@@ -942,12 +1073,13 @@ priv fn start_swallow_bare(s: [u8], from: u64, tie: Tie, colon: bool, enclosing:
     while i < s.len() {
         let b = s[i]
         let (exited, consumed, _) = if sw.pend != .None {
-            step_bare_pending(mut sw, mut pending, b)
+            step_bare_pending(mut sw, mut blanks, mut pending, b)
         } else {
-            step_bare_normal(mut sw, mut pending, b)
+            step_bare_normal(mut sw, mut blanks, mut pending, b)
         }
         if exited {
             // `bare_end` already checked `s[from..s.len()]` with `flushing_mid = true`, so fail closed if ever reached.
+            blanks.clear()
             pending.clear()
             return sw_drop_eol(s, from, open)
         }
@@ -970,12 +1102,11 @@ priv fn finish_bare_at_eol(mut r: Redactor, ended: bool, mut out: std.bytes.Byte
             let is_whole = sw.mode == .WholeShell
             let allow_shell = is_whole || (!sw.colon && sw.open_quote == 0 && sw.enclosing == 0 && sw.local_parens == 0 && sw.local_braces == 0 && sw.slashes % 2 == 0)
             let allow_eq = !sw_is_auth_scheme(sw)
-            let allow_colon = !is_whole && sw.colon && sw.pend_has_sep
-            let tok_start = if sw.pend_blank_end > 0 { sw.pend_blank_end } else { r.bare_pending.len() }
-            let dec = classify_after_blank(r.bare_pending.view_range(tok_start, r.bare_pending.len()), allow_shell, allow_eq, allow_colon, is_whole, true)
+            let allow_colon = !is_whole && sw.colon && sw.pend_sep != 0
+            let dec = classify_after_blank(r.bare_pending, allow_shell, allow_eq, allow_colon, is_whole, true)
             if dec == .MatchShell {
                 matched = true
-                emit_from = if sw.pend_has_sep { 1 } else { 0 }
+                emit_from = if sw.pend_sep != 0 { 1 } else { 0 }
             } else if dec == .MatchPair {
                 matched = true
             }
@@ -983,7 +1114,7 @@ priv fn finish_bare_at_eol(mut r: Redactor, ended: bool, mut out: std.bytes.Byte
         .None | .Comma => {},
     }
     if matched {
-        exit_bare(mut r, sw, emit_from)
+        exit_bare(mut r, sw, emit_from, mut out)
         let line = std.mem.take(mut r.line)
         one_line(mut r, line, ended, false, mut out)
     } else {
@@ -1001,26 +1132,30 @@ priv fn flush_mid_line(mut r: Redactor, mut out: std.bytes.Bytes) {
     let last_alnum = cut > 0 && std.text.is_ascii_alnum(prefix[cut - 1])
     let has_text = r.mid_has_text || lead(prefix) < cut
     r.mid_bare = .None
+    r.bare_blanks.clear()
     r.bare_pending.clear()
     one_line(mut r, prefix, false, true, mut out)
     r.mid_line = true
     r.mid_has_text = has_text
     r.mid_alnum = last_alnum
+    r.mid_before_blanks = 0
     if r.block is .Some(_) {
         r.mid_bare = .None
+        r.bare_blanks.clear()
         r.bare_pending.clear()
         r.mid_in_block = true
         return
     }
     if r.mid_swallow is .Some(_) {
         r.mid_bare = .None
+        r.bare_blanks.clear()
         r.bare_pending.clear()
         let pos = swallow_quoted(mut r, buf, cut, buf.len(), mut out)
         if pos < buf.len() { r.line.push_bytes(buf.view_range(pos, buf.len())) }
         return
     }
     if r.mid_bare is .Some(_) {
-        let pos = swallow_bare(mut r, buf, cut, buf.len())
+        let pos = swallow_bare(mut r, buf, cut, buf.len(), mut out)
         if pos < buf.len() { r.line.push_bytes(buf.view_range(pos, buf.len())) }
         return
     }
@@ -1054,7 +1189,7 @@ pub fn Redactor.feed(mut r: Redactor, chunk: [u8], mut out: std.bytes.Bytes) {
                         continue
                     }
                     if r.mid_bare is .Some(_) {
-                        pos = swallow_bare(mut r, chunk, pos, end)
+                        pos = swallow_bare(mut r, chunk, pos, end, mut out)
                         continue
                     }
                     let space = if r.line.len() < r.max_line { r.max_line - r.line.len() } else { 0 }
@@ -1547,12 +1682,12 @@ priv fn hide_tokens(mut r: Redactor, s: [u8], prev_alnum: bool, flushing_mid: bo
             out.push_bytes(s[from..hit.at])
             out.push_str(MARK)
             if flushing_mid && hit.to == s.len() {
-                r.mid_bare = .Some(sw_token(hit.mode, s[s.len() - 1], false, mut r.bare_pending))
+                r.mid_bare = .Some(sw_token(hit.mode, s[s.len() - 1], false, mut r.bare_blanks, mut r.bare_pending))
                 from = s.len()
                 break
             }
             if flushing_mid && hit.mode == .TokenShape && hit.to + 1 == s.len() && s[hit.to] == '.' {
-                r.mid_bare = .Some(sw_token(.TokenShape, s[hit.to - 1], true, mut r.bare_pending))
+                r.mid_bare = .Some(sw_token(.TokenShape, s[hit.to - 1], true, mut r.bare_blanks, mut r.bare_pending))
                 from = s.len()
                 break
             }
@@ -1936,7 +2071,7 @@ priv fn is_pascal_type(v: [u8]) -> bool {
 
 /// Whether `s[from..]` after `:` is a type annotation (`str`, `[u8]`, `Option<String>`, `str | None`,
 /// `(authorization: ImageAuthorization)`), returning its end.
-priv fn type_end(s: [u8], from: u64, start: u64, tie: Tie) -> Option<u64> {
+priv fn type_end(s: [u8], from: u64, start: u64, tie: Tie, before_blanks: u8) -> Option<u64> {
     let i = from
     if i < s.len() && s[i] == '&' {
         i += 1
@@ -1974,8 +2109,9 @@ priv fn type_end(s: [u8], from: u64, start: u64, tie: Tie) -> Option<u64> {
             if !matched && !(tie is .Whole) && is_pascal_type(word) {
                 let before_key = start
                 while before_key > 0 && is_blank(s[before_key - 1]) { before_key -= 1 }
+                let prev_ch: u8 = if before_key > 0 { s[before_key - 1] } else { before_blanks }
                 let after = skip_blanks(s, w)
-                let in_sig = before_key > 0 && (s[before_key - 1] == '(' || s[before_key - 1] == ',' || s[before_key - 1] == '{')
+                let in_sig = prev_ch == '(' || prev_ch == ',' || prev_ch == '{'
                 let end_sig = after < s.len() && (s[after] == ')' || s[after] == ',' || s[after] == ';' || s[after] == '|' || s[after] == '?')
                 if in_sig && end_sig { matched = true }
             }
@@ -2636,7 +2772,7 @@ priv fn hide_value(mut r: Redactor, s: [u8], column: u64, from: u64, start: u64,
     if !(b.tie is .Json) && open.closes(s, v) { return v }
     let open_tok_mark = flushing_mid && r.mid_bare is .Some(_) && has_at(s, v, MARK) && v + MARK.len() == s.len()
     if !open_tok_mark && harmless_end(s, v, b.tie, b.colon) is .Some(end) { out.push_bytes(s[v..end]); return end }
-    if b.colon && !(b.tie is .Json) && type_end(s, v, start, b.tie) is .Some(end) {
+    if b.colon && !(b.tie is .Json) && type_end(s, v, start, b.tie, r.mid_before_blanks) is .Some(end) {
         let eq = skip_blanks(s, end)
         if eq < s.len() && s[eq] == '=' && !(eq + 1 < s.len() && (s[eq + 1] == '=' || s[eq + 1] == '>')) {
             let rhs = skip_blanks(s, eq + 1)
@@ -2700,7 +2836,7 @@ priv fn hide_value(mut r: Redactor, s: [u8], column: u64, from: u64, start: u64,
         let stuck_tie = if b.tie is .Whole { Tie.Whole } else { Tie.Inside }
         let end = bare_end(s, close.to, stuck_tie, b.colon, 0, open, flushing_mid)
         if flushing_mid && end == s.len() {
-            r.mid_bare = .Some(start_swallow_bare(s, close.to, stuck_tie, b.colon, 0, open, mut r.bare_pending))
+            r.mid_bare = .Some(start_swallow_bare(s, close.to, stuck_tie, b.colon, 0, open, mut r.bare_blanks, mut r.bare_pending))
         }
         return end
     }
@@ -2716,16 +2852,24 @@ priv fn hide_value(mut r: Redactor, s: [u8], column: u64, from: u64, start: u64,
         out.push_str(MARK)
         if flushing_mid && end == s.len() {
             if class is .Header {
-                r.mid_bare = .Some(if around != 0 { start_swallow_bare(s, v, .Json, false, around, open, mut r.bare_pending) } else { sw_drop_eol(s, v, open) })
+                if around != 0 {
+                    r.mid_bare = .Some(start_swallow_bare(s, v, .Json, false, around, open, mut r.bare_blanks, mut r.bare_pending))
+                } else {
+                    r.bare_blanks.clear()
+                    r.bare_pending.clear()
+                    r.mid_bare = .Some(sw_drop_eol(s, v, open))
+                }
             } else if b.colon && s[v] == '[' {
+                r.bare_blanks.clear()
+                r.bare_pending.clear()
                 r.mid_bare = .Some(sw_list(s, v, open))
             } else if open_tok_mark {
-                let sw = start_swallow_bare(s, s.len(), b.tie, b.colon, around, open, mut r.bare_pending)
+                let sw = start_swallow_bare(s, s.len(), b.tie, b.colon, around, open, mut r.bare_blanks, mut r.bare_pending)
                 sw.auth_len = 10
                 sw.has_prev = true
                 r.mid_bare = .Some(move sw)
             } else {
-                r.mid_bare = .Some(start_swallow_bare(s, v, b.tie, b.colon, around, open, mut r.bare_pending))
+                r.mid_bare = .Some(start_swallow_bare(s, v, b.tie, b.colon, around, open, mut r.bare_blanks, mut r.bare_pending))
             }
         }
     }
@@ -2796,6 +2940,7 @@ priv fn hide_values(mut r: Redactor, s: [u8], flushing_mid: bool, mut out: std.b
     if flushing_mid {
         if r.mid_swallow is .Some(sw) {
             r.mid_bare = .None
+            r.bare_blanks.clear()
             r.bare_pending.clear()
             r.mid_quote = sw.resume_quote
             r.mid_slashes = 0
@@ -2803,6 +2948,7 @@ priv fn hide_values(mut r: Redactor, s: [u8], flushing_mid: bool, mut out: std.b
             r.mid_braces = sw.resume_braces
         } else if r.pem || r.quote is .Some(_) || r.block is .Some(_) {
             r.mid_bare = .None
+            r.bare_blanks.clear()
             r.bare_pending.clear()
             r.mid_quote = 0
             r.mid_slashes = 0
