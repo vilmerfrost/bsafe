@@ -507,6 +507,115 @@ test "redact: hostile lines take time in proportion to their length" {
         assert bsafe.redact.redact(text).len() > 0
         assert bsafe.redact.redact("password: [$text").contains(bsafe.redact.MARK)
     }
+    let nested = std.text.concat(std.text.repeat("token = f(", 4_000), std.text.repeat(")", 4_000))
+    assert bsafe.redact.redact(nested).len() > 0
+}
+
+test "redact: benign fetch, config, enum and placeholder values stay intact" {
+    for val in ["same-origin", "include", "omit", "use-credentials", "anonymous", "default", "none", "auto", "true", "false", "null", "undefined",
+                "required", "optional", "disabled", "enabled", "env", "stdin", "file", "bearer", "basic", "oauth2", "unset", "missing", "expired",
+                "invalid", "placeholder", "changeme", "<your-key>", "<your-api-key>", "<token>", "YOUR_API_KEY", "YOUR_SECRET_TOKEN"] {
+        same("fetch('/api', { credentials: '$val' });")
+        same("{\"credentials\": \"$val\", \"ok\": true}")
+        same("credentials: $val")
+        same("auth: '$val'")
+        same("token: \"$val\"")
+    }
+    same("API_KEY=$$API_KEY")
+    same("export DB_PASSWORD=$$DB_PASSWORD")
+    same("API_KEY=<your-api-key>")
+    same("TOKEN=YOUR_API_KEY")
+}
+
+test "redact: benign source code, type annotations and diagnostic logs stay intact" {
+    for line in [
+        "const token = lexer.next();",
+        "let secret = env.get(\"SECRET\");",
+        "api_key = os.environ.get(\"TOKEN\")",
+        "api_key = process.env.API_KEY",
+        "let token = std.sys.Env.var(\"API_KEY\")?",
+        "token = get_token()",
+        "let token = self.token;",
+        "const password = cfg.password;",
+        "auth = req.headers.get(\"Authorization\")",
+        "let api_key = next_key;",
+        "self.api_key = api_key",
+        "let sign_key = raw_key[0..16]",
+        "api_key = row[\"id\"]",
+        "token = args[1]",
+        "let secret = a + b;",
+        "if token == prev_token:",
+        "if password != expected_password:",
+        "typeof item.token !== 'string' && typeof value.token === 'string'",
+        "token: String",
+        "password: str",
+        "secret: Option<String>",
+        "fn f(raw_key: [u8], token_b64: [u8], api_key: str | None)",
+        "export async function run(start: (authorization: ImageAuthorization) => Promise<void>)",
+        "export const authSessionKey: InjectionKey<AuthSession> = Symbol('auth');",
+        "let hoverToken = 0;",
+        "const token = ++hoverToken;",
+        "passwordVisible = !passwordVisible",
+        "const label = visible ? 'Hide passwords' : 'Show passwords';",
+        "const state = passed === true ? 'pass' : 'unchecked';",
+        "price, authorization => send({ ...decision, ...authorization }));",
+        "config.global.provide = { ...config.global.provide, [authSessionKey]: session };",
+        "return { token: next_token };",
+        "let credentials = { user: \"alice\", role: \"admin\" };",
+        "let tokens = [];",
+        "logger.info(\"token refreshed successfully\")",
+        "password mismatch",
+        "token expired",
+        "invalid token: expected identifier",
+        "missing password: user did not provide one",
+        "ValueError: InvalidToken: Fernet verification failed",
+        "console.log('PASS: development authentication mock absent from production assets.');",
+        "/// Whether text holds a token, a key, a bearer or a password in a URL.",
+        "let msg = \"serving at http://127.0.0.1:$${actual_port}/\\n\"",
+        "allow_secret_globs = [\"keys/app.key\"]",
+        ".login-password__toggle:hover:not(:disabled) { color: red; }",
+    ] {
+        same(line)
+    }
+}
+
+test "redact: real secrets in code, config and formatting preservation remain 100 percent redacted" {
+    expect("const token = \"my-super-secret-value\";", "const token = \"[REDACTED]\";")
+    expect("let password = \"hunter2\";", "let password = \"[REDACTED]\";")
+    expect("self.api_key = \"s3cr3t_val\"", "self.api_key = \"[REDACTED]\"")
+    expect("if password == \"hunter2\":", "if password == \"[REDACTED]\":")
+    expect("'password' => 'hunter2'", "'password' => '[REDACTED]'")
+    expect("password = \"abc\" + \"def\";", "password = \"[REDACTED]\";")
+    expect("f(password=\"abc\" + \"def\", user=\"bob\")", "f(password=\"[REDACTED]\", user=\"bob\")")
+    expect("foo(password=s3cr3t, user=bob)", "foo(password=[REDACTED], user=bob)")
+    expect("{\"token\": abc123, \"user\": \"bob\"}", "{\"token\": [REDACTED], \"user\": \"bob\"}")
+    expect("let cfg = { user: \"alice\", password: \"hunter2\" };", "let cfg = { user: \"alice\", password: \"[REDACTED]\" };")
+    expect("token = wrap(password=\"hunter2\")", "token = wrap(password=\"[REDACTED]\")")
+    expect("  password: MyRealPassword", "  password: [REDACTED]")
+    expect("TOKEN=abc.def", "TOKEN=[REDACTED]")
+    expect("PASSWORD=$$s3cr3t", "PASSWORD=[REDACTED]")
+    expect("PASSWORD=$$2b$$12$$abcdefghijklmnopqrstuv", "PASSWORD=[REDACTED]")
+    expect("api_key = \"your_secret_1234\"", "api_key = \"[REDACTED]\"")
+    expect("api_key = \"<s3cr3t!>\"", "api_key = \"[REDACTED]\"")
+    expect("Authorization: Bearer aB3dE5gH7jK9mN1pQ3sT", "Authorization: [REDACTED]")
+    expect("const jwt = \"a\" + \"b\".repeat(10) + \".\" + \"c\".repeat(6);", "const jwt = \"[REDACTED]\";")
+}
+
+test "redact: strict idempotency regressions from real corpus" {
+    // URL concatenation and JSON neighbors with `@` later on the line.
+    expect("url = \"https://me:p\" + \"@w9@example.invalid/x\"", "url = \"https://me:[REDACTED]\" + \"@w9@example.invalid/x\"")
+    expect("postgres://user:my pass@w9@host/db", "postgres://user:[REDACTED]@host/db")
+    expect("{\"url\":\"https://me:cut-off\",\"email\":\"a@b.c\"}", "{\"url\":\"https://me:[REDACTED]\",\"email\":\"a@b.c\"}")
+    // Dict entries with tuple values and adjacent quoted strings.
+    same("\"read-secret-deny\": (self.ev(\"Read\", {\"file_path\": b.secret}), None, (\"deny\", \"secret-read-block: \")),")
+    expect(
+        "\"short bearer\": (\"Authorization: \" + \"Bearer abc123\", \"abc123\", STDOUT), \"short basic\": (\"Authorization: \" + \"Basic dTpw\", \"dTpw\", STDOUT),",
+        "\"short bearer\": (\"Authorization: \" + \"Bearer [REDACTED]\", \"abc123\", STDOUT), \"short basic\": (\"Authorization: \" + \"Basic dTpw\", \"dTpw\", STDOUT),",
+    )
+    // Cross-quote parity and backtick headers.
+    expect("password=\"don't\" say('token:')", "password=\"[REDACTED]\" say('token:')")
+    same("All endpoints need `Authorization: Bearer` with scope `app:read`.")
+    same("All endpoints need `Authorization: [REDACTED]` with scope `app:read`.")
 }
 
 /// Printable ASCII from the tape,the awkward characters more often, with `Q7` at both ends to look for.

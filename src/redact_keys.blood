@@ -25,13 +25,21 @@ const PASS_OWNERS: [str; 28] = [
 ]
 const TOKENS_OWNERS: [str; 7] = ["auth", "access", "api", "refresh", "bearer", "session", "secret"]
 /// Last words that make a name harmless: it tells about a secret and does not hold one.
-const HARMLESS_ENDS: [str; 73] = [
+const HARMLESS_ENDS: [str; 114] = [
     "count", "counts", "counter", "length", "len", "size", "min", "max", "limit", "limits", "name", "names", "id", "ids",
     "type", "types", "kind", "url", "uri", "endpoint", "path", "file", "dir", "expiry", "expires", "expiration", "ttl",
     "at", "age", "policy", "field", "fields", "label", "hint", "enabled", "disabled", "required", "reset", "usage",
     "used", "budget", "index", "idx", "pos", "position", "offset", "start", "end", "version", "algorithm", "alg",
     "rotation", "status", "scope", "scopes", "placeholder", "regex", "pattern", "format", "class", "column", "table",
     "error", "errors", "manager", "provider", "arn", "rate", "cost", "price", "total", "stats", "strength",
+    "glob", "globs", "rule", "rules", "flag", "flags", "mode", "modes", "timeout", "interval", "delay", "retries",
+    "attempts", "threshold", "strategy", "handler", "middleware", "validator", "parser", "lexer", "scanner", "detector",
+    "matcher", "filter", "schema", "query", "message", "messages", "reason", "reasons", "title", "summary", "description",
+    "state", "level", "levels", "metric", "metrics", "visible", "visibility", "toggle",
+]
+/// First words of error/diagnostic names (`InvalidToken`, `MissingSecret`), not secret holders.
+const DIAG_STARTS: [str; 9] = [
+    "invalid", "missing", "unknown", "unexpected", "expired", "malformed", "bad", "wrong", "empty",
 ]
 
 priv fn one_of(word: str, list: [str]) -> bool {
@@ -78,6 +86,7 @@ priv fn classify_words(all: Vec<str>) -> KeyClass {
     let before: str = if n > 1 { all[n - 2].clone() } else { "" }
     if last == "authorization" { return .Header }
     if last == "cookie" && (n == 1 || (n == 2 && before == "set")) { return .Header }
+    if n > 1 && one_of(all[0], DIAG_STARTS) { return .Plain }
     // `VAULT_SECRET_ID` is the secret half of a login.
     if last == "id" && before == "secret" { return .Secret }
     if one_of(last, HARMLESS_ENDS) { return .Plain }
