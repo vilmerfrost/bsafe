@@ -387,6 +387,84 @@ test "extract: JS/TS regex-vs-division across block/expr braces, control parens,
     // Template literal interpolation starts an expression.
     expect("z.js", "const s = `$${/\"/.test(\"ok\")}`; f()\n", ["Const s 1-1", "Method - > test 1", "Direct - > f 1"])
     expect("aa.js", "const s = `$${ {} / foo() / 2 }`\n", ["Const s 1-1", "Direct - > foo 1"])
+
+    // Malformed template-interpolation delimiters never underflow `js_open` or panic.
+    for crash in ["(`$${)[}`)", "[`$${](}`]", "(`$${[`$${)]}`]}`)", "(`$${({)}`)", "[`$${(}[}`]"] {
+        for path in ["crash.js", "crash.ts"] {
+            let _ = facts(path, crash)?
+        }
+    }
+
+    // Statement labels vs object/ternary/type colons.
+    std.test.assert_eq("ab.js", shown(facts("ab.js", "x: {} /foo()/\n")?), "")
+    expect("ac.js", "label: {} /\"/; f()\n", ["Direct - > f 1"])
+    expect("ad.js", "function g() { label: {} /\"/; f() }\n", ["Fn g 1-1", "Direct g > f 1"])
+    expect("ae.js", "switch (v) { case 1: {} /\"/; f(); default: {} /\"/; g() }\n", ["Direct - > f 1", "Direct - > g 1"])
+    expect("af.js", "const o = { a: {} / foo() / 2 }\n", ["Const o 1-1", "Direct - > foo 1"])
+    expect("ag.js", "const y = ok ? 1 : {} / foo() / 2\n", ["Const y 1-1", "Direct - > foo 1"])
+    expect("ah.ts", "const f = function(): { a: number } {}\n/ foo() / 2\n", ["Fn f 1-1", "Direct - > foo 2"])
+
+    // Binary `<` allows a following regex; JSX closing tags still do not swallow later calls.
+    std.test.assert_eq("ai.js", shown(facts("ai.js", "x < /foo()/\n")?), "")
+    std.test.assert_eq("aj.ts", shown(facts("aj.ts", "x < /foo()/\n")?), "")
+    expect("ak.tsx", "const v = <div>{f()}</div><span>{g()}</span>\n", ["Const v 1-1", "Direct - > f 1", "Direct - > g 1"])
+
+    // Contextual `of`: identifier outside `for (... of ...)`, keyword inside `for (... of ...)`.
+    expect("al.js", "let of; of / f() / 2\n", ["Direct - > f 1"])
+    expect("am.ts", "let of; of / f() / 2\n", ["Direct - > f 1"])
+    std.test.assert_eq("an.js", shown(facts("an.js", "for (const x of /foo()/g) {}\n")?), "")
+    expect("ao.js", "for (const x of {} / f() / 2) {}\n", ["Direct - > f 1"])
+    expect("ap.js", "for (let of = 1; of / f() / 2; of++) {}\n", ["Direct - > f 1"])
+
+    // TypeScript postfix non-null assertion `!` divides; prefix `!` allows regex.
+    expect("aq.ts", "a! / f() / 2\n", ["Direct - > f 1"])
+    expect("ar.tsx", "a! / f() / 2\n", ["Direct - > f 1"])
+    expect("as.ts", "a!! / f() / 2\n", ["Direct - > f 1"])
+    expect("at.ts", "foo()! / f() / 2\n", ["Direct - > foo 1", "Direct - > f 1"])
+    expect("au.ts", "! /foo/.test(x)\n", ["Method - > test 1"])
+    expect("av.ts", "a\n! /foo/.test(x)\n", ["Method - > test 2"])
+    std.test.assert_eq("aw.ts", shown(facts("aw.ts", "x != /foo()/\n")?), "")
+}
+
+test "extract: 5000 malformed JS/TS template-delimiter fuzz inputs never panic or hang" {
+    let start = std.perf.now_ns()
+    let raw_bytes: [u8] = "`$${}()[]/\"'\\\na+!:<"
+    let pieces = ["`", "$${", "$", "{", "}", "(", ")", "[", "]", "/", "\"", "'", "\\", "\n", "a", "of", "+", "!", ":", "<", ">", "?", ";"]
+    let s: u64 = 0x9e3779b97f4a7c15
+    for case_idx in 0..5000u64 {
+        let buf = std.bytes.Bytes.with_capacity(96)
+        s ^= s << 13
+        s ^= s >> 7
+        s ^= s << 17
+        let count = 4 + (s % 48)
+        if case_idx < 2500 {
+            for _ in 0..count {
+                s ^= s << 13
+                s ^= s >> 7
+                s ^= s << 17
+                buf.push_byte(raw_bytes[s % raw_bytes.len()])
+            }
+        } else {
+            for _ in 0..count {
+                s ^= s << 13
+                s ^= s >> 7
+                s ^= s << 17
+                buf.push_str(pieces[s % pieces.len()])
+            }
+        }
+        let text = buf.to_str() ?? ""
+        for path in ["fuzz.js", "fuzz.ts"] {
+            let _ = facts(path, text)?
+        }
+        let code = lex(text, .Js, 1)
+        let past: u64 = 0
+        for i in 0..code.toks.len() {
+            let tok = code.toks[i]
+            assert tok.at >= past && tok.end > tok.at && tok.end <= text.len()
+            past = tok.end
+        }
+    }
+    assert std.perf.now_ns() - start < 15_000_000_000
 }
 
 test "extract: any order of pieces ends, and every step goes forward" (seed: u64, mut t: std.Tape) {
