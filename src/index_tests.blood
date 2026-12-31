@@ -404,17 +404,31 @@ test "extract: JS/TS regex-vs-division across block/expr braces, control parens,
     expect("ag.js", "const y = ok ? 1 : {} / foo() / 2\n", ["Const y 1-1", "Direct - > foo 1"])
     expect("ah.ts", "const f = function(): { a: number } {}\n/ foo() / 2\n", ["Fn f 1-1", "Direct - > foo 2"])
 
-    // Binary `<` allows a following regex; JSX closing tags still do not swallow later calls.
+    // Binary `<` allows a following regex; JSX closing tags (including non-ASCII tags and child text) still do not swallow later calls.
     std.test.assert_eq("ai.js", shown(facts("ai.js", "x < /foo()/\n")?), "")
     std.test.assert_eq("aj.ts", shown(facts("aj.ts", "x < /foo()/\n")?), "")
+    std.test.assert_eq("aj2.js", shown(facts("aj2.js", "x</>f()/\n")?), "")
+    std.test.assert_eq("aj3.ts", shown(facts("aj3.ts", "x</>f()/\n")?), "")
+    std.test.assert_eq("aj4.js", shown(facts("aj4.js", "a < b > x</>f()/\n")?), "")
+    std.test.assert_eq("aj5.js", shown(facts("aj5.js", "a<</foo>f()/\n")?), "")
+    std.test.assert_eq("aj6.tsx", shown(facts("aj6.tsx", "const v = <div>{x</>f()/}</div>\n")?), "Const v 1-1")
     expect("ak.tsx", "const v = <div>{f()}</div><span>{g()}</span>\n", ["Const v 1-1", "Direct - > f 1", "Direct - > g 1"])
+    expect("ak2.tsx", "<><Å></Å>{f()}</>\n", ["Direct - > f 1"])
+    expect("ak3.tsx", "const v = <div>hello</div><span>{g()}</span>\n", ["Const v 1-1", "Direct - > g 1"])
+    expect("ak4.tsx", "const v = <>hello</><>{g()}</>\n", ["Const v 1-1", "Direct - > g 1"])
 
-    // Contextual `of`: identifier outside `for (... of ...)`, keyword inside `for (... of ...)`.
+    // Contextual `of`: identifier outside `for (... of ...)` and after the single `of`/`in`/`;` inside `for (...)`.
     expect("al.js", "let of; of / f() / 2\n", ["Direct - > f 1"])
     expect("am.ts", "let of; of / f() / 2\n", ["Direct - > f 1"])
     std.test.assert_eq("an.js", shown(facts("an.js", "for (const x of /foo()/g) {}\n")?), "")
     expect("ao.js", "for (const x of {} / f() / 2) {}\n", ["Direct - > f 1"])
     expect("ap.js", "for (let of = 1; of / f() / 2; of++) {}\n", ["Direct - > f 1"])
+    expect("ap2.js", "for(x of of/f()/2);\n", ["Direct - > f 1"])
+    expect("ap3.ts", "for(x of of/f()/2);\n", ["Direct - > f 1"])
+    expect("ap4.js", "for (const x of y) /\"/.test(x); f()\n", ["Method - > test 1", "Direct - > f 1"])
+    expect("ap5.js", "for (const x of of) /\"/.test(x); f()\n", ["Method - > test 1", "Direct - > f 1"])
+    expect("ap6.js", "for (x in of / f() / 2);\n", ["Direct - > f 1"])
+    expect("ap7.js", "for (const of of of / f() / 2);\n", ["Direct - > f 1"])
 
     // TypeScript postfix non-null assertion `!` divides; prefix `!` allows regex.
     expect("aq.ts", "a! / f() / 2\n", ["Direct - > f 1"])
