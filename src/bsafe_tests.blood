@@ -751,8 +751,8 @@ test "redact: diagnostic expected/unexpected token and Q1 delimiter preservation
     expect("user=bob password=hunter2 token=s3cr3t host=db", "user=bob password=[REDACTED] token=[REDACTED] host=db")
 }
 
-fn stream_chunked(data: [u8], chunk_size: u64) -> Vec<u8> {
-    let r = bsafe.redact.Redactor.new()
+fn stream_chunked_limit(data: [u8], max_line: u64, chunk_size: u64) -> Vec<u8> {
+    let r = bsafe.redact.Redactor.with_max_line(max_line)
     let out = std.bytes.Bytes.with_capacity(data.len())
     let i: u64 = 0
     while i < data.len() {
@@ -764,13 +764,24 @@ fn stream_chunked(data: [u8], chunk_size: u64) -> Vec<u8> {
     out.into_vec()
 }
 
+fn stream_chunked(data: [u8], chunk_size: u64) -> Vec<u8> {
+    stream_chunked_limit(data, bsafe.redact.MAX_LINE, chunk_size)
+}
+
+fn push_repeat(mut buf: std.bytes.Bytes, ch: u8, count: u64) {
+    let unit = std.bytes.Bytes.with_capacity(4096)
+    let u: u64 = 0
+    while u < 4096 { unit.push_byte(ch); u += 1 }
+    let left = count
+    while left >= 4096 { buf.push_bytes(unit); left -= 4096 }
+    if left > 0 { buf.push_bytes(unit.view_range(0, left)) }
+}
+
 test "redact: strict streaming parity on over-8MiB lines and secrets straddling the boundary" {
     // 1. Synthetic 8,388,609-byte single line of ASCII 'a' (MAX_LINE + 1): 64B & 4096B chunks == one-shot.
     let n: u64 = bsafe.redact.MAX_LINE + 1
     let plain = std.bytes.Bytes.with_capacity(n)
-    let block = std.text.repeat("a", 4096)
-    while plain.len() + 4096 <= n { plain.push_str(block) }
-    while plain.len() < n { plain.push_byte('a') }
+    push_repeat(mut plain, 'a', n)
     let plain_vec = plain.into_vec()
     let one_plain = bsafe.redact.redact_bytes(plain_vec)
     assert one_plain.len() == n
@@ -779,8 +790,7 @@ test "redact: strict streaming parity on over-8MiB lines and secrets straddling 
 
     // 2. Real >8 MiB line with a secret key-value and a token straddling the 8 MiB flush boundary.
     let near = std.bytes.Bytes.with_capacity(bsafe.redact.MAX_LINE + 256)
-    while near.len() + 4096 <= bsafe.redact.MAX_LINE - 16 { near.push_str(block) }
-    while near.len() < bsafe.redact.MAX_LINE - 10 { near.push_byte('a') }
+    push_repeat(mut near, 'a', bsafe.redact.MAX_LINE - 10)
     let tok_tail = "aB3dE5gH7jK9mN1pQ3sT"
     near.push_str(" password=hunter2 host=db ghp_$tok_tail tail")
     let near_vec = near.into_vec()
@@ -794,7 +804,7 @@ test "redact: strict streaming parity on over-8MiB lines and secrets straddling 
     // 3. >8 MiB minified JSON line carrying open-quote state across the flush boundary.
     let json = std.bytes.Bytes.with_capacity(bsafe.redact.MAX_LINE + 128)
     json.push_str("{\"blob\":\"")
-    while json.len() + 4096 <= bsafe.redact.MAX_LINE + 8 { json.push_str(block) }
+    push_repeat(mut json, 'a', bsafe.redact.MAX_LINE)
     json.push_str("\",\"password\":\"hunter2\",\"next\":1}")
     let json_vec = json.into_vec()
     let one_json = bsafe.redact.redact_bytes(json_vec)
@@ -806,12 +816,122 @@ test "redact: strict streaming parity on over-8MiB lines and secrets straddling 
     // 4. Whole-line >8 MiB secret value must never leak tail bytes across flush boundaries.
     let big_secret = std.bytes.Bytes.with_capacity(bsafe.redact.MAX_LINE + 64)
     big_secret.push_str("DB_PASSWORD=")
-    while big_secret.len() + 4096 <= bsafe.redact.MAX_LINE + 16 { big_secret.push_str(block) }
+    push_repeat(mut big_secret, 'a', bsafe.redact.MAX_LINE + 16)
     big_secret.push_str("\nHOST=db\n")
     let big_vec = big_secret.into_vec()
     let one_big = bsafe.redact.redact_bytes(big_vec)
     assert std.text.from_utf8_lossy(one_big) == "DB_PASSWORD=[REDACTED]\nHOST=db\n"
     assert stream_chunked(big_vec, 4096) == one_big
+}
+
+test "redact: quoted secret values across 8MiB and 64KiB streaming boundaries preserve quotes and newlines" {
+    // Repro 1 (8 MiB): DB_PW=" + 8,388,608 'v' + "\nHOST=db\n
+    let r1 = std.bytes.Bytes.with_capacity(bsafe.redact.MAX_LINE + 32)
+    r1.push_str("DB_PW=\"")
+    push_repeat(mut r1, 'v', 8_388_608)
+    r1.push_str("\"\nHOST=db\n")
+    let r1_vec = r1.into_vec()
+    let one_r1 = bsafe.redact.redact_bytes(r1_vec)
+    assert std.text.from_utf8_lossy(one_r1) == "DB_PW=\"[REDACTED]\"\nHOST=db\n"
+    assert stream_chunked(r1_vec, 64) == one_r1
+    assert stream_chunked(r1_vec, 4096) == one_r1
+
+    // Repro 1 (64 KiB window): DB_PW=" + 65,536 'v' + "\nHOST=db\n
+    let r1_small = std.bytes.Bytes.with_capacity(65_568)
+    r1_small.push_str("DB_PW=\"")
+    push_repeat(mut r1_small, 'v', 65_536)
+    r1_small.push_str("\"\nHOST=db\n")
+    let r1_small_vec = r1_small.into_vec()
+    let one_r1_small = bsafe.redact.redact_bytes(r1_small_vec)
+    assert std.text.from_utf8_lossy(one_r1_small) == "DB_PW=\"[REDACTED]\"\nHOST=db\n"
+    assert stream_chunked_limit(r1_small_vec, 65_536, 64) == one_r1_small
+    assert stream_chunked_limit(r1_small_vec, 65_536, 4096) == one_r1_small
+
+    // Single-quoted 65,536-byte secret value with 64 KiB window.
+    let sq = std.bytes.Bytes.with_capacity(65_568)
+    sq.push_str("DB_PW='")
+    push_repeat(mut sq, 'v', 65_536)
+    sq.push_str("'\nHOST=db\n")
+    let sq_vec = sq.into_vec()
+    let one_sq = bsafe.redact.redact_bytes(sq_vec)
+    assert std.text.from_utf8_lossy(one_sq) == "DB_PW='[REDACTED]'\nHOST=db\n"
+    assert stream_chunked_limit(sq_vec, 65_536, 64) == one_sq
+    assert stream_chunked_limit(sq_vec, 65_536, 4096) == one_sq
+
+    // Escaped quotes inside a 65 KiB+ quoted secret value: mid-prefix, straddling cut=49152, straddling 64B chunk, and even `\\"`.
+    let esc = std.bytes.Bytes.with_capacity(82_000)
+    esc.push_str("DB_PW=\"")
+    push_repeat(mut esc, 'v', 40_000)
+    esc.push_str("\\\"")
+    // Place `\` at exact byte 49,151 and `"` at 49,152 (straddling `cut = 49,152` for max_line = 65,536).
+    push_repeat(mut esc, 'v', 49_151 - esc.len())
+    esc.push_str("\\\"")
+    // Place `\` at exact byte 70,015 and `"` at 70,016 (straddling a 64-byte chunk boundary).
+    push_repeat(mut esc, 'v', 70_015 - esc.len())
+    esc.push_str("\\\"")
+    push_repeat(mut esc, 'v', 1000)
+    // Even number of backslashes before closing quote: `\\"` must close the string.
+    esc.push_str("\\\\\"\nHOST=db\n")
+    let esc_vec = esc.into_vec()
+    let one_esc = bsafe.redact.redact_bytes(esc_vec)
+    assert std.text.from_utf8_lossy(one_esc) == "DB_PW=\"[REDACTED]\"\nHOST=db\n"
+    assert stream_chunked_limit(esc_vec, 65_536, 64) == one_esc
+    assert stream_chunked_limit(esc_vec, 65_536, 4096) == one_esc
+
+    // Huge quoted secret in JSON and inside parens preserves outer delimiter state and redacts trailing secrets.
+    let js = std.bytes.Bytes.with_capacity(65_600)
+    js.push_str("{\"password\":\"")
+    push_repeat(mut js, 'v', 65_536)
+    js.push_str("\",\"next\":1}\n")
+    let js_vec = js.into_vec()
+    let one_js = bsafe.redact.redact_bytes(js_vec)
+    assert std.text.from_utf8_lossy(one_js) == "{\"password\":\"[REDACTED]\",\"next\":1}\n"
+    assert stream_chunked_limit(js_vec, 65_536, 64) == one_js
+    assert stream_chunked_limit(js_vec, 65_536, 4096) == one_js
+
+    let paren = std.bytes.Bytes.with_capacity(65_600)
+    paren.push_str("foo(pw=\"")
+    push_repeat(mut paren, 'v', 65_536)
+    paren.push_str("\", token=hunter2)\n")
+    let paren_vec = paren.into_vec()
+    let one_paren = bsafe.redact.redact_bytes(paren_vec)
+    assert std.text.from_utf8_lossy(one_paren) == "foo(pw=\"[REDACTED]\", token=[REDACTED])\n"
+    assert stream_chunked_limit(paren_vec, 65_536, 64) == one_paren
+    assert stream_chunked_limit(paren_vec, 65_536, 4096) == one_paren
+
+    // Repro 2 (8 MiB): 8,372,215 'v' + ` pw="abc,def" host=` + 16,384 'w'
+    let r2 = std.bytes.Bytes.with_capacity(bsafe.redact.MAX_LINE + 64)
+    push_repeat(mut r2, 'v', 8_372_215)
+    r2.push_str(" pw=\"abc,def\" host=")
+    push_repeat(mut r2, 'w', 16_384)
+    let r2_vec = r2.into_vec()
+    let one_r2 = bsafe.redact.redact_bytes(r2_vec)
+    let r2_mid = std.text.from_utf8_lossy(one_r2[8_372_210..8_372_250])
+    assert r2_mid.contains(" pw=\"[REDACTED]\" host=")
+    assert !r2_mid.contains("abc") && !r2_mid.contains("def")
+    assert stream_chunked(r2_vec, 64) == one_r2
+    assert stream_chunked(r2_vec, 4096) == one_r2
+
+    // Short quoted and bare secret values with commas/spaces straddling the 64 KiB cut boundary.
+    let s2 = std.bytes.Bytes.with_capacity(65_600)
+    push_repeat(mut s2, 'v', 49_143)
+    s2.push_str(" pw=\"abc, def\" host=")
+    push_repeat(mut s2, 'w', 16_384)
+    let s2_vec = s2.into_vec()
+    let one_s2 = bsafe.redact.redact_bytes(s2_vec)
+    assert std.text.from_utf8_lossy(one_s2[49_140..49_180]).contains(" pw=\"[REDACTED]\" host=")
+    assert stream_chunked_limit(s2_vec, 65_536, 64) == one_s2
+    assert stream_chunked_limit(s2_vec, 65_536, 4096) == one_s2
+
+    let b2 = std.bytes.Bytes.with_capacity(65_600)
+    push_repeat(mut b2, 'v', 49_143)
+    b2.push_str(" pw=abc,def host=")
+    push_repeat(mut b2, 'w', 16_384)
+    let b2_vec = b2.into_vec()
+    let one_b2 = bsafe.redact.redact_bytes(b2_vec)
+    assert std.text.from_utf8_lossy(one_b2[49_140..49_175]).contains(" pw=[REDACTED] host=")
+    assert stream_chunked_limit(b2_vec, 65_536, 64) == one_b2
+    assert stream_chunked_limit(b2_vec, 65_536, 4096) == one_b2
 }
 
 /// Printable ASCII from the tape,the awkward characters more often, with `Q7` at both ends to look for.

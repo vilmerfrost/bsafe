@@ -22,6 +22,22 @@ const STREAM_SEARCH: u64 = 49_152
 @derive(Copy, Eq)
 priv struct Quote { ch: u8, escapes: u64, triple: bool }
 
+/// Active mid-line swallowing state when a single quoted secret value exceeds `max_line`.
+@derive(Copy)
+priv struct SwallowQuote {
+    q: Quote,
+    slashes: u64,
+    resume_parens: u64,
+    resume_braces: u64,
+    hashes: u8,
+    triple_seen: u8,
+    hash_seen: u8,
+    resume_quote: u8,
+    plain: bool,
+    raw_quote: bool,
+    last_cr: bool,
+}
+
 /// Redacts a stream. Pass chunks to `feed` as they come, cut anywhere, then call `finish` once.
 pub struct Redactor {
     priv line: std.bytes.Bytes,
@@ -51,6 +67,8 @@ pub struct Redactor {
     priv mid_unclosed: bool,
     /// Inside an oversized line that is part of a YAML block (`r.block is .Some(_)`): drop through its `\n`.
     priv mid_in_block: bool,
+    /// Active quoted secret value that exceeded a mid-line flush boundary; swallow until its matching closing quote.
+    priv mid_swallow: Option<SwallowQuote>,
 }
 
 pub fn Redactor.new() -> Redactor { Redactor.with_max_line(MAX_LINE) }
@@ -63,6 +81,7 @@ pub fn Redactor.with_max_line(bytes: u64) -> Redactor {
         pem: false, quote: .None, block: .None, named: 0,
         mid_line: false, mid_has_text: false, mid_alnum: false,
         mid_quote: 0, mid_slashes: 0, mid_parens: 0, mid_braces: 0, mid_unclosed: false, mid_in_block: false,
+        mid_swallow: .None,
     }
 }
 
@@ -76,45 +95,220 @@ priv fn reset_mid(mut r: Redactor) {
     r.mid_braces = 0
     r.mid_unclosed = false
     r.mid_in_block = false
+    r.mid_swallow = .None
+}
+
+@derive(Copy)
+priv enum CutAssign {
+    None,
+    BareSecret,
+    PlainValue { clear_at: u64 },
+}
+
+/// Classifies an unquoted `key=val` or `key: val` assignment starting at `at` for `find_safe_cut`.
+priv fn cut_assign_kind(s: [u8], at: u64) -> CutAssign {
+    let we = at
+    while we < s.len() && is_word(s[we]) { we += 1 }
+    if we == at { return .None }
+    let bare = at
+    while bare < we && s[bare] == '-' { bare += 1 }
+    let name = s[bare..we]
+    let op = skip_blanks(s, we)
+    if op >= s.len() { return .None }
+    let is_eq = s[op] == '='
+    let is_colon = s[op] == ':' && !has_at(s, op, "://") && (op + 1 == s.len() || s[op + 1] != ':')
+    if !is_eq && !is_colon { return .None }
+    let past = if is_colon {
+        if op + 1 < s.len() && s[op + 1] == '=' { op + 2 } else { op + 1 }
+    } else {
+        let p = op + 1
+        while p < s.len() && p < op + 3 && (s[p] == '=' || s[p] == '>') { p += 1 }
+        p
+    }
+    let val = skip_blanks(s, past)
+    if classify(name) != KeyClass.Plain || same_word(name, "value") {
+        if val < s.len() && is_quote(s[val]) { return .None }
+        if val < s.len() && prefixed_quote_at(s, val) is .Some(pq) && pq.q.escapes == 0 { return .None }
+        return .BareSecret
+    }
+    .PlainValue { clear_at: val }
 }
 
 /// Picks a safe split offset in an oversized line buffer, keeping at least `STREAM_OVERLAP` bytes in the tail.
-priv fn find_safe_cut(s: [u8]) -> u64 {
+/// Never cuts inside an active quoted string or in the middle of an unquoted secret `key=value` assignment.
+priv fn find_safe_cut(s: [u8], mid_quote: u8, mid_slashes: u64, mid_parens: u64, mid_braces: u64) -> u64 {
     let max_cut = s.len() - STREAM_OVERLAP
     let min_cut = max_cut - std.num.min(max_cut, STREAM_SEARCH)
+    let q = Quotes { at: 0, active: mid_quote, slashes: mid_slashes, parens: mid_parens, braces: mid_braces }
+    q.advance(s, min_cut)
+    let json_cut: Option<u64> = .None
     let delim_cut: Option<u64> = .None
     let space_cut: Option<u64> = .None
-    let i = max_cut
-    while i > min_cut {
-        let prev = s[i - 1]
-        let escaped = i >= 2 && s[i - 2] == '\\'
-        if !escaped && prev == ',' && i >= 2 {
-            let before = s[i - 2]
-            let before_esc = i >= 3 && s[i - 3] == '\\'
-            if !before_esc && (before == '}' || before == ']' || before == '"') { return i }
+    let in_bare_secret = false
+    let secret_clear_at: u64 = 0
+    let i = min_cut
+    while i < max_cut {
+        let prev = s[i]
+        let cut = i + 1
+        let was_active = q.active
+        let was_slashes = q.slashes
+        let was_parens = q.parens
+        let was_braces = q.braces
+        if in_bare_secret && secret_clear_at > 0 && i >= secret_clear_at {
+            in_bare_secret = false
+            secret_clear_at = 0
         }
-        if delim_cut is .None && !escaped && (prev == ',' || prev == ';' || prev == '}' || prev == ']' || prev == ')') {
-            delim_cut = .Some(i)
-        }
-        if space_cut is .None && is_blank(prev) && i < s.len() && !is_blank(s[i]) {
-            let k = i - 1
-            while k > min_cut && is_blank(s[k - 1]) { k -= 1 }
-            let ok = k == 0 || (s[k - 1] != ':' && s[k - 1] != '=' && s[k - 1] != '-')
-            if ok && s[i] != '=' && s[i] != ':' {
-                let w = k
-                while w > min_cut && std.text.is_ascii_alpha(s[w - 1]) { w -= 1 }
-                if !(k > w && same_word(s[w..k], "bearer")) { space_cut = .Some(i) }
+        if was_active == 0 && was_slashes == 0 && is_word(prev) && (i == 0 || !is_word(s[i - 1])) {
+            match cut_assign_kind(s, i) {
+                CutAssign.BareSecret => { in_bare_secret = true; secret_clear_at = 0 },
+                CutAssign.PlainValue { clear_at } => { if in_bare_secret { secret_clear_at = clear_at } },
+                CutAssign.None => {},
             }
         }
-        i -= 1
+        q.advance(s, cut)
+        if in_bare_secret && was_active == 0 && q.active == 0 && was_slashes == 0 {
+            if ((prev == ')' && was_parens > 0) || (prev == '}' && was_braces > 0)) && ends_value(s, cut) {
+                in_bare_secret = false
+                secret_clear_at = 0
+            }
+        }
+        if q.active == 0 && q.slashes == 0 && !in_bare_secret {
+            let escaped = was_slashes % 2 == 1
+            if !escaped && prev == ',' && i >= 1 {
+                let before = s[i - 1]
+                let bs: u64 = 0
+                let bk = i - 1
+                while bk > 0 && s[bk - 1] == '\\' { bs += 1; bk -= 1 }
+                if bs % 2 == 0 && (before == '}' || before == ']' || (before == '"' && (cut == s.len() || s[cut] == '"' || is_blank(s[cut]) || s[cut] == '{' || s[cut] == '['))) {
+                    json_cut = .Some(cut)
+                }
+            }
+            if !escaped && (prev == ',' || prev == ';' || prev == '}' || prev == ']' || prev == ')') {
+                let closed_ok = if prev == '}' || prev == ']' || prev == ')' {
+                    let next = skip_blanks(s, cut)
+                    ends_value(s, cut) && (next == s.len() || s[next] != '+')
+                } else { true }
+                if closed_ok { delim_cut = .Some(cut) }
+            }
+            if is_blank(prev) && cut < s.len() && !is_blank(s[cut]) {
+                let k = i
+                while k > min_cut && is_blank(s[k - 1]) { k -= 1 }
+                let ok = k == 0 || (s[k - 1] != ':' && s[k - 1] != '=' && s[k - 1] != '-' && s[k - 1] != '+')
+                if ok && s[cut] != '=' && s[cut] != ':' && s[cut] != '+' {
+                    let w = k
+                    while w > 0 && k - w < 64 && is_word(s[w - 1]) { w -= 1 }
+                    if !(k > w && (s[w] == '-' || same_word(s[w..k], "bearer"))) { space_cut = .Some(cut) }
+                }
+            }
+        }
+        i += 1
     }
-    if delim_cut is .Some(c) { c } else if space_cut is .Some(c) { c } else { max_cut }
+    if json_cut is .Some(c) { c } else if delim_cut is .Some(c) { c } else if space_cut is .Some(c) { c } else { max_cut }
+}
+
+/// Builds the active swallow state for an unclosed quoted secret value that reached a mid-line flush boundary.
+priv fn start_swallow(pq: PrefixedQuote, plain: bool, s: [u8], v: u64, open: Quotes) -> SwallowQuote {
+    let after_open = open
+    after_open.advance(s, v)
+    let slashes: u64 = 0
+    let k = s.len()
+    while k > pq.inner && s[k - 1] == '\\' { slashes += 1; k -= 1 }
+    let triple_seen: u8 = 0
+    if pq.q.triple {
+        let t = s.len()
+        while t > pq.inner && s[t - 1] == pq.q.ch && triple_seen < 2 { triple_seen += 1; t -= 1 }
+    }
+    let raw_quote = false
+    let hash_seen: u8 = 0
+    let hashes = pq.hashes.to_u8()
+    if hashes > 0 {
+        let h = s.len()
+        while h > pq.inner && s[h - 1] == '#' && hash_seen < hashes { hash_seen += 1; h -= 1 }
+        if h > pq.inner && s[h - 1] == '"' { raw_quote = true } else { hash_seen = 0 }
+    }
+    let last_cr = s.len() > pq.inner && s[s.len() - 1] == '\r'
+    SwallowQuote {
+        q: pq.q, slashes, resume_parens: after_open.parens, resume_braces: after_open.braces,
+        hashes, triple_seen, hash_seen, resume_quote: after_open.active, plain, raw_quote, last_cr,
+    }
+}
+
+/// Discards interior bytes of a huge quoted secret value until its matching closing quote, emits that closing quote,
+/// clears `r.mid_swallow`, and returns the byte offset immediately after it (or `end` if still unclosed).
+priv fn swallow_quoted(mut r: Redactor, data: [u8], from: u64, end: u64, mut out: std.bytes.Bytes) -> u64 {
+    let .Some(sw) = r.mid_swallow else { return from }
+    let i = from
+    while i < end {
+        let b = data[i]
+        if sw.hashes > 0 {
+            if sw.raw_quote {
+                if b == '#' {
+                    sw.hash_seen += 1
+                    if sw.hash_seen == sw.hashes {
+                        out.push_byte('"')
+                        let h: u8 = 0
+                        while h < sw.hashes { out.push_byte('#'); h += 1 }
+                        r.mid_swallow = .None
+                        r.mid_alnum = false
+                        return i + 1
+                    }
+                } else if b == '"' {
+                    sw.hash_seen = 0
+                } else {
+                    sw.raw_quote = false
+                    sw.hash_seen = 0
+                }
+            } else if b == '"' {
+                sw.raw_quote = true
+                sw.hash_seen = 0
+            }
+        } else if sw.q.triple {
+            if b == sw.q.ch {
+                sw.triple_seen += 1
+                if sw.triple_seen == 3 {
+                    out.push_byte(sw.q.ch)
+                    out.push_byte(sw.q.ch)
+                    out.push_byte(sw.q.ch)
+                    r.mid_swallow = .None
+                    r.mid_alnum = false
+                    return i + 1
+                }
+            } else {
+                sw.triple_seen = 0
+            }
+        } else if b == '\\' {
+            sw.slashes += 1
+        } else {
+            if b == sw.q.ch {
+                if sw.q.escapes == 0 {
+                    if sw.slashes % 2 == 0 {
+                        out.push_byte(sw.q.ch)
+                        r.mid_swallow = .None
+                        r.mid_alnum = false
+                        return i + 1
+                    }
+                } else if sw.slashes <= sw.q.escapes {
+                    let k: u64 = 0
+                    while k < sw.slashes { out.push_byte('\\'); k += 1 }
+                    out.push_byte(sw.q.ch)
+                    r.mid_swallow = .None
+                    r.mid_alnum = false
+                    return i + 1
+                }
+            }
+            sw.slashes = 0
+        }
+        sw.last_cr = b == '\r'
+        i += 1
+    }
+    r.mid_swallow = .Some(sw)
+    end
 }
 
 priv fn flush_mid_line(mut r: Redactor, mut out: std.bytes.Bytes) {
     flush_held(mut r, mut out)
     let buf = std.mem.take(mut r.line)
-    let cut = find_safe_cut(buf)
+    let cut = find_safe_cut(buf, r.mid_quote, r.mid_slashes, r.mid_parens, r.mid_braces)
     let prefix = buf.view_range(0, cut)
     let last_alnum = cut > 0 && std.text.is_ascii_alnum(prefix[cut - 1])
     let has_text = r.mid_has_text || lead(prefix) < cut
@@ -130,6 +324,11 @@ priv fn flush_mid_line(mut r: Redactor, mut out: std.bytes.Bytes) {
     if r.mid_unclosed {
         r.dropping = true
         r.mid_unclosed = false
+        return
+    }
+    if r.mid_swallow is .Some(_) {
+        let pos = swallow_quoted(mut r, buf, cut, buf.len(), mut out)
+        if pos < buf.len() { r.line.push_bytes(buf.view_range(pos, buf.len())) }
         return
     }
     r.line.push_bytes(buf.view_range(cut, buf.len()))
@@ -157,6 +356,10 @@ pub fn Redactor.feed(mut r: Redactor, chunk: [u8], mut out: std.bytes.Bytes) {
             } else {
                 let pos = from
                 while pos < end && !r.dropping && !r.mid_in_block {
+                    if r.mid_swallow is .Some(_) {
+                        pos = swallow_quoted(mut r, chunk, pos, end, mut out)
+                        continue
+                    }
                     let space = r.max_line - r.line.len()
                     let take = std.num.min(space, end - pos)
                     if take > 0 {
@@ -169,6 +372,12 @@ pub fn Redactor.feed(mut r: Redactor, chunk: [u8], mut out: std.bytes.Bytes) {
         }
         if end == chunk.len() { return }
         if r.mid_in_block { reset_mid(mut r) }
+        else if r.mid_swallow is .Some(sw) {
+            if sw.last_cr { out.push_byte('\r') }
+            out.push_byte('\n')
+            if sw.plain && sw.hashes == 0 { r.quote = .Some(sw.q) }
+            reset_mid(mut r)
+        }
         else if r.dropping { out.push_byte('\n'); r.dropping = false; reset_mid(mut r) }
         else {
             let line = std.mem.take(mut r.line)
@@ -186,7 +395,7 @@ pub fn Redactor.feed(mut r: Redactor, chunk: [u8], mut out: std.bytes.Bytes) {
 /// Appends the rest and makes the redactor new again.
 pub fn Redactor.finish(mut r: Redactor, mut out: std.bytes.Bytes) {
     let line = std.mem.take(mut r.line)
-    if line.len() > 0 && !r.dropping && !r.mid_in_block {
+    if line.len() > 0 && !r.dropping && !r.mid_in_block && r.mid_swallow is .None {
         if r.mid_line { one_line(mut r, line, false, false, mut out) } else { take_line(mut r, line, false, mut out) }
     }
     flush_held(mut r, mut out)
@@ -324,7 +533,7 @@ priv fn one_line(mut r: Redactor, line: [u8], ended: bool, flushing_mid: bool, m
 }
 
 priv fn show_line(mut r: Redactor, line: [u8], ended: bool, flushing_mid: bool, mut out: std.bytes.Bytes) {
-    let end = if line.len() > 0 && line[line.len() - 1] == '\r' { line.len() - 1 } else { line.len() }
+    let end = if !flushing_mid && line.len() > 0 && line[line.len() - 1] == '\r' { line.len() - 1 } else { line.len() }
     if !r.mid_line { r.named = std.num.max(r.named, 1) - 1 }
     let a = hide_pem(mut r, line[0..end])
     let b = hide_urls(a)
@@ -1594,13 +1803,18 @@ priv fn hide_value(mut r: Redactor, s: [u8], column: u64, from: u64, start: u64,
         let plain = pq.quote_at == v
         let closed = find_prefixed_close(s, pq)
         let .Some(close) = closed else {
+            if flushing_mid {
+                out.push_bytes(s[v..pq.inner])
+                out.push_str(MARK)
+                r.mid_swallow = .Some(start_swallow(pq, plain, s, v, open))
+                return s.len()
+            }
             if plain {
                 r.quote = .Some(pq.q)
                 // Without the quote: its other half goes too, and a second pass would look for it.
                 out.push_str(MARK)
                 return s.len()
             }
-            if flushing_mid && (b.tie is .Whole || b.tie is .Inside || class is .Header) { r.mid_unclosed = true }
             out.push_str(MARK)
             return s.len()
         }
@@ -1712,7 +1926,12 @@ priv fn hide_values(mut r: Redactor, s: [u8], flushing_mid: bool, mut out: std.b
     }
     out.push_bytes(s[from..])
     if flushing_mid {
-        if r.pem || r.quote is .Some(_) || r.block is .Some(_) || r.mid_unclosed {
+        if r.mid_swallow is .Some(sw) {
+            r.mid_quote = sw.resume_quote
+            r.mid_slashes = 0
+            r.mid_parens = sw.resume_parens
+            r.mid_braces = sw.resume_braces
+        } else if r.pem || r.quote is .Some(_) || r.block is .Some(_) || r.mid_unclosed {
             r.mid_quote = 0
             r.mid_slashes = 0
             r.mid_parens = 0
