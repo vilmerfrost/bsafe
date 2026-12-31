@@ -174,9 +174,12 @@ pub fn Redactor.finish(mut r: Redactor, mut out: std.bytes.Bytes)
 
 For a stream, `feed` takes chunks cut anywhere and `finish` ends it. Output comes one line late or more, because a secret
 must be seen whole. Above its default 8 MiB limit (or any `with_max_line` of at least 64 KiB), `Redactor` flushes longer
-lines mid-line at a safe boundary with a 16 KiB tail overlap carried forward so secrets straddling the boundary stay whole
-and chunk sizes produce the same output as `redact`. Smaller explicit `with_max_line` limits fail closed and replace a line
-over the limit as a whole; `redact` has no limit.
+lines mid-line at a safe boundary with a 16 KiB tail overlap carried forward and tracks oversized quoted or unquoted secret
+values across flush boundaries in bounded memory, producing the same output as `redact` across chunk splits. To keep memory
+and per-`feed` output bursts strictly bounded, unquoted values stop looking past a contiguous whitespace gap over 32 KiB
+(32,768 spaces/tabs) or a trailing key name over 512 bytes and fail closed identically in both `redact` and `Redactor`.
+Smaller explicit `with_max_line` limits (below 64 KiB) fail closed and replace any line over the limit as a whole with
+`[REDACTED]`; `redact` has no line-length limit.
 
 - **Private keys:** PEM and PGP blocks, also without their end, without their beginning, in a diff, or in one JSON string.
 - **URLs:** the password in `scheme://user:password@host`, up to the last `@`.
@@ -184,16 +187,20 @@ over the limit as a whole; `redact` has no limit.
   and `Bearer <token>`. Slack prefixes include `xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `xoxs-`, `xoxc-`, `xoxd-`, `xoxe-`,
   `xoxe.` and `xapp-` with at least eight token characters after the prefix.
 - **Values under a secret name:** `.env`, YAML with blocks, JSON (also escaped), XML, command-line flags, query strings,
-  HTTP headers, and `name: DB_PASSWORD` followed by `value: ...`.
+  HTTP headers, and `name: DB_PASSWORD` followed by `value: ...`. Secret HTTP headers such as `Authorization`,
+  `Proxy-Authorization`, `Cookie`, and `Set-Cookie` intentionally redact the entire header value to end of line (or to the
+  closing quote when quoted, as in `curl -H "Authorization: ..."` or JSON), including the scheme — so
+  `Authorization: Bearer ...` becomes `Authorization: [REDACTED]`.
 
 Names are judged by their words, so `comment`, `author_id`, `public_key`, `token_count` and `max_tokens` stay.
 
 ### Limits
 
-When the end of a secret is not clear, the rest of the line goes. Benign code calls and expressions such as
-`let token = next()` or `const token = lexer.next();` preserve their right side, while secret literals (including wrapped
-calls such as `Some("...")`) are redacted. Still, expect too much rather than too little on ambiguous text: redacted text is
-for reading, not for parsing or writing back.
+When the end of a secret is not clear, the rest of the line goes. Lines are split on LF (`\n`): CRLF (`\r\n`) endings are
+preserved outside redacted values, whereas a bare CR (`\r` without `\n`) stays part of the current line and does not end an
+unquoted secret. Benign code calls and expressions such as `let token = next()` or `const token = lexer.next();` preserve
+their right side, while secret literals (including wrapped calls such as `Some("...")`) are redacted. Still, expect too
+much rather than too little on ambiguous text: redacted text is for reading, not for parsing or writing back.
 
 It does not find:
 

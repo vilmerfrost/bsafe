@@ -1176,17 +1176,27 @@ test "redact: oversized bare values with long whitespace runs preserve trailing 
         check_bare_stream_parity(input.into_vec(), 65_536, want.to_str()?, chunks)
     }
 
-    // 2. 100,000 spaces (> 64 KiB window) + DEBUG=1, plus 8 MiB MAX_LINE window repro (1018 and 5000 spaces).
-    let huge_sp = std.bytes.Bytes.with_capacity(165_000)
-    huge_sp.push_str("TOKEN=")
-    push_repeat(mut huge_sp, 'q', 64_506)
-    push_repeat(mut huge_sp, ' ', 100_000)
-    huge_sp.push_str("DEBUG=1")
-    let huge_want = std.bytes.Bytes.with_capacity(100_032)
-    huge_want.push_str("TOKEN=[REDACTED]")
-    push_repeat(mut huge_want, ' ', 100_000)
-    huge_want.push_str("DEBUG=1")
-    check_bare_stream_parity(huge_sp.into_vec(), 65_536, huge_want.to_str()?, [4093u64, 65_536, 200_000])
+    // 2. Exact 32 KiB (32,768) whitespace boundary preserves DEBUG=1; 32,769 and 100,000 fail closed identically
+    //    in both one-shot and streaming, plus 8 MiB MAX_LINE window repros (1018 and 5000 spaces).
+    let max_ws = std.bytes.Bytes.with_capacity(100_000)
+    max_ws.push_str("TOKEN=")
+    push_repeat(mut max_ws, 'q', 64_506)
+    push_repeat(mut max_ws, ' ', 32_768)
+    max_ws.push_str("DEBUG=1")
+    let max_ws_want = std.bytes.Bytes.with_capacity(32_800)
+    max_ws_want.push_str("TOKEN=[REDACTED]")
+    push_repeat(mut max_ws_want, ' ', 32_768)
+    max_ws_want.push_str("DEBUG=1")
+    check_bare_stream_parity(max_ws.into_vec(), 65_536, max_ws_want.to_str()?, [4093u64, 65_536, 120_000])
+
+    for sp_len in [32_769u64, 100_000] {
+        let over_ws = std.bytes.Bytes.with_capacity(64_520 + sp_len)
+        over_ws.push_str("TOKEN=")
+        push_repeat(mut over_ws, 'q', 64_506)
+        push_repeat(mut over_ws, ' ', sp_len)
+        over_ws.push_str("DEBUG=1")
+        check_bare_stream_parity(over_ws.into_vec(), 65_536, "TOKEN=[REDACTED]", [4093u64, 65_536, 200_000])
+    }
 
     for (q_len, sp_len) in [(8_387_578u64, 1018u64), (8_387_578u64, 5000u64)] {
         let big = std.bytes.Bytes.with_capacity(6 + q_len + sp_len + 7)
@@ -1419,11 +1429,113 @@ test "redact: oversized bare values with long whitespace runs preserve trailing 
         let k: u64 = 0
         while k < 5000 { alt.push_str(" \t"); k += 1 }
         alt.push_str("API_KEY=must_never_leak_999\n")
-        let got = std.text.from_utf8_lossy(stream_chunked_limit(alt.into_vec(), 65_536, 4093))
+        let alt_vec = alt.into_vec()
+        let one_alt = bsafe.redact.redact_bytes(alt_vec)
+        let got_vec = stream_chunked_limit(alt_vec, 65_536, 4093)
+        assert got_vec == one_alt
+        let got = std.text.from_utf8_lossy(got_vec)
         assert !got.contains("must_never_leak_999")
         assert !got.contains("qqqq")
         assert got.contains("[REDACTED]")
     }
+
+    // 8. Cold Astra Stress Test #6 Defect #1: alternating `" \t"` runs (2048, 5000, and >32 KiB) match one-shot byte-for-byte.
+    for (reps, preserved) in [(2048u64, true), (5000u64, true), (20_000u64, false)] {
+        let alt = std.bytes.Bytes.with_capacity(65_560 + reps * 2)
+        alt.push_str("PASSWORD=")
+        push_repeat(mut alt, 'x', 65_536)
+        let k: u64 = 0
+        while k < reps { alt.push_str(" \t"); k += 1 }
+        alt.push_str(" DEBUG=1\n")
+        let want = std.bytes.Bytes.with_capacity(32 + if preserved { reps * 2 } else { 0 })
+        want.push_str("PASSWORD=[REDACTED]")
+        if preserved {
+            let j: u64 = 0
+            while j < reps { want.push_str(" \t"); j += 1 }
+            want.push_str(" DEBUG=1\n")
+        } else {
+            want.push_str("\n")
+        }
+        check_bare_stream_parity(alt.into_vec(), 65_536, want.to_str()?, [7u64, 4093, 65_536, 200_000])
+    }
+
+    // Also verify 8 MiB default window on the exact `" \t".repeat(2048)` repro.
+    let alt_8m = std.bytes.Bytes.with_capacity(bsafe.redact.MAX_LINE + 4128)
+    alt_8m.push_str("PASSWORD=")
+    push_repeat(mut alt_8m, 'x', bsafe.redact.MAX_LINE)
+    let k8: u64 = 0
+    while k8 < 2048 { alt_8m.push_str(" \t"); k8 += 1 }
+    alt_8m.push_str(" DEBUG=1\n")
+    let alt_8m_want = std.bytes.Bytes.with_capacity(4128)
+    alt_8m_want.push_str("PASSWORD=[REDACTED]")
+    let j8: u64 = 0
+    while j8 < 2048 { alt_8m_want.push_str(" \t"); j8 += 1 }
+    alt_8m_want.push_str(" DEBUG=1\n")
+    check_bare_stream_parity(alt_8m.into_vec(), bsafe.redact.MAX_LINE, alt_8m_want.to_str()?, [65_536u64, 10_000_000])
+
+    // 9. Tie.Inside (`x TOKEN=...`) across the 32 KiB blank boundary (both preserved at 32,768 and fail-closed at 32,769 / 40,000,
+    //    plus recovery at a later short-space pair).
+    let in_ok = std.bytes.Bytes.with_capacity(100_000)
+    in_ok.push_str("x TOKEN=")
+    push_repeat(mut in_ok, 'q', 64_506)
+    push_repeat(mut in_ok, ' ', 32_768)
+    in_ok.push_str("DEBUG=1\n")
+    let in_ok_want = std.bytes.Bytes.with_capacity(32_800)
+    in_ok_want.push_str("x TOKEN=[REDACTED]")
+    push_repeat(mut in_ok_want, ' ', 32_768)
+    in_ok_want.push_str("DEBUG=1\n")
+    check_bare_stream_parity(in_ok.into_vec(), 65_536, in_ok_want.to_str()?, [4093u64, 65_536])
+
+    let in_over = std.bytes.Bytes.with_capacity(110_000)
+    in_over.push_str("x TOKEN=")
+    push_repeat(mut in_over, 'q', 64_506)
+    push_repeat(mut in_over, ' ', 40_000)
+    in_over.push_str("DEBUG=1\n")
+    check_bare_stream_parity(in_over.into_vec(), 65_536, "x TOKEN=[REDACTED]\n", [4093u64, 65_536])
+
+    let in_over_rec = std.bytes.Bytes.with_capacity(110_000)
+    in_over_rec.push_str("x TOKEN=")
+    push_repeat(mut in_over_rec, 'q', 64_506)
+    push_repeat(mut in_over_rec, ' ', 40_000)
+    in_over_rec.push_str("secret2 FOO=2\n")
+    check_bare_stream_parity(in_over_rec.into_vec(), 65_536, "x TOKEN=[REDACTED] FOO=2\n", [4093u64, 65_536])
+
+    // 10. Cold Astra Stress Test #6 Defect #3: multi-MiB whitespace fed in 64 KiB chunks bounds per-feed `out.len()`
+    //     to <= 2 * window and matches one-shot byte-for-byte.
+    let window: u64 = 65_536
+    let space_chunk_b = std.bytes.Bytes.with_capacity(window)
+    push_repeat(mut space_chunk_b, ' ', window)
+    let space_chunk = space_chunk_b.into_vec()
+    let r = bsafe.redact.Redactor.with_max_line(window)
+    let out = std.bytes.Bytes.new()
+    let total = std.bytes.Bytes.new()
+    r.feed("PASSWORD=Alpha77", mut out)
+    assert out.len() <= 2 * window
+    total.push_bytes(out)
+    out.clear()
+    let chunk_i: u64 = 0
+    while chunk_i < 64 {
+        r.feed(space_chunk, mut out)
+        assert out.len() <= 2 * window
+        total.push_bytes(out)
+        out.clear()
+        chunk_i += 1
+    }
+    r.feed("DEBUG=1\n", mut out)
+    assert out.len() <= 2 * window
+    total.push_bytes(out)
+    out.clear()
+    r.finish(mut out)
+    assert out.len() <= 2 * window
+    total.push_bytes(out)
+    let one_shot_buf = std.bytes.Bytes.with_capacity(64 * window + 32)
+    one_shot_buf.push_str("PASSWORD=Alpha77")
+    let c2: u64 = 0
+    while c2 < 64 { one_shot_buf.push_bytes(space_chunk); c2 += 1 }
+    one_shot_buf.push_str("DEBUG=1\n")
+    let one_shot_res = bsafe.redact.redact_bytes(one_shot_buf.into_vec())
+    assert total.into_vec() == one_shot_res
+    assert std.text.from_utf8_lossy(one_shot_res) == "PASSWORD=[REDACTED]\n"
 }
 
 /// Printable ASCII from the tape,the awkward characters more often, with `Q7` at both ends to look for.

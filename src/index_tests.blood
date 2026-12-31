@@ -586,6 +586,42 @@ test "extract: TypeScript generic object/arrow type args and optional-chaining c
     }
 }
 
+test "extract: TypeScript postfix non-null assertion calls and zero-FP comparisons" {
+    // Exact Cold Astra Stress Test #6 Defect #2 repros.
+    expect("nn1.ts", "function f(){ g!(); }\n", ["Fn f 1-1", "Direct f > g 1"])
+    expect("nn2.ts", "function f(){ obj.g!<T>(); }\n", ["Fn f 1-1", "Method f > obj.g 1"])
+
+    // Verify `MergedIndexView.find_callers` finds both `"obj.g"` and `"g"` for `obj.g!<T>()`.
+    let snap = CodeSnapshot.from_facts("c", "t", 0, [facts("nn2.ts", "function f(){ obj.g!<T>(); }\n")?])
+    let view = merge_snapshot_and_overlay(move snap, WorktreeOverlay.empty("w", "c"))?
+    assert lines_of(view.find_callers("obj.g")) == "nn2.ts:1"
+    assert lines_of(view.find_callers("g")) == "nn2.ts:1"
+
+    // Optional chaining, multi-param generics, double non-null, chained non-null, and post-call division.
+    expect("nn3.ts", "function f(){ obj.g!?.(); }\n", ["Fn f 1-1", "Method f > obj.g 1"])
+    expect("nn4.ts", "function f(){ obj.g!?.<T>(); }\n", ["Fn f 1-1", "Method f > obj.g 1"])
+    expect("nn5.ts", "function f(){ g!<A, B>(); }\n", ["Fn f 1-1", "Direct f > g 1"])
+    expect("nn6.ts", "function f(){ a!.b!(); }\n", ["Fn f 1-1", "Method f > a.b 1"])
+    expect("nn7.ts", "function f(){ a!?.b!?.<T>(); }\n", ["Fn f 1-1", "Method f > a.b 1"])
+    expect("nn8.ts", "function f(){ g!!(); }\n", ["Fn f 1-1", "Direct f > g 1"])
+    expect("nn9.tsx", "function f(){ obj.g!<T>() / h() / 2; }\n", ["Fn f 1-1", "Method f > obj.g 1", "Direct f > h 1"])
+    expect("nn10.ts", "router!.post(\"/api/users\", auth, createUser)\n", [
+        "Route POST /api/users 1-1 pub", "Method - > router.post 1", "Route POST /api/users > createUser 1",
+    ])
+
+    // Negative controls: inequality comparisons, newline ASI prefix `!`, keyword prefix `!`, and binary `<`/`>`.
+    for neg in [
+        "a != (b)\n",
+        "a !== (c)\n",
+        "a != <T>(b)\n",
+        "a\n!(b)\n",
+        "export default !(a || b)\n",
+        "a! < b && c > (d)\n",
+    ] {
+        std.test.assert_eq(neg, shown(facts("nn_neg.ts", neg)?), "")
+    }
+}
+
 test "extract: 10000 randomized delimiter, JSX, and TS generic fuzz inputs never underflow or hang" {
     let start = std.perf.now_ns()
     let pieces = [

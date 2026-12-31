@@ -131,18 +131,35 @@ priv fn chain_end(code: Code, i: u64) -> u64 {
     k
 }
 
+/// Whether token `k` is a TypeScript postfix non-null assertion `!` (same line as its operand, not `!=`/`!==`).
+priv fn is_ts_non_null(code: Code, k: u64) -> bool {
+    is_mark(code, k, '!') && k > 0 && !code.toks[k].first && code.toks[k - 1].last_line == code.toks[k].line
+        && !(is_mark(code, k + 1, '=') && code.toks[k].end == code.toks[k + 1].at)
+}
+
 /// The first token of the chain that ends with the word `i`.
-priv fn chain_start(code: Code, i: u64) -> u64 {
+priv fn chain_start(code: Code, i: u64, is_js: bool) -> u64 {
     let k = i
-    while k >= 2 && is_mark(code, k - 1, '.') && is_kind(code, k - 2, .Word) { k -= 2 }
+    loop {
+        if k < 2 || !is_mark(code, k - 1, '.') { break }
+        let prev = k - 2
+        if is_js {
+            while prev > 0 && is_ts_non_null(code, prev) { prev -= 1 }
+        }
+        if !is_kind(code, prev, .Word) { break }
+        k = prev
+    }
     k
 }
 
-/// `a.b.c` without the spaces and line ends that may stand in it.
+/// `a.b.c` without the spaces, line ends, and postfix `!` assertions that may stand in it.
 priv fn chain_text(code: Code, from: u64, to: u64) -> str {
     let out = std.bytes.Bytes.new()
     let k = from
-    while k <= to && out.len() < MAX_NAME { out.push_bytes(text_of(code, k)); k += 1 }
+    while k <= to && out.len() < MAX_NAME {
+        if !is_mark(code, k, '!') { out.push_bytes(text_of(code, k)) }
+        k += 1
+    }
     cut_text(out, MAX_NAME)
 }
 
@@ -244,11 +261,20 @@ priv fn is_double_mark(code: Code, k: u64, ch: u8) -> bool {
     is_mark(code, k, ch) && is_mark(code, k + 1, ch) && code.toks[k].end == code.toks[k + 1].at
 }
 
-/// The `(` of a call to the word `i`, including JS/TS optional chaining (`f?.()`, `f?.<T>()`) and generic type
-/// arguments (`f<T>(x)`, `f<{ a: number }>()`, `f<() => T>()`). Rejects binary comparisons such as `a < b && c > (d)`.
+/// The `(` of a call to the word `i`, including JS/TS postfix non-null assertions (`f!()`, `obj.f!<T>()`, `obj.f!?.()`),
+/// optional chaining (`f?.()`, `f?.<T>()`), and generic type arguments (`f<T>(x)`, `f<{ a: number }>()`, `f<() => T>()`).
+/// Rejects binary comparisons such as `a < b && c > (d)` and `a != (b)`.
 priv fn call_open(code: Code, i: u64, lang: IndexLang) -> Option<u64> {
     let is_js = lang == .TypeScript || lang == .JavaScript || lang == .Vue
-    let next = if is_js && is_opt_chain(code, i + 1) { i + 2 } else { i + 1 }
+    let next = i + 1
+    if is_js {
+        let had_bang = false
+        while is_ts_non_null(code, next) { next += 1; had_bang = true }
+        if had_bang && !(i > 0 && is_mark(code, i - 1, '.')) && is_any(code, i, ["default", "new", "instanceof"]) {
+            return .None
+        }
+        if is_opt_chain(code, next) { next += 1 }
+    }
     if is_mark(code, next, '(') { return .Some(next) }
     if lang == .Python || !is_mark(code, next, '<') { return .None }
     let limit = std.num.min(next + 64, code.toks.len())
@@ -313,7 +339,8 @@ priv fn call_open(code: Code, i: u64, lang: IndexLang) -> Option<u64> {
 /// Records the call at the word `i`, if it is one, with what its first argument tells.
 priv fn read_call(mut c: Ctx, code: Code, i: u64) {
     let .Some(open) = call_open(code, i, c.lang) else { return }
-    let start = chain_start(code, i)
+    let is_js = c.lang == .TypeScript || c.lang == .JavaScript || c.lang == .Vue
+    let start = chain_start(code, i, is_js)
     let dotted = i > 0 && is_mark(code, i - 1, '.')
     if !dotted {
         if is_any(code, i, NOT_CALLED) { return }
@@ -370,7 +397,15 @@ priv fn read_route(mut c: Ctx, code: Code, start: u64, i: u64, arg: u64) {
     if !verb && !is_any(code, i, ["fetch", "$$fetch", "useFetch", "request", "axios"]) { return }
     let path = route_text(code, arg)
     let line = code.toks[i].line
-    let declares = verb && c.lang != .Python && is_any(code, i - 2, ROUTERS) && is_mark(code, arg + 1, ',')
+    let is_js = c.lang == .TypeScript || c.lang == .JavaScript || c.lang == .Vue
+    let router_tok = if verb {
+        let p = i - 2
+        if is_js {
+            while p > start && is_ts_non_null(code, p) { p -= 1 }
+        }
+        p
+    } else { 0 }
+    let declares = verb && c.lang != .Python && is_any(code, router_tok, ROUTERS) && is_mark(code, arg + 1, ',')
     if !declares { add_call(mut c, move path, line, .Route); return }
     let full = "${std.text.ascii_upper_str(std.text.from_utf8_lossy(text_of(code, i)))} $path"
     let open = code.toks[arg].up
@@ -378,7 +413,7 @@ priv fn read_route(mut c: Ctx, code: Code, start: u64, i: u64, arg: u64) {
     // The last argument handles the request when it is a name.
     let last = std.num.min(code.toks[open].mate, code.toks.len()) - 1
     if last > arg && is_kind(code, last, .Word) {
-        c.calls.push(CallEdge { file_path: c.path.clone(), caller_sym: full, callee_name: chain_text(code, chain_start(code, last), last), line, edge_kind: .Route })
+        c.calls.push(CallEdge { file_path: c.path.clone(), caller_sym: full, callee_name: chain_text(code, chain_start(code, last, is_js), last), line, edge_kind: .Route })
     }
 }
 
