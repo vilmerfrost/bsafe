@@ -290,7 +290,7 @@ test "extract: broken and hostile text ends, in time" {
     let pieces = ["(", ")", "{", "}", "((((}", "\"", "'", "`", "`$${", "/", "/[", "<<A\n", "$$a$$", "$$a$$ (", "r#", "r#\"", "a<", "a.b", "a.", "@", "class A{", "def f(\n", "fn f", "fn f(", "impl a ", "const a = (", "const a = b => ",
         "function f(", "import a from ", "from a import (", "\\", "\u{E5}", "# ", "/*", "'''", "with a as (", "from a, ", "create table a ", "<script>", "a:", "test \"", " \n", "=>", "a => ", "it(\"a\", ", "-", "$$", "a?.", "xoxb-", "&&",
         "{\nexport { a as b } }", "{ let a: b }", "{ class A }", "class A { f<T }", "{ const a = (b): c }", "(create table a)",
-        "(\nimport.meta.env.DEV\n)", "/\"/", "/\\//", "/[\"\']/"]
+        "(\nimport.meta.env.DEV\n)", "/\"/", "/\\//", "/[\"\']/", "{} /\"/; f()", "const x = +{}\n/ foo() / 2", "if (true) /\"/", "a++ / b / 2", "++ /\"/"]
     for piece in pieces {
         let text = std.text.repeat(piece, 24_000 / piece.len())
         for path in ["a.blood", "a.py", "a.ts", "a.vue", "a.sql", "a.sh", "a.md"] {
@@ -345,6 +345,48 @@ test "extract: TypeScript import.meta in parens and regex literals with quotes f
         "import real 2 relative",
         "Method - > obj.import 1",
     ])
+}
+
+test "extract: JS/TS regex-vs-division across block/expr braces, control parens, and ++/--" {
+    // Block braces followed by same-line regex.
+    expect("a.js", "{} /\"/; f()\n", ["Direct - > f 1"])
+    expect("b.js", "function g() {} /\"/; f()\n", ["Fn g 1-1", "Direct - > f 1"])
+    expect("c.js", "if (x) {} /\"/; f()\n", ["Direct - > f 1"])
+    expect("d.js", "try {} catch (e) {} /\"/; f()\n", ["Direct - > f 1"])
+    expect("e.js", "() => {} /\"/; f()\n", ["Direct - > f 1"])
+    expect("f.ts", "class C<T> {} /\"/; f()\n", ["Class C 1-1", "Direct - > f 1"])
+    expect("g.js", "if (x) {}\n/a/.test(y); f()\n", ["Method - > test 2", "Direct - > f 2"])
+    expect("h.js", "return\n{} /\"/; f()\n", ["Direct - > f 2"])
+
+    // Expression/object-literal braces followed by newline or same-line division.
+    expect("i.js", "const x = +{}\n/ foo() / 2\n", ["Const x 1-2", "Direct - > foo 2"])
+    expect("j.js", "const x = ({})\n/ foo() / 2\n", ["Const x 1-2", "Direct - > foo 2"])
+    expect("k.js", "return {}\n/ foo() / 2\n", ["Direct - > foo 2"])
+    expect("l.js", "const f = function() {}\n/ foo() / 2\n", ["Fn f 1-1", "Direct - > foo 2"])
+    expect("m.ts", "const f = function(): Promise<{ a: number }> {}\n/ foo() / 2\n", ["Fn f 1-1", "Direct - > foo 2"])
+    expect("n.js", "const C = class {}\n/ foo() / 2\n", ["Const C 1-2", "Direct - > foo 2"])
+
+    // Control-flow header `)` allows regex; ordinary `)` and `.if(` divide.
+    std.test.assert_eq("o.js", shown(facts("o.js", "if (true) /foo()/g\n")?), "")
+    expect("p.js", "if (true) /foo()/.test(\"x\")\n", ["Method - > test 1"])
+    expect("q.js", "if (true) /\"/.test(\"ok\"); f()\n", ["Method - > test 1", "Direct - > f 1"])
+    std.test.assert_eq("r.js", shown(facts("r.js", "while (true) /foo()/g\nfor (let i = 0; i < 1; i++) /foo()/g\nwith (obj) /foo()/g\n")?), "")
+    expect("s.js", "obj.if(true) / foo() / 2\n", ["Method - > obj.if 1", "Direct - > foo 1"])
+    expect("t.js", "const v = (a + b) / foo() / 2\nconst w = bar() / foo() / 2\n", [
+        "Const v 1-1", "Const w 2-2",
+        "Direct - > foo 1", "Direct - > bar 2", "Direct - > foo 2",
+    ])
+
+    // Postfix `++`/`--` divides; prefix `++`/`--` allows regex.
+    expect("u.js", "let a = 1\nconst q = a++ / foo() / 2\n", ["Const q 2-2", "Direct - > foo 2"])
+    expect("v.js", "let a = 1\nconst q = a-- / foo() / 2\n", ["Const q 2-2", "Direct - > foo 2"])
+    expect("w.js", "const q = ++ /\"/; f()\n", ["Const q 1-1", "Direct - > f 1"])
+    expect("x.js", "a\n++ /\"/; f()\n", ["Direct - > f 2"])
+    expect("y.js", "a+++ /\"/; f()\n", ["Direct - > f 1"])
+
+    // Template literal interpolation starts an expression.
+    expect("z.js", "const s = `$${/\"/.test(\"ok\")}`; f()\n", ["Const s 1-1", "Method - > test 1", "Direct - > f 1"])
+    expect("aa.js", "const s = `$${ {} / foo() / 2 }`\n", ["Const s 1-1", "Direct - > foo 1"])
 }
 
 test "extract: any order of pieces ends, and every step goes forward" (seed: u64, mut t: std.Tape) {
