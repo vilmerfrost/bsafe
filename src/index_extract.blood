@@ -106,8 +106,12 @@ priv fn is_any(code: Code, i: u64, words: [str]) -> bool {
 /// `=>`, written without a space.
 priv fn is_arrow(code: Code, i: u64) -> bool { is_mark(code, i, '=') && is_mark(code, i + 1, '>') && code.toks[i].end == code.toks[i + 1].at }
 
-/// The token after `i`, or after the bracket that closes `i`.
-priv fn over(code: Code, i: u64) -> u64 { std.num.min(code.toks[i].mate, code.toks.len() - 1) + 1 }
+/// The token after `i`, or after the bracket that closes `i`. Always more than `i`, so that a loop over it ends: the mate of
+/// a closing bracket stands before it, and going there would read the same tokens again for ever.
+priv fn over(code: Code, i: u64) -> u64 { std.num.min(std.num.max(code.toks[i].mate, i), code.toks.len() - 1) + 1 }
+
+/// Whether `i` closes a bracket. A scan that steps with `over` and meets one began inside that bracket, and ends there.
+priv fn is_close(code: Code, i: u64) -> bool { i < code.toks.len() && code.toks[i].mate < i }
 
 /// The last token of `a.b.c` that begins at `i`.
 priv fn chain_end(code: Code, i: u64) -> u64 {
@@ -444,7 +448,8 @@ priv fn read_python(mut c: Ctx, code: Code) {
                     let end = python_line_end(code, i)
                     let name = std.text.from_utf8_lossy(text_of(code, i))
                     let full = qualified(c, name)
-                    add_symbol(mut c, move name, move full, .Const, t.line, line_at(code, end), signature(code, i, end + 1), t.ch != '_')
+                    let is_pub = !name.starts_with("_")
+                    add_symbol(mut c, move name, move full, .Const, t.line, line_at(code, end), signature(code, i, end + 1), is_pub)
                 }
                 route = .None
                 decorated = .None
@@ -588,7 +593,7 @@ priv fn read_js_import(mut c: Ctx, code: Code, i: u64) -> bool {
     if exports && !(is_mark(code, i + 1, '{') || is_mark(code, i + 1, '*') || (is_word(code, i + 1, "type") && is_mark(code, i + 2, '{'))) { return false }
     let k = i + 1
     let alias = ""
-    while k < code.toks.len() && k < i + 12 && !is_word(code, k, "from") {
+    while k < code.toks.len() && k < i + 12 && !is_word(code, k, "from") && !is_close(code, k) {
         if is_mark(code, k, ';') || is_mark(code, k, '=') || is_mark(code, k, '(') { return false }
         if alias.is_empty() && is_kind(code, k, .Word) && !is_any(code, k, ["type", "as"]) { alias = std.text.from_utf8_lossy(text_of(code, k)) }
         k = over(code, k)
@@ -621,7 +626,7 @@ priv fn over_types(code: Code, i: u64) -> u64 {
     let limit = std.num.min(i + 300, code.toks.len())
     while k < limit {
         if is_arrow(code, k) { k += 2; continue }
-        if is_mark(code, k, ';') { return i }
+        if is_mark(code, k, ';') || is_close(code, k) { return i }
         if is_mark(code, k, '<') { depth += 1 }
         if is_mark(code, k, '>') { depth -= 1; if depth == 0 { return k + 1 } }
         k = over(code, k)
@@ -674,7 +679,7 @@ priv fn read_js_symbol(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
     let name = i + 1
     if is_any(code, i, ["class", "interface", "enum"]) && !is_any(code, name, ["extends", "implements"]) {
         let b = if is_mark(code, name + 1, '<') { over_types(code, name + 1) } else { name + 1 }
-        while b < n && !is_mark(code, b, '{') { if is_mark(code, b, ';') || is_mark(code, b, '=') { return .None }; b = over(code, b) }
+        while b < n && !is_mark(code, b, '{') { if is_mark(code, b, ';') || is_mark(code, b, '=') || is_close(code, b) { return .None }; b = over(code, b) }
         if b == n { return .None }
         add_js(mut c, code, if is_word(code, i, "class") { .Class } else if is_word(code, i, "enum") { .Enum } else { .Trait }, from, name, b, exported)
         return .Some(name)
@@ -710,7 +715,7 @@ priv fn js_value(code: Code, from: u64) -> Option<u64> {
     while k < code.toks.len() {
         if is_arrow(code, k) { k += 2; continue }
         if is_mark(code, k, '=') { return .Some(k + 1) }
-        if is_mark(code, k, ';') || (code.toks[k].first && is_kind(code, k, .Word)) { return .None }
+        if is_mark(code, k, ';') || is_close(code, k) || (code.toks[k].first && is_kind(code, k, .Word)) { return .None }
         k = over(code, k)
     }
     .None
@@ -727,7 +732,7 @@ priv fn js_arrow(code: Code, from: u64) -> Option<u64> {
     if is_mark(code, k, '(') { k = over(code, k) } else if is_kind(code, k, .Word) { k += 1 } else { return .None }
     if is_mark(code, k, ':') {
         let limit = std.num.min(k + 40, code.toks.len())
-        while k < limit && !is_arrow(code, k) { if is_mark(code, k, ';') { return .None }; k = over(code, k) }
+        while k < limit && !is_arrow(code, k) { if is_mark(code, k, ';') || is_close(code, k) { return .None }; k = over(code, k) }
     }
     if !is_arrow(code, k) || k + 2 >= code.toks.len() { return .None }
     if is_mark(code, k + 2, '{') { .Some(k + 2) } else { .Some(statement_end(code, k + 2)) }
@@ -746,7 +751,7 @@ priv fn js_body(code: Code, from: u64) -> Option<u64> {
             let typed = is_any(code, k - 1, ["is", "extends", "asserts"]) || (before.kind == .Mark && (before.ch == ':' || before.ch == '|' || before.ch == '&' || before.ch == '<' || before.ch == ',' || (before.ch == '>' && is_arrow(code, k - 2))))
             if !typed { return .Some(k) }
         }
-        if code.toks[k].kind == .Mark && code.toks[k].mate < k { return .None }
+        if is_close(code, k) { return .None }
         k = over(code, k)
     }
     .None
@@ -845,8 +850,8 @@ priv fn read_sql_create(mut c: Ctx, code: Code, i: u64) -> u64 {
     if !is_kind(code, k, .Word) || is_sql(code, k, "on") { return i + 1 }
     let last = chain_end(code, k)
     let end = k
-    while end < code.toks.len() && !is_mark(code, end, ';') { end = over(code, end) }
-    if end >= code.toks.len() { end = code.toks.len() - 1 }
+    while end < code.toks.len() && !is_mark(code, end, ';') && !is_close(code, end) { end = over(code, end) }
+    if end >= code.toks.len() || is_close(code, end) { end -= 1 }
     let full = chain_text(code, k, last)
     add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, last)), full.clone(), kind, code.toks[i].line, line_at(code, end), signature(code, i, last + 1), true)
     // Outside SQL files the caller is the function around the string.

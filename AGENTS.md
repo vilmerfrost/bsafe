@@ -50,8 +50,10 @@ Other Blood tools link `bsafe` 0.4.0. Its public API is in [README.md](README.md
   every change of the format, and with every change of an order, because the searches rely on the stored order.
 - The fence stands in three places: the extractor, the writer and the reader. Keep all three.
 - **`src/index_lex.blood` and `src/index_extract.blood`:** one pass, no failure on broken code, and time in proportion to the
-  length. A loop that looks ahead needs a limit. A new shape gets a line in the exact list of its language's test, and a piece in
-  the `hostile text` test. Strings do not go into signatures, and names from strings go through `safe_name`.
+  length. A loop that looks ahead needs a limit. It steps with `over`, which always goes forward, and ends at a token for which
+  `is_close` holds: that bracket closes around the place where the scan began. Never set an index to a `mate` without that check.
+  A new shape gets a line in the exact list of its language's test, a piece in the `hostile text` test, and its words in the
+  `any order of pieces` test. Strings do not go into signatures, and names from strings go through `safe_name`.
 - After a change to a parser, compare it with another parser over a real code base. The exact lists in the tests came from that.
 - Keep the limits in the `time: 200 files` test: 500 ms to build and write, 100 ms to read, merge and query.
 
@@ -62,6 +64,7 @@ blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
 BLOOD_NO_VERDICT_CACHE=1 blood test --release
 blood test --seeds 3000 -k "redact: no part"
 blood test --seeds 1000 -k "fence parity"
+blood test --seeds 3000 -k "any order of pieces"
 bsynth scan --repo . --json
 blint check --repo . --pack blood --json
 blint check --repo . --pack docs --json

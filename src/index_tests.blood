@@ -288,7 +288,8 @@ test "extract: the entry of a file" {
 test "extract: broken and hostile text ends, in time" {
     let start = std.perf.now_ns()
     let pieces = ["(", ")", "{", "}", "((((}", "\"", "'", "`", "`$${", "/", "/[", "<<A\n", "$$a$$", "$$a$$ (", "r#", "r#\"", "a<", "a.b", "a.", "@", "class A{", "def f(\n", "fn f", "fn f(", "impl a ", "const a = (", "const a = b => ",
-        "function f(", "import a from ", "from a import (", "\\", "\u{E5}", "# ", "/*", "'''", "with a as (", "from a, ", "create table a ", "<script>", "a:", "test \"", " \n", "=>", "a => ", "it(\"a\", ", "-", "$$", "a?.", "xoxb-", "&&"]
+        "function f(", "import a from ", "from a import (", "\\", "\u{E5}", "# ", "/*", "'''", "with a as (", "from a, ", "create table a ", "<script>", "a:", "test \"", " \n", "=>", "a => ", "it(\"a\", ", "-", "$$", "a?.", "xoxb-", "&&",
+        "{\nexport { a as b } }", "{ let a: b }", "{ class A }", "class A { f<T }", "{ const a = (b): c }", "(create table a)"]
     for piece in pieces {
         let text = std.text.repeat(piece, 24_000 / piece.len())
         for path in ["a.blood", "a.py", "a.ts", "a.vue", "a.sql", "a.sh", "a.md"] {
@@ -300,6 +301,47 @@ test "extract: broken and hostile text ends, in time" {
         }
     }
     assert std.perf.now_ns() - start < 60_000_000_000
+}
+
+/// Each of these once went back to the open bracket for ever.
+test "extract: a scan that begins inside a bracket ends with it" {
+    expect("a.ts", "declare namespace N {\n  export { B as default }\n}\nf()\n", ["Direct - > f 4"])
+    expect("a.ts", "namespace N {\n  export { B as default }\n}\nimport c from \"m\"\n", ["import m as c 4"])
+    expect("a.ts", "namespace N {\n  export { B as default } from \"m\"\n}\n", ["import m 2"])
+    expect("a.ts", "{\n import a }\nf()\n", ["Direct - > f 3"])
+    expect("a.ts", "function f() { let x: number }\nfunction g() { h() }\n", ["Fn f 1-1", "Fn g 2-2", "Direct g > h 2"])
+    expect("a.ts", "class A { f<T }\ng()\n", ["Class A 1-1", "Direct - > g 2"])
+    expect("a.ts", "{ class A }\n{ class A<T }\n{ interface B }\ng()\n", ["Direct - > g 4"])
+    for text in ["{ const f = (a): T }", "{ const f = <T }", "class A { f = (a): T }"] {
+        let f = facts("a.ts", "$text\ng()\n")?
+        assert f.calls.len() == 1 && f.calls[0].callee_name == "g" && f.calls[0].line == 2
+    }
+    expect("a.sql", "(create table a)\n;select 1 from b;", ["Table a 1-1 pub", "Sql - > b 2"])
+    expect("a.sql", "do $$$$ begin\ncreate table a (id int)\nend $$$$\nselect 1 from b\n", ["Table a 2-3 pub", "Sql - > b 4"])
+    expect("a.vue", "<script>\nfunction f() { let x: number }\n</script>", ["Class a 1-3 pub", "Fn a.f 2-2"])
+}
+
+test "extract: any order of pieces ends, and every step goes forward" (seed: u64, mut t: std.Tape) {
+    let pieces = ["(", ")", "[", "]", "{", "}", "<", ">", "=>", "=", ":", ";", ",", ".", "\n", "\n", "$$$$", "$$b$$", "`", "$${", "\"", "'", "\\", "/", "#", "*", "@", "a", "b", "1",
+        "import", "export", "default", "from", "as", "type", "class", "interface", "enum", "namespace", "function", "const", "let", "async", "static", "def", "fn", "pub", "impl", "for", "needs", "test", "struct",
+        "create", "table", "select", "join", "with", "r#", "r\"", "'''", "/*", "*/", "<<A", "<script>", "</script>", "```", "##"]
+    let text = ""
+    for _ in 0..t.pick(40) { text.push(pieces[t.pick(pieces.len())]); if t.pick(3) > 0 { text.push(" ") } }
+    for path in ["a.blood", "a.py", "a.ts", "a.test.ts", "a.vue", "a.sql", "a.sh", "a.md"] { facts(path, text)? }
+    for d in [Dialect.Blood, .Js, .Python, .Sql, .Shell] {
+        let code = lex(text, d, 1)
+        let past: u64 = 0
+        for i in 0..code.toks.len() {
+            let tok = code.toks[i]
+            assert over(code, i) > i && over(code, i) <= code.toks.len()
+            assert tok.at >= past && tok.end > tok.at && tok.end <= text.len()
+            past = tok.end
+        }
+    }
+}
+
+test "extract: a Python constant that begins with `_` is private" {
+    expect("a.py", "_PRIVATE_CONST = 1\n__DEEP: int = 2\nPUBLIC_CONST = 3\n", ["Const a._PRIVATE_CONST 1-1", "Const a.__DEEP 2-2", "Const a.PUBLIC_CONST 3-3 pub"])
 }
 
 test "extract: any cut of a file is read without a failure" {

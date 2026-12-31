@@ -377,7 +377,8 @@ pub struct CallEdge { file_path, caller_sym, callee_name, line, edge_kind }
 
 `extract_file_facts` gives `.None` for a path that the default `bsafe.fence` refuses, and for one that is absolute or holds `..`,
 an empty segment, `\` or a control character. A binary file, a file over 4 MiB and an unknown language give an entry without
-facts. Signatures show strings as `"…"`, and names that come from strings are redacted.
+facts. Broken code gives fewer facts, never an endless loop. Signatures show strings as `"…"`, and names that come from strings
+are redacted. In Python, `is_pub` is false for a function, class or constant whose name begins with `_`.
 
 | Language | Symbols | Imports |
 |---|---|---|
