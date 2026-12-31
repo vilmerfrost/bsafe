@@ -325,6 +325,72 @@ test "redact: values over several lines" {
     expect("token = \"\"\"\none\n\"\"\"\nx = 1\n", "token = [REDACTED]\nx = 1\n")
 }
 
+test "redact: escaped closing quotes near end of line" {
+    // Escaped-quote openings closed by fewer backslashes at exact s.len() - 1.
+    expect("password=\\\"abc\"", "password=\\\"[REDACTED]\"")
+    expect("\"password=\\\"abc\"", "\"password=\\\"[REDACTED]\"")
+    expect("password=\\\"null\"", "password=\\\"null\"")
+    expect("password=\\\"\"", "password=\\\"\"")
+    expect("password=\\\\\"abc\"", "password=\\\\\"[REDACTED]\"")
+    expect("password=\\\\\"abc\\\"", "password=\\\\\"[REDACTED]\\\"")
+    expect("password=\\\\\"abc\\\\\"", "password=\\\\\"[REDACTED]\\\\\"")
+    expect("password=\\\\\"null\"", "password=\\\\\"null\"")
+    expect("password=\\\\\\\"abc\"", "password=\\\\\\\"[REDACTED]\"")
+    expect("password=\\'abc'", "password=\\'[REDACTED]'")
+    expect("password=\\\\'abc'", "password=\\\\'[REDACTED]'")
+    expect("password=\\\\'abc\\'", "password=\\\\'[REDACTED]\\'")
+    expect("password=\\`abc`", "password=\\`[REDACTED]`")
+
+    // Delimiters right after a shorter closing quote must stay intact.
+    expect("password=\\\"abc\", user=bob", "password=\\\"[REDACTED]\", user=bob")
+    expect("{\"password\":\\\"abc\", \"user\":\"bob\"}", "{\"password\":\\\"[REDACTED]\", \"user\":\"bob\"}")
+    expect("password=\\\"abc\"x", "password=[REDACTED]")
+    expect("password=\\\"abc\" + \"def\"", "password=\\\"[REDACTED]\"")
+
+    // List values with escaped quotes closed by fewer backslashes near EOL or `]`.
+    expect("passwords: [\\\"a\"", "passwords: [REDACTED]")
+    expect("passwords: [\\\\\"a\"", "passwords: [REDACTED]")
+    expect("passwords: [\\\"a\"], user: bob", "passwords: [REDACTED], user: bob")
+    expect("passwords: [\\'a'], user: bob", "passwords: [REDACTED], user: bob")
+
+    // Multi-line values whose opening quote had escapes and whose closing quote has fewer.
+    expect("password=\\\"line1\nline2\", user=bob\n", "password=[REDACTED]\n, user=bob\n")
+    expect("password=\\\"line1\nline2\"\nhost=db\n", "password=[REDACTED]\nhost=db\n")
+    expect("password=\\\\\"line1\nline2\"\nhost=db\n", "password=[REDACTED]\nhost=db\n")
+
+    // Escaped-quote patterns seen in real JSON, XML and netrc fixtures.
+    expect("{\"doc\":\"manifest\",\"password\":\"\\\"abc\"}", "{\"doc\":\"manifest\",\"password\":\"[REDACTED]\"}")
+    expect("<tag password=\\\"abc\" />", "<tag password=\\\"[REDACTED]\" />")
+    expect("machine host.example login log --password \\\\\"abc\"", "machine host.example login log --password \\\\\"[REDACTED]\"")
+}
+
+test "redact: triple-quote edge cases near end of line" {
+    expect("token = \"\"\"abc\"\"\"", "token = \"\"\"[REDACTED]\"\"\"")
+    expect("token = '''abc'''", "token = '''[REDACTED]'''")
+    expect("token = ```abc```", "token = ```[REDACTED]```")
+    expect("token = \"\"\"abc\"", "token = [REDACTED]")
+    expect("token = \"\"\"abc\"\"", "token = [REDACTED]")
+    expect("token = \"\"\"\"", "token = [REDACTED]")
+    expect("token = \"\"\"\"\"", "token = [REDACTED]")
+    expect("token = \"\"\"\"\"\"", "token = \"\"\"\"\"\"")
+    expect("token = \"\"\"null\"\"\"", "token = \"\"\"null\"\"\"")
+    expect("token = \"\"\"a\"\"\nb\"\"\"\nhost = db\n", "token = [REDACTED]\nhost = db\n")
+    expect("token = '''a''\nb'''\nhost = db\n", "token = [REDACTED]\nhost = db\n")
+    expect("passwords: [\"\"\"a\"\"\"", "passwords: [REDACTED]")
+    expect("passwords: [\"\"\"a\"\"", "passwords: [REDACTED]")
+    expect("passwords: [\"\"\"a\"\"\"], user: bob", "passwords: [REDACTED], user: bob")
+}
+
+test "redact: random escaped and triple quotes stay in bounds and idempotent" (seed: u64, mut t: std.Tape) {
+    let heads = ["password=", "password: ", "passwords: [", "token = ", "\"password\":", "SECRET="]
+    let pieces = ["\\\"", "\\\\\"", "\\\\\\\"", "\\'", "\\\\'", "\\`", "\"\"\"", "'''", "```", "\"", "'", "`", "\\", "]", ",", "+", " ", "\n", "null", "Q7"]
+    let text = heads[t.pick(heads.len())].clone()
+    for _ in 0..t.pick(20) { text.push(pieces[t.pick(pieces.len())]) }
+    let first = bsafe.redact.redact(text)
+    let second = bsafe.redact.redact(first)
+    std.test.assert_eq("idempotent: $text", second, first)
+}
+
 test "redact: passwords in URLs" {
     expect("DATABASE_URL=postgres://user:pa)ss@w@host:5432/db", "DATABASE_URL=postgres://user:[REDACTED]@host:5432/db")
     for pw in ["abc", "a@b", "a)b", "a:b", "a?b", "a#b", "a/b", "@a@/b@", "a?b#c@d/e:f)", "123/abc", "/abc", "a\"b", "a'b", "a,b;c", "12345", "@"] {

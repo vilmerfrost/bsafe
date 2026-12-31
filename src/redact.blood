@@ -196,7 +196,7 @@ priv fn one_line(mut r: Redactor, line: [u8], ended: bool, mut out: std.bytes.By
     if r.quote is .Some(q) {
         let .Some(close) = find_close(line, from, q) else { return }
         r.quote = .None
-        from = close + quote_len(q)
+        from = close.to
         if from >= line.len() { return }
         // What sticks to the closing quote is still the value.
         if !ends_value(line, from) { from = value_run(line, from) }
@@ -571,18 +571,18 @@ priv fn quote_at(s: [u8], at: u64) -> Option<Quote> {
     .Some(Quote { ch, escapes: i - at, triple })
 }
 
-/// Where the closing quote begins, its backslashes included.
-priv fn find_close(s: [u8], from: u64, q: Quote) -> Option<u64> {
+/// The span of the closing quote, its backslashes included.
+priv fn find_close(s: [u8], from: u64, q: Quote) -> Option<Edge> {
     let i = from
     let slashes: u64 = 0
     while i < s.len() {
         if s[i] == '\\' { slashes += 1; i += 1; continue }
         if s[i] == q.ch {
             if q.triple {
-                if i + 2 < s.len() && s[i + 1] == q.ch && s[i + 2] == q.ch { return .Some(i) }
+                if i + 2 < s.len() && s[i + 1] == q.ch && s[i + 2] == q.ch { return .Some(Edge { at: i, to: i + 3 }) }
             } else if q.escapes == 0 {
-                if slashes % 2 == 0 { return .Some(i) }
-            } else if slashes <= q.escapes { return .Some(i - slashes) }
+                if slashes % 2 == 0 { return .Some(Edge { at: i, to: i + 1 }) }
+            } else if slashes <= q.escapes { return .Some(Edge { at: i - slashes, to: i + 1 }) }
         }
         slashes = 0
         i += 1
@@ -662,7 +662,7 @@ priv fn list_end(s: [u8], from: u64) -> u64 {
     while i < s.len() {
         if quote_at(s, i) is .Some(q) {
             let .Some(close) = find_close(s, i + quote_len(q), q) else { return s.len() }
-            i = close + quote_len(q)
+            i = close.to
             continue
         }
         if s[i] == '\\' { while i < s.len() && s[i] == '\\' { i += 1 }; continue }
@@ -731,20 +731,19 @@ priv fn hide_value(mut r: Redactor, s: [u8], from: u64, start: u64, class: KeyCl
             out.push_str(MARK)
             return s.len()
         }
-        let end = close + quote_len(q)
-        if ends_value(s, end) {
-            let more = skip_blanks(s, end)
+        if ends_value(s, close.to) {
+            let more = skip_blanks(s, close.to)
             // `"abc" + "def"`: the rest is part of the value.
             let joined = more < s.len() && s[more] == '+'
-            if !joined && is_harmless(s[inner..close], b.colon) { out.push_bytes(s[v..end]); return end }
+            if !joined && is_harmless(s[inner..close.at], b.colon) { out.push_bytes(s[v..close.to]); return close.to }
             out.push_bytes(s[v..inner])
             out.push_str(MARK)
-            out.push_bytes(s[close..end])
-            return if joined { s.len() } else { end }
+            out.push_bytes(s[close.at..close.to])
+            return if joined { s.len() } else { close.to }
         }
         // `"ab"cd` and `'it'\''s'`: one word for a shell.
         out.push_str(MARK)
-        return bare_end(s, end, if b.tie is .Whole { .Whole } else { .Inside }, 0)
+        return bare_end(s, close.to, if b.tie is .Whole { .Whole } else { .Inside }, 0)
     }
     let around: u8 = if start > 0 && is_quote(s[start - 1]) && !(b.tie is .Json) { s[start - 1] } else { 0 }
     let end = if class is .Header { if around != 0 { bare_end(s, v, .Json, around) } else { s.len() } }
