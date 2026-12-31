@@ -998,6 +998,163 @@ test "redact: quoted secret values across 8MiB and 64KiB streaming boundaries pr
     assert stream_chunked_limit(b2_vec, 65_536, 4096) == one_b2
 }
 
+fn check_bare_stream_parity(data: [u8], max_line: u64, expected: str, chunks: [u64]) {
+    let one = bsafe.redact.redact_bytes(data)
+    let one_str = std.text.from_utf8_lossy(one)
+    assert one_str == expected
+    assert bsafe.redact.redact(one_str) == expected
+    for cs in chunks {
+        let got = stream_chunked_limit(data, max_line, cs)
+        assert got == one
+        assert stream_chunked_limit(got, max_line, cs) == one
+    }
+}
+
+test "redact: oversized unquoted values match one-shot across 64KiB and 8MiB boundaries and chunk widths" {
+    // 1. Exact Cold Astra Stress Test #4 repros at max_line - 1, max_line, max_line + 1 (65536).
+    for suffix in [" DEBUG=1\n", "; echo hi\n", " && run_cmd\n", " || fallback\n", " | wc -c\n", " & wait\n", " > /tmp/out\n", " < /dev/null\n", " # note\n"] {
+        let want = "TOKEN=[REDACTED]$suffix"
+        let tail_len = suffix.len() - 1
+        for line_len in [65_535u64, 65_536, 65_537, 70_000] {
+            let fill = line_len - 6 - tail_len
+            let buf = std.bytes.Bytes.with_capacity(line_len + 2)
+            buf.push_str("TOKEN=")
+            push_repeat(mut buf, 'a', fill)
+            buf.push_str(suffix)
+            let chunks: Vec<u64> = if line_len == 65_537 && (suffix == " DEBUG=1\n" || suffix == "; echo hi\n") {
+                [1u64, 7, 64, 4096, 65_536]
+            } else {
+                [7u64, 64, 4096, 65_536]
+            }
+            check_bare_stream_parity(buf.into_vec(), 65_536, want, chunks)
+        }
+    }
+
+    // 2. Trailing second secret after oversized unquoted value MUST ALSO be redacted, plus back-to-back oversized values.
+    let trailing_secret = std.bytes.Bytes.with_capacity(65_600)
+    trailing_secret.push_str("TOKEN=")
+    push_repeat(mut trailing_secret, 'a', 65_523)
+    trailing_secret.push_str(" SECOND_SECRET=secret2 DEBUG=1\n")
+    check_bare_stream_parity(trailing_secret.into_vec(), 65_536, "TOKEN=[REDACTED] SECOND_SECRET=[REDACTED] DEBUG=1\n", [1u64, 7, 64, 4096, 65_536])
+
+    let two_big = std.bytes.Bytes.with_capacity(140_100)
+    two_big.push_str("TOKEN=")
+    push_repeat(mut two_big, 'a', 70_000)
+    two_big.push_str(" SECRET=")
+    push_repeat(mut two_big, 'b', 70_000)
+    two_big.push_str(" DEBUG=1\n")
+    check_bare_stream_parity(two_big.into_vec(), 65_536, "TOKEN=[REDACTED] SECRET=[REDACTED] DEBUG=1\n", [64u64, 4096, 65_536])
+
+    // 3. Default 8 MiB MAX_LINE boundaries: MAX_LINE - 1, MAX_LINE, MAX_LINE + 1 (including exact 8,388,595 repro).
+    for fill in [8_388_593u64, 8_388_594, 8_388_595] {
+        let big = std.bytes.Bytes.with_capacity(fill + 32)
+        big.push_str("TOKEN=")
+        push_repeat(mut big, 'a', fill)
+        big.push_str(" DEBUG=1\n")
+        check_bare_stream_parity(big.into_vec(), bsafe.redact.MAX_LINE, "TOKEN=[REDACTED] DEBUG=1\n", [4096u64, 65_536])
+    }
+
+    // 4. Boundaries straddling the exact 49,152 cut offset (both real separators and non-separators that must NOT leak).
+    let straddle_assign = std.bytes.Bytes.with_capacity(65_600)
+    straddle_assign.push_str("TOKEN=")
+    push_repeat(mut straddle_assign, 'a', 49_142)
+    straddle_assign.push_str(" DEBUG=1 ")
+    push_repeat(mut straddle_assign, 'z', 16_400)
+    straddle_assign.push_str("\n")
+    let straddle_want = std.bytes.Bytes.with_capacity(16_440)
+    straddle_want.push_str("TOKEN=[REDACTED] DEBUG=1 ")
+    push_repeat(mut straddle_want, 'z', 16_400)
+    straddle_want.push_str("\n")
+    check_bare_stream_parity(straddle_assign.into_vec(), 65_536, straddle_want.to_str()?, [7u64, 64, 4096])
+
+    let straddle_semi_leak = std.bytes.Bytes.with_capacity(65_600)
+    straddle_semi_leak.push_str("TOKEN=")
+    push_repeat(mut straddle_semi_leak, 'a', 49_145)
+    straddle_semi_leak.push_str(";secret_tail")
+    push_repeat(mut straddle_semi_leak, 'b', 16_400)
+    straddle_semi_leak.push_str("\n")
+    check_bare_stream_parity(straddle_semi_leak.into_vec(), 65_536, "TOKEN=[REDACTED]\n", [7u64, 64, 4096])
+
+    let straddle_space_leak = std.bytes.Bytes.with_capacity(65_600)
+    straddle_space_leak.push_str("TOKEN=")
+    push_repeat(mut straddle_space_leak, 'a', 49_145)
+    straddle_space_leak.push_str(" secret_word")
+    push_repeat(mut straddle_space_leak, 'b', 16_400)
+    straddle_space_leak.push_str("\n")
+    check_bare_stream_parity(straddle_space_leak.into_vec(), 65_536, "TOKEN=[REDACTED]\n", [7u64, 64, 4096])
+
+    // 5. Multi-word secrets and embedded punctuation fail closed identically to one-shot (ZERO secret leaks).
+    for (prefix, suffix) in [
+        ("TOKEN=foo ", " DEBUG=1\n"),
+        ("TOKEN=", " my secret\n"),
+        ("TOKEN=", ";w0rd\n"),
+        ("TOKEN=", "|w0rd\n"),
+        ("TOKEN=", "&w0rd\n"),
+        ("TOKEN=", "#123\n"),
+    ] {
+        let buf = std.bytes.Bytes.with_capacity(65_600)
+        buf.push_str(prefix)
+        push_repeat(mut buf, 'a', 65_536)
+        buf.push_str(suffix)
+        check_bare_stream_parity(buf.into_vec(), 65_536, "TOKEN=[REDACTED]\n", [7u64, 64, 4096])
+    }
+
+    // 6. CRLF, EOF without newline, inline/paren/flag/query/element, PEM, and oversized Bearer/shape tokens.
+    let crlf = std.bytes.Bytes.with_capacity(65_600)
+    crlf.push_str("TOKEN=")
+    push_repeat(mut crlf, 'a', 65_536)
+    crlf.push_str(";\r\n")
+    check_bare_stream_parity(crlf.into_vec(), 65_536, "TOKEN=[REDACTED];\r\n", [1u64, 7, 64, 4096])
+
+    let eof_assign = std.bytes.Bytes.with_capacity(65_600)
+    eof_assign.push_str("TOKEN=")
+    push_repeat(mut eof_assign, 'a', 65_536)
+    eof_assign.push_str(" DEBUG=1")
+    check_bare_stream_parity(eof_assign.into_vec(), 65_536, "TOKEN=[REDACTED] DEBUG=1", [7u64, 64, 4096])
+
+    let paren_bare = std.bytes.Bytes.with_capacity(65_600)
+    paren_bare.push_str("foo(password=")
+    push_repeat(mut paren_bare, 'a', 65_536)
+    paren_bare.push_str(", token=hunter2)\n")
+    check_bare_stream_parity(paren_bare.into_vec(), 65_536, "foo(password=[REDACTED], token=[REDACTED])\n", [7u64, 64, 4096])
+
+    let flag_bare = std.bytes.Bytes.with_capacity(65_600)
+    flag_bare.push_str("cli --token ")
+    push_repeat(mut flag_bare, 'a', 65_536)
+    flag_bare.push_str(" --next 1\n")
+    check_bare_stream_parity(flag_bare.into_vec(), 65_536, "cli --token [REDACTED] --next 1\n", [7u64, 64, 4096])
+
+    let query_bare = std.bytes.Bytes.with_capacity(65_600)
+    query_bare.push_str("https://host/p?token=")
+    push_repeat(mut query_bare, 'a', 65_536)
+    query_bare.push_str("&user=bob\n")
+    check_bare_stream_parity(query_bare.into_vec(), 65_536, "https://host/p?token=[REDACTED]&user=bob\n", [7u64, 64, 4096])
+
+    let bearer = std.bytes.Bytes.with_capacity(65_600)
+    bearer.push_str("x Bearer ")
+    push_repeat(mut bearer, 'a', 65_536)
+    bearer.push_str(" next\n")
+    check_bare_stream_parity(bearer.into_vec(), 65_536, "x Bearer [REDACTED] next\n", [7u64, 64, 4096])
+
+    let auth_bearer = std.bytes.Bytes.with_capacity(65_600)
+    auth_bearer.push_str("Authorization: Bearer ")
+    push_repeat(mut auth_bearer, 'a', 65_536)
+    auth_bearer.push_str(" next\n")
+    check_bare_stream_parity(auth_bearer.into_vec(), 65_536, "Authorization: [REDACTED]\n", [7u64, 64, 4096])
+
+    let ghp_val = std.bytes.Bytes.with_capacity(65_600)
+    ghp_val.push_str("TOKEN=ghp_")
+    push_repeat(mut ghp_val, 'a', 65_536)
+    ghp_val.push_str("!extra DEBUG=1\n")
+    check_bare_stream_parity(ghp_val.into_vec(), 65_536, "TOKEN=[REDACTED] DEBUG=1\n", [7u64, 64, 4096])
+
+    let pem_big = std.bytes.Bytes.with_capacity(70_100)
+    pem_big.push_str("-----BEGIN RSA PRIVATE KEY-----\n")
+    push_repeat(mut pem_big, 'A', 70_000)
+    pem_big.push_str("\n-----END RSA PRIVATE KEY-----\nafter = 1\n")
+    check_bare_stream_parity(pem_big.into_vec(), 65_536, "[REDACTED]\nafter = 1\n", [64u64, 4096])
+}
+
 /// Printable ASCII from the tape,the awkward characters more often, with `Q7` at both ends to look for.
 fn nasty(mut t: std.Tape, spaces: bool) -> str {
     let hard = "@:/?#)('\"\\&=;,]}[{<>`$$|+-_%!*~^."

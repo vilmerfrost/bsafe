@@ -203,7 +203,7 @@ class Api {
 test "extract: Vue" {
     let text = "<template>\n  <Row @click=\"go()\">don't</Row>\n</template>\n<script setup lang=\"ts\">\nimport Row from './Row.vue'\nconst props = defineProps<{ id: string }>()\nfunction go() {\n  fetch('/api/rows')\n}\n</script>\n<style>\n.a { }\n</style>\n"
     expect("src/ui/Table.vue", text, [
-        "Class Table 1-13 pub", "Const Table.props 6-6", "Fn Table.go 7-9", "import src/ui/Row as Row 5 relative", "Direct Table.go > fetch 8", "Route Table.go > /api/rows 8",
+        "Class Table 1-13 pub", "Const Table.props 6-6", "Fn Table.go 7-9", "import src/ui/Row as Row 5 relative", "Direct - > defineProps 6", "Direct Table.go > fetch 8", "Route Table.go > /api/rows 8",
     ])
 }
 
@@ -539,6 +539,51 @@ test "extract: forward JSX stack never crosses statements and handles JSX text, 
     expect("qa7.tsx", "const v = <number>f(); real()\n", ["Const v 1-1", "Direct - > f 1", "Direct - > real 1"])
     expect("qa7.tsx", "const v = <Comp<T>>fake(){f()}</Comp>; real()\n", ["Const v 1-1", "Direct - > f 1", "Direct - > real 1"])
     expect("qa7.tsx", "const v = <b title=\"one\ntwo\">fake(){f()}</b>; real()\n", ["Const v 1-2", "Direct - > f 2", "Direct - > real 2"])
+}
+
+test "extract: TypeScript generic object/arrow type args and optional-chaining calls" {
+    // Controls and exact Cold Astra Stress Test #4 repros.
+    expect("x.ts", "live<T>()\n", ["Direct - > live 1"])
+    expect("x.ts", "api.live<T>()\n", ["Method - > api.live 1"])
+    expect("x.ts", "live<{}>()\n", ["Direct - > live 1"])
+    expect("x.ts", "live<()=>T>()\n", ["Direct - > live 1"])
+    expect("x.ts", "live<() => T>()\n", ["Direct - > live 1"])
+    expect("x.ts", "api.live?.()\n", ["Method - > api.live 1"])
+    expect("x.ts", "live?.()\n", ["Direct - > live 1"])
+    expect("x.ts", "api.live?.<T>()\n", ["Method - > api.live 1"])
+
+    // Richer TypeScript generic arguments and chained optional calls.
+    expect("rich.ts", "live<{ a: number; b?: string }>()\n", ["Direct - > live 1"])
+    expect("rich.ts", "api.live<Record<string, () => void>>()\n", ["Method - > api.live 1"])
+    expect("rich.ts", "api.live?.<{ a: number }>()\n", ["Method - > api.live 1"])
+    expect("rich.ts", "api.live?.<() => T>()\n", ["Method - > api.live 1"])
+    expect("rich.ts", "a?.b?.c?.()\n", ["Method - > a.b.c 1"])
+    expect("rich.ts", "api.get?.(\"/v1/users\")\n", ["Method - > api.get 1", "Route - > /v1/users 1"])
+    expect("rich.tsx", "const x = live<{ a: number }>() + live<() => T>() + api.live?.()\n", [
+        "Const x 1-1", "Direct - > live 1", "Direct - > live 1", "Method - > api.live 1",
+    ])
+
+    // Post-call division continues to lex cleanly after generic object/arrow args and optional calls.
+    expect("div.ts", "live<{}>() / g() / 2\nlive<()=>T>() / h() / 2\napi.live?.() / k() / 2\n", [
+        "Direct - > live 1", "Direct - > g 1",
+        "Direct - > live 2", "Direct - > h 2",
+        "Method - > api.live 3", "Direct - > k 3",
+    ])
+
+    // Negative binary-comparison controls must NEVER false-match as generic calls.
+    for neg in [
+        "a < {} && b > (c)\n",
+        "a < b && c > (d)\n",
+        "a < b || c > (d)\n",
+        "a < {} || b > (c)\n",
+        "a < b ? c : d > (e)\n",
+        "a < b + c > (d)\n",
+        "a < b; c > (d)\n",
+        "a < b == c > (d)\n",
+        "a < (b + c) && d > (e)\n",
+    ] {
+        std.test.assert_eq(neg, shown(facts("neg.ts", neg)?), "")
+    }
 }
 
 test "extract: 10000 randomized delimiter, JSX, and TS generic fuzz inputs never underflow or hang" {

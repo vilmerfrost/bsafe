@@ -38,11 +38,72 @@ priv struct SwallowQuote {
     last_cr: bool,
 }
 
+/// Maximum lookahead buffered while deciding a shell/assignment boundary inside an oversized bare secret.
+const MAX_BARE_PENDING: u64 = 1024
+
+@derive(Copy, Eq)
+priv enum BareMode {
+    DropEol,
+    WholeShell,
+    Bare,
+    List,
+    TokenBearer,
+    TokenAws,
+    TokenShape,
+}
+
+@derive(Copy, Eq)
+priv enum PendingKind {
+    None,
+    Semi,
+    Comma,
+    CloseDelim,
+    AfterBlank,
+    TokenDot,
+}
+
+@derive(Copy, Eq)
+priv enum BlankDecision {
+    NeedMore,
+    MatchShell,
+    MatchPair,
+    Fail,
+}
+
+/// Active mid-line swallowing state when an unquoted secret value or token exceeds `max_line`.
+priv struct SwallowBare {
+    mode: BareMode,
+    tie: Tie,
+    colon: bool,
+    enclosing: u8,
+    open_quote: u8,
+    open_parens: u64,
+    open_braces: u64,
+    slashes: u64,
+    local_parens: u64,
+    local_braces: u64,
+    list_depth: u64,
+    inner_quote: u8,
+    inner_slashes: u64,
+    inner_triple: bool,
+    inner_triple_seen: u8,
+    maybe_apostrophe: bool,
+    prev_byte: u8,
+    has_prev: bool,
+    auth_head: [u8; 10],
+    auth_len: u8,
+    pend: PendingKind,
+    pend_has_sep: bool,
+    pend_blank_end: u64,
+    pend_cr: bool,
+    last_cr: bool,
+}
+
 /// Redacts a stream. Pass chunks to `feed` as they come, cut anywhere, then call `finish` once.
 pub struct Redactor {
     priv line: std.bytes.Bytes,
     priv max_line: u64,
-    /// Inside a line that was longer than `max_line` (tiny hard limit) or whose unclosed secret reached a flush boundary.
+    /// Inside a line that was longer than `max_line` (tiny hard limit `< STREAM_MIN_WINDOW`).
     priv dropping: bool,
     /// Lines that look like base64, until it is known whether they end in a private key footer.
     priv held: std.bytes.Bytes,
@@ -63,12 +124,14 @@ pub struct Redactor {
     priv mid_slashes: u64,
     priv mid_parens: u64,
     priv mid_braces: u64,
-    /// Set by `hide_value` during a mid-line flush when an unclosed bare/whole secret ran to the flush boundary.
-    priv mid_unclosed: bool,
     /// Inside an oversized line that is part of a YAML block (`r.block is .Some(_)`): drop through its `\n`.
     priv mid_in_block: bool,
     /// Active quoted secret value that exceeded a mid-line flush boundary; swallow until its matching closing quote.
     priv mid_swallow: Option<SwallowQuote>,
+    /// Active unquoted secret value or token that exceeded a mid-line flush boundary; swallow until its boundary.
+    priv mid_bare: Option<SwallowBare>,
+    /// Bounded lookahead buffer (`<= MAX_BARE_PENDING`) for boundaries split across chunks during `mid_bare`.
+    priv bare_pending: std.bytes.Bytes,
 }
 
 pub fn Redactor.new() -> Redactor { Redactor.with_max_line(MAX_LINE) }
@@ -80,8 +143,8 @@ pub fn Redactor.with_max_line(bytes: u64) -> Redactor {
         line: std.bytes.Bytes.new(), max_line: bytes, dropping: false, held: std.bytes.Bytes.new(),
         pem: false, quote: .None, block: .None, named: 0,
         mid_line: false, mid_has_text: false, mid_alnum: false,
-        mid_quote: 0, mid_slashes: 0, mid_parens: 0, mid_braces: 0, mid_unclosed: false, mid_in_block: false,
-        mid_swallow: .None,
+        mid_quote: 0, mid_slashes: 0, mid_parens: 0, mid_braces: 0, mid_in_block: false,
+        mid_swallow: .None, mid_bare: .None, bare_pending: std.bytes.Bytes.new(),
     }
 }
 
@@ -93,9 +156,10 @@ priv fn reset_mid(mut r: Redactor) {
     r.mid_slashes = 0
     r.mid_parens = 0
     r.mid_braces = 0
-    r.mid_unclosed = false
     r.mid_in_block = false
     r.mid_swallow = .None
+    r.mid_bare = .None
+    r.bare_pending.clear()
 }
 
 @derive(Copy)
@@ -305,6 +369,630 @@ priv fn swallow_quoted(mut r: Redactor, data: [u8], from: u64, end: u64, mut out
     end
 }
 
+/// Classifies bytes `tok` immediately following blank(s) inside an unquoted secret value.
+priv fn classify_after_blank(tok: [u8], allow_shell: bool, allow_eq: bool, allow_colon: bool, is_whole_shell: bool, at_eol: bool) -> BlankDecision {
+    if tok.len() == 0 {
+        return if at_eol && is_whole_shell { .MatchShell } else if at_eol { .Fail } else { .NeedMore }
+    }
+    let b0 = tok[0]
+    if allow_shell {
+        if b0 == '#' { return .MatchShell }
+        if b0 == ';' {
+            if tok.len() == 1 { return if at_eol { .MatchShell } else { .NeedMore } }
+            return if is_blank(tok[1]) { .MatchShell } else { .Fail }
+        }
+        if b0 == '&' {
+            if tok.len() == 1 { return if at_eol { .MatchShell } else { .NeedMore } }
+            if tok[1] == '&' {
+                if tok.len() == 2 { return if at_eol { .MatchShell } else { .NeedMore } }
+                return if is_blank(tok[2]) { .MatchShell } else { .Fail }
+            }
+            return if is_blank(tok[1]) || tok[1] == '>' { .MatchShell } else { .Fail }
+        }
+        if b0 == '|' {
+            if tok.len() == 1 { return if at_eol { .MatchShell } else { .NeedMore } }
+            if tok[1] == '|' || tok[1] == '&' {
+                if tok.len() == 2 { return if at_eol { .MatchShell } else { .NeedMore } }
+                return if is_blank(tok[2]) { .MatchShell } else { .Fail }
+            }
+            return if is_blank(tok[1]) { .MatchShell } else { .Fail }
+        }
+        if b0 == '>' || b0 == '<' {
+            if tok.len() == 1 { return if at_eol { .Fail } else { .NeedMore } }
+            let b1 = tok[1]
+            let ok = is_blank(b1) || b1 == '>' || b1 == '<' || b1 == '&' || b1 == '/' || b1 == '.'
+            return if ok { .MatchShell } else { .Fail }
+        }
+        if std.text.is_ascii_digit(b0) {
+            if tok.len() == 1 { return if at_eol { .Fail } else { .NeedMore } }
+            if tok[1] == '>' || tok[1] == '<' { return .MatchShell }
+        }
+    }
+    if is_whole_shell {
+        if !allow_eq || !is_ident_start(b0) { return .Fail }
+        let k: u64 = 1
+        while k < tok.len() && (is_word(tok[k]) || tok[k] == '.') { k += 1 }
+        if k == tok.len() { return if at_eol { .Fail } else { .NeedMore } }
+        if tok[k] == '=' {
+            if k + 1 == tok.len() { return if at_eol { .MatchPair } else { .NeedMore } }
+            return if tok[k + 1] == '=' || tok[k + 1] == '>' { .Fail } else { .MatchPair }
+        }
+        return .Fail
+    }
+    if !allow_eq && !allow_colon { return .Fail }
+    let k: u64 = 0
+    while k < tok.len() && (is_word(tok[k]) || tok[k] == '.') { k += 1 }
+    if k == 0 { return .Fail }
+    if k == tok.len() { return if at_eol { .Fail } else { .NeedMore } }
+    if allow_eq && tok[k] == '=' { return .MatchPair }
+    if allow_colon && tok[k] == ':' {
+        if k + 1 == tok.len() { return if at_eol { .MatchPair } else { .NeedMore } }
+        if tok[k + 1] == ':' { return .Fail }
+        if tok[k + 1] == '/' {
+            if k + 2 == tok.len() { return if at_eol { .MatchPair } else { .NeedMore } }
+            return if tok[k + 2] == '/' { .Fail } else { .MatchPair }
+        }
+        return .MatchPair
+    }
+    .Fail
+}
+
+priv fn blank_swallow_bare(mode: BareMode, tie: Tie, colon: bool, enclosing: u8, open: Quotes) -> SwallowBare {
+    SwallowBare {
+        mode, tie, colon, enclosing,
+        open_quote: open.active, open_parens: open.parens, open_braces: open.braces,
+        slashes: 0, local_parens: 0, local_braces: 0, list_depth: 0,
+        inner_quote: 0, inner_slashes: 0, inner_triple: false, inner_triple_seen: 0,
+        maybe_apostrophe: false, prev_byte: 0, has_prev: false,
+        auth_head: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], auth_len: 0,
+        pend: .None, pend_has_sep: false, pend_blank_end: 0, pend_cr: false, last_cr: false,
+    }
+}
+
+priv fn sw_record_auth(mut sw: SwallowBare, b: u8) {
+    if sw.auth_len < 10 {
+        sw.auth_head[sw.auth_len.to_u64()] = b
+        sw.auth_len += 1
+    }
+}
+
+priv fn sw_record_auth_slice(mut sw: SwallowBare, data: [u8]) {
+    let i: u64 = 0
+    while i < data.len() && sw.auth_len < 10 {
+        sw.auth_head[sw.auth_len.to_u64()] = data[i]
+        sw.auth_len += 1
+        i += 1
+    }
+}
+
+priv fn sw_is_auth_scheme(sw: SwallowBare) -> bool {
+    let n = sw.auth_len.to_u64()
+    if n < 10 { is_auth_scheme(sw.auth_head[0..n]) } else { std.bytes.eq_ignore_ascii_case(sw.auth_head, 0, 5, "aws4-") }
+}
+
+priv fn sw_drop_eol(s: [u8], from: u64, open: Quotes) -> SwallowBare {
+    let sw = blank_swallow_bare(.DropEol, .Whole, false, 0, open)
+    if s.len() > from { sw.last_cr = s[s.len() - 1] == '\r' }
+    sw
+}
+
+priv fn sw_token(mode: BareMode, prev: u8, with_dot: bool, mut pending: std.bytes.Bytes) -> SwallowBare {
+    pending.clear()
+    let sw = blank_swallow_bare(mode, .Inside, false, 0, Quotes { at: 0, active: 0, slashes: 0, parens: 0, braces: 0 })
+    sw.prev_byte = prev
+    sw.has_prev = true
+    if with_dot {
+        sw.pend = .TokenDot
+        pending.push_byte('.')
+    }
+    sw
+}
+
+priv fn sw_list(s: [u8], from: u64, open: Quotes) -> SwallowBare {
+    let sw = blank_swallow_bare(.List, .Whole, true, 0, open)
+    let i = from
+    while i < s.len() {
+        let b = s[i]
+        if sw.inner_quote != 0 {
+            if sw.inner_triple {
+                if b == sw.inner_quote {
+                    sw.inner_triple_seen += 1
+                    if sw.inner_triple_seen == 3 { sw.inner_quote = 0; sw.inner_triple = false; sw.inner_triple_seen = 0 }
+                } else { sw.inner_triple_seen = 0 }
+            } else if b == '\\' { sw.inner_slashes += 1 }
+            else {
+                if b == sw.inner_quote && sw.inner_slashes % 2 == 0 { sw.inner_quote = 0 }
+                sw.inner_slashes = 0
+            }
+        } else if quote_at(s, i) is .Some(q) && q.escapes == 0 {
+            sw.inner_quote = q.ch
+            sw.inner_triple = q.triple
+            sw.inner_triple_seen = 0
+            sw.inner_slashes = 0
+            i += quote_len(q)
+            continue
+        } else if b == '\\' {
+            while i < s.len() && s[i] == '\\' { i += 1 }
+            sw.last_cr = false
+            continue
+        } else if b == '[' { sw.list_depth += 1 }
+        else if b == ']' && sw.list_depth > 0 { sw.list_depth -= 1 }
+        sw.last_cr = b == '\r'
+        i += 1
+    }
+    sw
+}
+
+priv fn exit_bare(mut r: Redactor, sw: SwallowBare, emit_from: u64) {
+    let pend = std.mem.take(mut r.bare_pending)
+    let prev_alnum = if emit_from > 0 && emit_from <= pend.len() {
+        std.text.is_ascii_alnum(pend.byte(emit_from - 1))
+    } else {
+        sw.has_prev && std.text.is_ascii_alnum(sw.prev_byte)
+    }
+    if emit_from < pend.len() { r.line.push_bytes(pend.view_range(emit_from, pend.len())) }
+    if sw.pend_cr { r.line.push_byte('\r') }
+    r.mid_bare = .None
+    r.mid_alnum = prev_alnum
+    r.mid_quote = sw.open_quote
+    r.mid_slashes = 0
+    r.mid_parens = sw.open_parens
+    r.mid_braces = sw.open_braces
+}
+
+priv fn fail_after_blank(mut sw: SwallowBare, mut pending: std.bytes.Bytes, b: u8) -> bool {
+    if sw.mode == .WholeShell {
+        sw.mode = .DropEol
+        sw.pend = .None
+        sw.pend_cr = false
+        pending.clear()
+        sw.last_cr = b == '\r'
+        return true
+    }
+    if pending.len() > 0 {
+        sw_record_auth_slice(mut sw, pending)
+        sw.prev_byte = if sw.pend_cr { '\r' } else { pending.byte(pending.len() - 1) }
+        sw.has_prev = true
+    }
+    sw.slashes = 0
+    sw.pend = .None
+    sw.pend_cr = false
+    pending.clear()
+    false
+}
+
+priv fn step_bare_pending(mut sw: SwallowBare, mut pending: std.bytes.Bytes, b: u8) -> (bool, bool, u64) {
+    // Returns (exited, consumed_b, emit_from).
+    match sw.pend {
+        .None => (false, false, 0),
+        .TokenDot => {
+            if is_word(b) {
+                pending.clear()
+                sw.pend = .None
+                sw.prev_byte = b
+                sw.has_prev = true
+                sw.last_cr = false
+                return (false, true, 0)
+            }
+            (true, false, 0)
+        },
+        .Semi => {
+            if sw.pend_cr {
+                sw_record_auth_slice(mut sw, pending)
+                sw_record_auth(mut sw, '\r')
+                pending.clear()
+                sw.pend = .None
+                sw.pend_cr = false
+                sw.prev_byte = '\r'
+                sw.has_prev = true
+                sw.slashes = 0
+                return (false, false, 0)
+            }
+            if is_blank(b) { return (true, false, 0) }
+            if b == '\r' { sw.pend_cr = true; sw.last_cr = true; return (false, true, 0) }
+            sw_record_auth_slice(mut sw, pending)
+            pending.clear()
+            sw.pend = .None
+            sw.prev_byte = ';'
+            sw.has_prev = true
+            sw.slashes = 0
+            (false, false, 0)
+        },
+        .Comma => {
+            if is_blank(b) {
+                pending.push_byte(b)
+                sw.pend = .AfterBlank
+                sw.pend_has_sep = true
+                sw.pend_blank_end = 0
+                sw.pend_cr = false
+                sw.last_cr = false
+                return (false, true, 0)
+            }
+            let c = pending.byte(0)
+            sw_record_auth(mut sw, c)
+            pending.clear()
+            sw.pend = .None
+            sw.prev_byte = c
+            sw.has_prev = true
+            sw.slashes = 0
+            (false, false, 0)
+        },
+        .CloseDelim => {
+            if pending.len() == 1 {
+                if is_space(b) || b == ',' || b == ';' || b == ')' || b == ']' || b == '}' || b == '>' || b == ':' || b == '&' || b == 27 {
+                    return (true, false, 0)
+                }
+                if b == '\\' || b == '/' {
+                    pending.push_byte(b)
+                    sw.last_cr = false
+                    return (false, true, 0)
+                }
+                let delim = pending.byte(0)
+                sw_record_auth(mut sw, delim)
+                pending.clear()
+                sw.pend = .None
+                if is_quote(delim) {
+                    let apos = delim == '\'' && sw.has_prev && std.text.is_ascii_alpha(sw.prev_byte) && std.text.is_ascii_alpha(b)
+                    if !apos { sw.inner_quote = delim; sw.inner_slashes = 0 }
+                }
+                sw.prev_byte = delim
+                sw.has_prev = true
+                sw.slashes = 0
+                return (false, false, 0)
+            }
+            let second = pending.byte(1)
+            let ok = if second == '\\' { b == 'n' || b == 'r' || b == 't' } else { b == '>' }
+            if ok { return (true, false, 0) }
+            let delim = pending.byte(0)
+            sw_record_auth_slice(mut sw, pending)
+            pending.clear()
+            sw.pend = .None
+            if is_quote(delim) {
+                sw.inner_quote = delim
+                sw.inner_slashes = if second == '\\' { 1 } else { 0 }
+            } else {
+                sw.slashes = if second == '\\' { 1 } else { 0 }
+            }
+            sw.prev_byte = second
+            sw.has_prev = true
+            (false, false, 0)
+        },
+        .AfterBlank => {
+            let is_whole = sw.mode == .WholeShell
+            let allow_shell = is_whole || (!sw.colon && sw.open_quote == 0 && sw.enclosing == 0 && sw.local_parens == 0 && sw.local_braces == 0 && sw.slashes % 2 == 0)
+            let allow_eq = !sw_is_auth_scheme(sw)
+            let allow_colon = !is_whole && sw.colon && sw.pend_has_sep
+            if sw.pend_cr {
+                let consumed = fail_after_blank(mut sw, mut pending, b)
+                return (false, consumed, 0)
+            }
+            if b == '\r' {
+                let tok_start = if sw.pend_blank_end > 0 { sw.pend_blank_end } else { pending.len() }
+                let dec = classify_after_blank(pending.view_range(tok_start, pending.len()), allow_shell, allow_eq, allow_colon, is_whole, true)
+                if dec == .MatchShell || dec == .MatchPair {
+                    sw.pend_cr = true
+                    sw.last_cr = true
+                    return (false, true, 0)
+                }
+                let consumed = fail_after_blank(mut sw, mut pending, b)
+                return (false, consumed, 0)
+            }
+            if sw.pend_blank_end == 0 && is_blank(b) {
+                if pending.len() >= MAX_BARE_PENDING {
+                    let consumed = fail_after_blank(mut sw, mut pending, b)
+                    return (false, consumed, 0)
+                }
+                pending.push_byte(b)
+                sw.last_cr = false
+                return (false, true, 0)
+            }
+            if sw.pend_blank_end == 0 { sw.pend_blank_end = pending.len() }
+            if pending.len() >= MAX_BARE_PENDING {
+                let consumed = fail_after_blank(mut sw, mut pending, b)
+                return (false, consumed, 0)
+            }
+            pending.push_byte(b)
+            sw.last_cr = false
+            let dec = classify_after_blank(pending.view_range(sw.pend_blank_end, pending.len()), allow_shell, allow_eq, allow_colon, is_whole, false)
+            match dec {
+                .NeedMore => (false, true, 0),
+                .MatchShell => (true, true, if sw.pend_has_sep { 1 } else { 0 }),
+                .MatchPair => (true, true, 0),
+                .Fail => {
+                    pending.truncate(pending.len() - 1)
+                    let consumed = fail_after_blank(mut sw, mut pending, b)
+                    (false, consumed, 0)
+                },
+            }
+        },
+    }
+}
+
+priv fn step_bare_normal(mut sw: SwallowBare, mut pending: std.bytes.Bytes, b: u8) -> (bool, bool, u64) {
+    // Returns (exited, consumed_b, emit_from).
+    match sw.mode {
+        .DropEol => { sw.last_cr = b == '\r'; return (false, true, 0) },
+        .TokenBearer => {
+            if is_word(b) || b == '.' || b == '~' || b == '+' || b == '/' || b == '=' {
+                sw.prev_byte = b; sw.has_prev = true; sw.last_cr = false
+                return (false, true, 0)
+            }
+            return (true, false, 0)
+        },
+        .TokenAws => {
+            if std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) {
+                sw.prev_byte = b; sw.has_prev = true; sw.last_cr = false
+                return (false, true, 0)
+            }
+            return (true, false, 0)
+        },
+        .TokenShape => {
+            if is_word(b) { sw.prev_byte = b; sw.has_prev = true; sw.last_cr = false; return (false, true, 0) }
+            if b == '.' { pending.push_byte('.'); sw.pend = .TokenDot; sw.last_cr = false; return (false, true, 0) }
+            return (true, false, 0)
+        },
+        .List => {
+            if sw.inner_quote != 0 {
+                if sw.inner_triple {
+                    if b == sw.inner_quote {
+                        sw.inner_triple_seen += 1
+                        if sw.inner_triple_seen == 3 { sw.inner_quote = 0; sw.inner_triple = false; sw.inner_triple_seen = 0 }
+                    } else { sw.inner_triple_seen = 0 }
+                } else if b == '\\' { sw.inner_slashes += 1 }
+                else {
+                    if b == sw.inner_quote && sw.inner_slashes % 2 == 0 { sw.inner_quote = 0 }
+                    sw.inner_slashes = 0
+                }
+                sw.last_cr = b == '\r'
+                return (false, true, 0)
+            }
+            if b == '\\' { sw.slashes += 1; sw.last_cr = false; return (false, true, 0) }
+            if is_quote(b) && sw.slashes == 0 { sw.inner_quote = b; sw.inner_slashes = 0; sw.inner_triple = false; sw.last_cr = false; return (false, true, 0) }
+            sw.slashes = 0
+            if b == '[' { sw.list_depth += 1 }
+            else if b == ']' {
+                if sw.list_depth <= 1 {
+                    sw.list_depth = 0
+                    sw.prev_byte = ']'
+                    sw.has_prev = true
+                    return (true, true, 0)
+                }
+                sw.list_depth -= 1
+            }
+            sw.last_cr = b == '\r'
+            return (false, true, 0)
+        },
+        .WholeShell | .Bare => {},
+    }
+    if sw.maybe_apostrophe {
+        sw.maybe_apostrophe = false
+        if !std.text.is_ascii_alpha(b) {
+            sw.inner_quote = '\''
+            sw.inner_slashes = 0
+        }
+    }
+    if sw.inner_quote != 0 {
+        if b == '\\' { sw.inner_slashes += 1 }
+        else {
+            if b == sw.inner_quote && sw.inner_slashes % 2 == 0 { sw.inner_quote = 0 }
+            sw.inner_slashes = 0
+        }
+        sw_record_auth(mut sw, b)
+        sw.prev_byte = b
+        sw.has_prev = true
+        sw.slashes = 0
+        sw.last_cr = b == '\r'
+        return (false, true, 0)
+    }
+    if sw.mode == .WholeShell {
+        if b == '(' { sw.local_parens += 1 }
+        else if b == ')' && sw.local_parens > 0 { sw.local_parens -= 1 }
+        else if b == '{' { sw.local_braces += 1 }
+        else if b == '}' && sw.local_braces > 0 { sw.local_braces -= 1 }
+        if sw.local_parens == 0 && sw.local_braces == 0 && sw.slashes % 2 == 0 {
+            if b == ';' {
+                pending.push_byte(';')
+                sw.pend = .Semi
+                sw.pend_cr = false
+                sw.last_cr = false
+                return (false, true, 0)
+            }
+            if is_blank(b) {
+                pending.push_byte(b)
+                sw.pend = .AfterBlank
+                sw.pend_has_sep = false
+                sw.pend_blank_end = 0
+                sw.pend_cr = false
+                sw.last_cr = false
+                return (false, true, 0)
+            }
+        }
+        if sw.slashes % 2 == 0 && is_quote(b) {
+            if b == '\'' && sw.has_prev && std.text.is_ascii_alpha(sw.prev_byte) {
+                sw.maybe_apostrophe = true
+            } else {
+                sw.inner_quote = b
+                sw.inner_slashes = 0
+            }
+            sw_record_auth(mut sw, b)
+            sw.prev_byte = b
+            sw.has_prev = true
+            sw.slashes = 0
+            sw.last_cr = false
+            return (false, true, 0)
+        }
+        sw_record_auth(mut sw, b)
+        sw.slashes = if b == '\\' { sw.slashes + 1 } else { 0 }
+        sw.prev_byte = b
+        sw.has_prev = true
+        sw.last_cr = b == '\r'
+        return (false, true, 0)
+    }
+    // `BareMode.Bare` (`Tie.Inside`, `Tie.Flag`, `Tie.Query`, `Tie.Element`, `Tie.Json`).
+    if sw.tie is .Element && b == '<' { return (true, false, 0) }
+    if sw.tie is .Query && (b == '&' || b == '#') { return (true, false, 0) }
+    if sw.tie is .Json && sw.enclosing == 0 && (b == ',' || b == '}' || b == ']') { return (true, false, 0) }
+    if b == '(' { sw.local_parens += 1 }
+    else if b == ')' {
+        if sw.local_parens > 0 { sw.local_parens -= 1 }
+        else if sw.tie is .Inside && sw.open_quote == 0 && sw.enclosing == 0 && sw.open_parens > 0 {
+            pending.push_byte(')')
+            sw.pend = .CloseDelim
+            sw.last_cr = false
+            return (false, true, 0)
+        }
+    } else if b == '{' { sw.local_braces += 1 }
+    else if b == '}' {
+        if sw.local_braces > 0 { sw.local_braces -= 1 }
+        else if sw.tie is .Inside && sw.open_quote == 0 && sw.enclosing == 0 && sw.open_braces > 0 {
+            pending.push_byte('}')
+            sw.pend = .CloseDelim
+            sw.last_cr = false
+            return (false, true, 0)
+        }
+    }
+    if sw.tie is .Inside && !sw.colon && sw.open_quote == 0 && sw.enclosing == 0 && sw.local_parens == 0 && sw.local_braces == 0 && sw.slashes % 2 == 0 {
+        if b == ';' {
+            pending.push_byte(';')
+            sw.pend = .Semi
+            sw.pend_cr = false
+            sw.last_cr = false
+            return (false, true, 0)
+        }
+    }
+    if sw.tie is .Inside && (b == ',' || b == ';') {
+        pending.push_byte(b)
+        sw.pend = .Comma
+        sw.last_cr = false
+        return (false, true, 0)
+    }
+    if is_blank(b) {
+        if sw.tie is .Flag | .Query { return (true, false, 0) }
+        if sw.tie is .Inside {
+            pending.push_byte(b)
+            sw.pend = .AfterBlank
+            sw.pend_has_sep = false
+            sw.pend_blank_end = 0
+            sw.pend_cr = false
+            sw.last_cr = false
+            return (false, true, 0)
+        }
+    }
+    if sw.slashes % 2 == 0 && is_quote(b) {
+        let closes_outer = if sw.enclosing != 0 { b == sw.enclosing } else { !(sw.tie is .Json) && sw.open_quote != 0 && b == sw.open_quote }
+        if closes_outer {
+            pending.push_byte(b)
+            sw.pend = .CloseDelim
+            sw.last_cr = false
+            return (false, true, 0)
+        }
+        if b == '\'' && sw.has_prev && std.text.is_ascii_alpha(sw.prev_byte) {
+            sw.maybe_apostrophe = true
+        } else {
+            sw.inner_quote = b
+            sw.inner_slashes = 0
+        }
+        sw_record_auth(mut sw, b)
+        sw.prev_byte = b
+        sw.has_prev = true
+        sw.slashes = 0
+        sw.last_cr = false
+        return (false, true, 0)
+    }
+    sw_record_auth(mut sw, b)
+    sw.slashes = if b == '\\' { sw.slashes + 1 } else { 0 }
+    sw.prev_byte = b
+    sw.has_prev = true
+    sw.last_cr = b == '\r'
+    (false, true, 0)
+}
+
+/// Runs the bare-value swallow state machine over `data[from..end]`, exiting and restoring any boundary bytes into
+/// `r.line` as soon as the secret value terminates.
+priv fn swallow_bare(mut r: Redactor, data: [u8], from: u64, end: u64) -> u64 {
+    let .Some(sw) = std.mem.take(mut r.mid_bare) else { return from }
+    let i = from
+    while i < end {
+        let b = data[i]
+        let (exited, consumed, emit_from) = if sw.pend != .None {
+            step_bare_pending(mut sw, mut r.bare_pending, b)
+        } else {
+            step_bare_normal(mut sw, mut r.bare_pending, b)
+        }
+        if exited {
+            let next_i = if consumed { i + 1 } else { i }
+            exit_bare(mut r, sw, emit_from)
+            return next_i
+        }
+        if consumed { i += 1 }
+    }
+    r.mid_bare = .Some(move sw)
+    end
+}
+
+/// Builds the active bare-value swallow state for an unquoted secret value that ran to a mid-line flush boundary.
+priv fn start_swallow_bare(s: [u8], from: u64, tie: Tie, colon: bool, enclosing: u8, open: Quotes, mut pending: std.bytes.Bytes) -> SwallowBare {
+    pending.clear()
+    if tie is .Whole && (colon || open.active != 0 || enclosing != 0) {
+        return sw_drop_eol(s, from, open)
+    }
+    let mode = if tie is .Whole { BareMode.WholeShell } else { BareMode.Bare }
+    let sw = blank_swallow_bare(mode, tie, colon, enclosing, open)
+    let i = from
+    while i < s.len() {
+        let b = s[i]
+        let (exited, consumed, _) = if sw.pend != .None {
+            step_bare_pending(mut sw, mut pending, b)
+        } else {
+            step_bare_normal(mut sw, mut pending, b)
+        }
+        if exited {
+            // `bare_end` already checked `s[from..s.len()]` with `flushing_mid = true`, so fail closed if ever reached.
+            pending.clear()
+            return sw_drop_eol(s, from, open)
+        }
+        if consumed { i += 1 }
+    }
+    sw
+}
+
+/// Resolves an active `SwallowBare` at `\n` (`ended == true`) or `finish()` (`ended == false`).
+priv fn finish_bare_at_eol(mut r: Redactor, ended: bool, mut out: std.bytes.Bytes) {
+    let .Some(sw) = std.mem.take(mut r.mid_bare) else { return }
+    let matched = false
+    let emit_from: u64 = 0
+    match sw.pend {
+        .TokenDot | .Semi => { matched = true },
+        .CloseDelim => {
+            matched = r.bare_pending.len() == 1 || (r.bare_pending.len() == 2 && r.bare_pending.byte(1) == '\\')
+        },
+        .AfterBlank => {
+            let is_whole = sw.mode == .WholeShell
+            let allow_shell = is_whole || (!sw.colon && sw.open_quote == 0 && sw.enclosing == 0 && sw.local_parens == 0 && sw.local_braces == 0 && sw.slashes % 2 == 0)
+            let allow_eq = !sw_is_auth_scheme(sw)
+            let allow_colon = !is_whole && sw.colon && sw.pend_has_sep
+            let tok_start = if sw.pend_blank_end > 0 { sw.pend_blank_end } else { r.bare_pending.len() }
+            let dec = classify_after_blank(r.bare_pending.view_range(tok_start, r.bare_pending.len()), allow_shell, allow_eq, allow_colon, is_whole, true)
+            if dec == .MatchShell {
+                matched = true
+                emit_from = if sw.pend_has_sep { 1 } else { 0 }
+            } else if dec == .MatchPair {
+                matched = true
+            }
+        },
+        .None | .Comma => {},
+    }
+    if matched {
+        exit_bare(mut r, sw, emit_from)
+        let line = std.mem.take(mut r.line)
+        one_line(mut r, line, ended, false, mut out)
+    } else {
+        if sw.last_cr { out.push_byte('\r') }
+        if ended { out.push_byte('\n') }
+    }
+    reset_mid(mut r)
+}
+
 priv fn flush_mid_line(mut r: Redactor, mut out: std.bytes.Bytes) {
     flush_held(mut r, mut out)
     let buf = std.mem.take(mut r.line)
@@ -312,22 +1000,27 @@ priv fn flush_mid_line(mut r: Redactor, mut out: std.bytes.Bytes) {
     let prefix = buf.view_range(0, cut)
     let last_alnum = cut > 0 && std.text.is_ascii_alnum(prefix[cut - 1])
     let has_text = r.mid_has_text || lead(prefix) < cut
-    r.mid_unclosed = false
+    r.mid_bare = .None
+    r.bare_pending.clear()
     one_line(mut r, prefix, false, true, mut out)
     r.mid_line = true
     r.mid_has_text = has_text
     r.mid_alnum = last_alnum
     if r.block is .Some(_) {
+        r.mid_bare = .None
+        r.bare_pending.clear()
         r.mid_in_block = true
         return
     }
-    if r.mid_unclosed {
-        r.dropping = true
-        r.mid_unclosed = false
+    if r.mid_swallow is .Some(_) {
+        r.mid_bare = .None
+        r.bare_pending.clear()
+        let pos = swallow_quoted(mut r, buf, cut, buf.len(), mut out)
+        if pos < buf.len() { r.line.push_bytes(buf.view_range(pos, buf.len())) }
         return
     }
-    if r.mid_swallow is .Some(_) {
-        let pos = swallow_quoted(mut r, buf, cut, buf.len(), mut out)
+    if r.mid_bare is .Some(_) {
+        let pos = swallow_bare(mut r, buf, cut, buf.len())
         if pos < buf.len() { r.line.push_bytes(buf.view_range(pos, buf.len())) }
         return
     }
@@ -360,7 +1053,11 @@ pub fn Redactor.feed(mut r: Redactor, chunk: [u8], mut out: std.bytes.Bytes) {
                         pos = swallow_quoted(mut r, chunk, pos, end, mut out)
                         continue
                     }
-                    let space = r.max_line - r.line.len()
+                    if r.mid_bare is .Some(_) {
+                        pos = swallow_bare(mut r, chunk, pos, end)
+                        continue
+                    }
+                    let space = if r.line.len() < r.max_line { r.max_line - r.line.len() } else { 0 }
                     let take = std.num.min(space, end - pos)
                     if take > 0 {
                         r.line.push_bytes(chunk[pos..pos + take])
@@ -378,6 +1075,7 @@ pub fn Redactor.feed(mut r: Redactor, chunk: [u8], mut out: std.bytes.Bytes) {
             if sw.plain && sw.hashes == 0 { r.quote = .Some(sw.q) }
             reset_mid(mut r)
         }
+        else if r.mid_bare is .Some(_) { finish_bare_at_eol(mut r, true, mut out) }
         else if r.dropping { out.push_byte('\n'); r.dropping = false; reset_mid(mut r) }
         else {
             let line = std.mem.take(mut r.line)
@@ -394,9 +1092,13 @@ pub fn Redactor.feed(mut r: Redactor, chunk: [u8], mut out: std.bytes.Bytes) {
 
 /// Appends the rest and makes the redactor new again.
 pub fn Redactor.finish(mut r: Redactor, mut out: std.bytes.Bytes) {
-    let line = std.mem.take(mut r.line)
-    if line.len() > 0 && !r.dropping && !r.mid_in_block && r.mid_swallow is .None {
-        if r.mid_line { one_line(mut r, line, false, false, mut out) } else { take_line(mut r, line, false, mut out) }
+    if r.mid_bare is .Some(_) {
+        finish_bare_at_eol(mut r, false, mut out)
+    } else {
+        let line = std.mem.take(mut r.line)
+        if line.len() > 0 && !r.dropping && !r.mid_in_block && r.mid_swallow is .None {
+            if r.mid_line { one_line(mut r, line, false, false, mut out) } else { take_line(mut r, line, false, mut out) }
+        }
     }
     flush_held(mut r, mut out)
     r.dropping = false
@@ -460,6 +1162,13 @@ priv fn ends_value(s: [u8], at: u64) -> bool {
     b == ',' || b == ';' || b == ')' || b == ']' || b == '}' || b == '>' || b == ':' || b == '&' || b == 27
 }
 
+priv fn ends_value_mid(s: [u8], at: u64, flushing_mid: bool) -> bool {
+    if !flushing_mid { return ends_value(s, at) }
+    if at >= s.len() { return false }
+    if (s[at] == '\\' || s[at] == '/') && at + 1 == s.len() { return false }
+    ends_value(s, at)
+}
+
 /// The column where the text of a line begins, behind indentation, diff signs, list dashes and line numbers.
 priv fn lead(s: [u8]) -> u64 {
     let i: u64 = 0
@@ -519,7 +1228,7 @@ priv fn one_line(mut r: Redactor, line: [u8], ended: bool, flushing_mid: bool, m
             r.pem = false
             from = edge.to
             if skip_blanks(line, from) == line.len() { return }
-        } else if leaves_pem(line) { r.pem = false } else { return }
+        } else if !r.mid_line && leaves_pem(line) { r.pem = false } else { return }
     }
     if r.quote is .Some(q) {
         let .Some(close) = find_close(line, from, q) else { return }
@@ -537,7 +1246,7 @@ priv fn show_line(mut r: Redactor, line: [u8], ended: bool, flushing_mid: bool, 
     if !r.mid_line { r.named = std.num.max(r.named, 1) - 1 }
     let a = hide_pem(mut r, line[0..end])
     let b = hide_urls(a)
-    let c = hide_tokens(b, r.mid_line && r.mid_alnum)
+    let c = hide_tokens(mut r, b, r.mid_line && r.mid_alnum, flushing_mid)
     hide_values(mut r, c, flushing_mid, mut out)
     out.push_bytes(line[end..])
     if ended { out.push_byte('\n') }
@@ -795,13 +1504,16 @@ priv fn looks_random(s: [u8]) -> bool {
     joined
 }
 
+@derive(Copy)
+priv struct TokenHit { at: u64, to: u64, mode: BareMode }
+
 /// Where the token that begins at `i` ends, if one does.
-priv fn token_at(s: [u8], i: u64) -> Option<Edge> {
+priv fn token_at(s: [u8], i: u64) -> Option<TokenHit> {
     let b = s[i]
     if b == 'A' && (has_at(s, i, "AKIA") || has_at(s, i, "ASIA")) {
         let end = i
         while end < s.len() && (std.text.is_ascii_upper(s[end]) || std.text.is_ascii_digit(s[end])) { end += 1 }
-        return if end - i >= 20 { .Some(Edge { at: i, to: end }) } else { .None }
+        return if end - i >= 20 { .Some(TokenHit { at: i, to: end, mode: .TokenAws }) } else { .None }
     }
     if (b == 'b' || b == 'B') && i + 7 < s.len() && same_word(s[i..i + 6], "bearer") && is_blank(s[i + 6]) {
         let from = skip_blanks(s, i + 6)
@@ -813,18 +1525,18 @@ priv fn token_at(s: [u8], i: u64) -> Option<Edge> {
         if word == end || s[word] == '=' || (dot && word + 1 == end) {
             for prose in BEARER_PROSE { if same_word(s[from..word], prose) { return .None } }
         }
-        return if end > from { .Some(Edge { at: from, to: end }) } else { .None }
+        return if end > from { .Some(TokenHit { at: from, to: end, mode: .TokenBearer }) } else { .None }
     }
     for shape in SHAPES {
         if b != shape.head.byte(0) || !has_at(s, i, shape.head) { continue }
         let from = i + shape.head.len()
         let end = token_run(s, from)
-        if end - from >= shape.least && (!shape.random || looks_random(s[from..end])) { return .Some(Edge { at: i, to: end }) }
+        if end - from >= shape.least && (!shape.random || looks_random(s[from..end])) { return .Some(TokenHit { at: i, to: end, mode: .TokenShape }) }
     }
     .None
 }
 
-priv fn hide_tokens(s: [u8], prev_alnum: bool) -> Vec<u8> {
+priv fn hide_tokens(mut r: Redactor, s: [u8], prev_alnum: bool, flushing_mid: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(s.len())
     let from: u64 = 0
     let i: u64 = 0
@@ -834,6 +1546,16 @@ priv fn hide_tokens(s: [u8], prev_alnum: bool) -> Vec<u8> {
         if fresh && token_at(s, i) is .Some(hit) {
             out.push_bytes(s[from..hit.at])
             out.push_str(MARK)
+            if flushing_mid && hit.to == s.len() {
+                r.mid_bare = .Some(sw_token(hit.mode, s[s.len() - 1], false, mut r.bare_pending))
+                from = s.len()
+                break
+            }
+            if flushing_mid && hit.mode == .TokenShape && hit.to + 1 == s.len() && s[hit.to] == '.' {
+                r.mid_bare = .Some(sw_token(.TokenShape, s[hit.to - 1], true, mut r.bare_pending))
+                from = s.len()
+                break
+            }
             from = hit.to
             i = hit.to
             continue
@@ -1670,7 +2392,7 @@ priv fn next_pair(s: [u8], from: u64, colon: bool) -> bool {
 
 /// End of a single unquoted shell/env value on its own line (`KEY=val`), stopping before a shell separator,
 /// `#` comment, or adjacent `KEY2=val` assignment while failing closed to end-of-line on multi-word secrets.
-priv fn whole_shell_end(s: [u8], from: u64) -> u64 {
+priv fn whole_shell_end(s: [u8], from: u64, flushing_mid: bool) -> u64 {
     let i = from
     let slashes: u64 = 0
     let local_parens: u64 = 0
@@ -1682,16 +2404,26 @@ priv fn whole_shell_end(s: [u8], from: u64) -> u64 {
         else if b == '{' { local_braces += 1 }
         else if b == '}' && local_braces > 0 { local_braces -= 1 }
         if local_parens == 0 && local_braces == 0 && slashes % 2 == 0 {
-            if b == ';' && (i + 1 == s.len() || is_blank(s[i + 1])) { return i }
+            if b == ';' {
+                if !flushing_mid && i + 1 == s.len() { return i }
+                if i + 1 < s.len() && is_blank(s[i + 1]) { return i }
+            }
             if is_blank(b) {
                 let next = skip_blanks(s, i)
-                if next == s.len() { return i }
+                if next == s.len() { return if flushing_mid { s.len() } else { i } }
+                if flushing_mid {
+                    let dec = classify_after_blank(s[next..], true, !is_auth_scheme(s[from..i]), false, true, false)
+                    return if dec == .MatchShell || dec == .MatchPair { i } else { s.len() }
+                }
                 if shell_sep_after_blank(s, next) { return i }
                 if !is_auth_scheme(s[from..i]) && is_env_assign(s, next) { return i }
                 return s.len()
             }
         }
         if slashes % 2 == 0 && is_quote(b) {
+            if flushing_mid && b == '\'' && i > from && i + 1 == s.len() && std.text.is_ascii_alpha(s[i - 1]) {
+                return s.len()
+            }
             let apostrophe = b == '\'' && i > from && i + 1 < s.len()
                 && std.text.is_ascii_alpha(s[i - 1]) && std.text.is_ascii_alpha(s[i + 1])
             if !apostrophe {
@@ -1708,9 +2440,9 @@ priv fn whole_shell_end(s: [u8], from: u64) -> u64 {
 }
 
 /// The end of a value without quotes. Preserves quote parity and enclosing delimiters (`)`, `}`) inside inline pairs.
-priv fn bare_end(s: [u8], from: u64, tie: Tie, colon: bool, enclosing: u8, open: Quotes) -> u64 {
+priv fn bare_end(s: [u8], from: u64, tie: Tie, colon: bool, enclosing: u8, open: Quotes, flushing_mid: bool) -> u64 {
     if tie is .Whole {
-        return if !colon && open.active == 0 && enclosing == 0 { whole_shell_end(s, from) } else { s.len() }
+        return if !colon && open.active == 0 && enclosing == 0 { whole_shell_end(s, from, flushing_mid) } else { s.len() }
     }
     let i = from
     let slashes: u64 = 0
@@ -1724,31 +2456,47 @@ priv fn bare_end(s: [u8], from: u64, tie: Tie, colon: bool, enclosing: u8, open:
         if b == '(' { local_parens += 1 }
         else if b == ')' {
             if local_parens > 0 { local_parens -= 1 }
-            else if tie is .Inside && open.active == 0 && enclosing == 0 && open.parens > 0 && ends_value(s, i + 1) { return i }
+            else if tie is .Inside && open.active == 0 && enclosing == 0 && open.parens > 0 && ends_value_mid(s, i + 1, flushing_mid) { return i }
         } else if b == '{' { local_braces += 1 }
         else if b == '}' {
             if local_braces > 0 { local_braces -= 1 }
-            else if tie is .Inside && open.active == 0 && enclosing == 0 && open.braces > 0 && ends_value(s, i + 1) { return i }
+            else if tie is .Inside && open.active == 0 && enclosing == 0 && open.braces > 0 && ends_value_mid(s, i + 1, flushing_mid) { return i }
         }
         if tie is .Inside && !colon && open.active == 0 && enclosing == 0 && local_parens == 0 && local_braces == 0 && slashes % 2 == 0 {
-            if b == ';' && (i + 1 == s.len() || is_blank(s[i + 1])) { return i }
+            if b == ';' {
+                if !flushing_mid && i + 1 == s.len() { return i }
+                if i + 1 < s.len() && is_blank(s[i + 1]) { return i }
+            }
         }
         if is_blank(b) {
             if tie is .Flag | .Query { return i }
             if tie is .Inside {
                 let next = skip_blanks(s, i)
-                if !colon && open.active == 0 && enclosing == 0 && local_parens == 0 && local_braces == 0 && slashes % 2 == 0 {
-                    if shell_sep_after_blank(s, next) { return i }
-                }
+                let allow_shell = !colon && open.active == 0 && enclosing == 0 && local_parens == 0 && local_braces == 0 && slashes % 2 == 0
                 let sep = i > from && (s[i - 1] == ',' || s[i - 1] == ';')
-                if (!is_auth_scheme(s[from..i]) && next_pair(s, next, false)) || (colon && sep && next_pair(s, next, true)) {
-                    return if sep { i - 1 } else { i }
+                if flushing_mid {
+                    if next == s.len() { return s.len() }
+                    let dec = classify_after_blank(s[next..], allow_shell, !is_auth_scheme(s[from..i]), colon && sep, false, false)
+                    if dec == .MatchShell { return i }
+                    if dec == .MatchPair { return if sep { i - 1 } else { i } }
+                    if dec == .NeedMore { return s.len() }
+                } else {
+                    if allow_shell && shell_sep_after_blank(s, next) { return i }
+                    if (!is_auth_scheme(s[from..i]) && next_pair(s, next, false)) || (colon && sep && next_pair(s, next, true)) {
+                        return if sep { i - 1 } else { i }
+                    }
                 }
             }
         }
         if slashes % 2 == 0 && is_quote(b) {
             let closes_outer = if enclosing != 0 { b == enclosing } else { !(tie is .Json) && open.active != 0 && b == open.active }
-            if closes_outer && ends_value(s, i + 1) { return i }
+            if closes_outer {
+                if ends_value_mid(s, i + 1, flushing_mid) { return i }
+                if flushing_mid && (i + 1 >= s.len() || ((s[i + 1] == '\\' || s[i + 1] == '/') && i + 2 == s.len())) { return s.len() }
+            }
+            if flushing_mid && b == '\'' && i > from && i + 1 == s.len() && std.text.is_ascii_alpha(s[i - 1]) {
+                return s.len()
+            }
             let apostrophe = b == '\'' && i > from && i + 1 < s.len()
                 && std.text.is_ascii_alpha(s[i - 1]) && std.text.is_ascii_alpha(s[i + 1])
             if !apostrophe {
@@ -1886,7 +2634,8 @@ priv fn hide_value(mut r: Redactor, s: [u8], column: u64, from: u64, start: u64,
     let v = b.value
     out.push_bytes(s[from..v])
     if !(b.tie is .Json) && open.closes(s, v) { return v }
-    if harmless_end(s, v, b.tie, b.colon) is .Some(end) { out.push_bytes(s[v..end]); return end }
+    let open_tok_mark = flushing_mid && r.mid_bare is .Some(_) && has_at(s, v, MARK) && v + MARK.len() == s.len()
+    if !open_tok_mark && harmless_end(s, v, b.tie, b.colon) is .Some(end) { out.push_bytes(s[v..end]); return end }
     if b.colon && !(b.tie is .Json) && type_end(s, v, start, b.tie) is .Some(end) {
         let eq = skip_blanks(s, end)
         if eq < s.len() && s[eq] == '=' && !(eq + 1 < s.len() && (s[eq + 1] == '=' || s[eq + 1] == '>')) {
@@ -1948,21 +2697,37 @@ priv fn hide_value(mut r: Redactor, s: [u8], column: u64, from: u64, start: u64,
         }
         // `"ab"cd` and `'it'\''s'`: one word for a shell.
         out.push_str(MARK)
-        let end = bare_end(s, close.to, if b.tie is .Whole { .Whole } else { .Inside }, b.colon, 0, open)
-        if flushing_mid && end == s.len() && (b.tie is .Whole || b.tie is .Inside || class is .Header) { r.mid_unclosed = true }
+        let stuck_tie = if b.tie is .Whole { Tie.Whole } else { Tie.Inside }
+        let end = bare_end(s, close.to, stuck_tie, b.colon, 0, open, flushing_mid)
+        if flushing_mid && end == s.len() {
+            r.mid_bare = .Some(start_swallow_bare(s, close.to, stuck_tie, b.colon, 0, open, mut r.bare_pending))
+        }
         return end
     }
     if redact_wrapper_expr(s, v, b, open, mut out) is .Some(end) { return end }
     if is_code_expr(s, column, start, b, open) { return v }
     let around: u8 = if start > 0 && is_quote(s[start - 1]) && !(b.tie is .Json) { s[start - 1] } else { 0 }
-    let end = if class is .Header { if around != 0 { bare_end(s, v, .Json, false, around, open) } else { s.len() } }
+    let end = if class is .Header { if around != 0 { bare_end(s, v, .Json, false, around, open, flushing_mid) } else { s.len() } }
         else if b.tie is .Json && number_end(s, v) is .Some(n) { n }
         else if b.colon && s[v] == '[' { list_end(s, v) }
-        else { bare_end(s, v, b.tie, b.colon, around, open) }
+        else { bare_end(s, v, b.tie, b.colon, around, open, flushing_mid) }
     // `<token></token>` and `?token=&x=1` have no value.
     if end > v {
         out.push_str(MARK)
-        if flushing_mid && end == s.len() && (b.tie is .Whole || b.tie is .Inside || class is .Header) { r.mid_unclosed = true }
+        if flushing_mid && end == s.len() {
+            if class is .Header {
+                r.mid_bare = .Some(if around != 0 { start_swallow_bare(s, v, .Json, false, around, open, mut r.bare_pending) } else { sw_drop_eol(s, v, open) })
+            } else if b.colon && s[v] == '[' {
+                r.mid_bare = .Some(sw_list(s, v, open))
+            } else if open_tok_mark {
+                let sw = start_swallow_bare(s, s.len(), b.tie, b.colon, around, open, mut r.bare_pending)
+                sw.auth_len = 10
+                sw.has_prev = true
+                r.mid_bare = .Some(move sw)
+            } else {
+                r.mid_bare = .Some(start_swallow_bare(s, v, b.tie, b.colon, around, open, mut r.bare_pending))
+            }
+        }
     }
     end
 }
@@ -2030,15 +2795,32 @@ priv fn hide_values(mut r: Redactor, s: [u8], flushing_mid: bool, mut out: std.b
     out.push_bytes(s[from..])
     if flushing_mid {
         if r.mid_swallow is .Some(sw) {
+            r.mid_bare = .None
+            r.bare_pending.clear()
             r.mid_quote = sw.resume_quote
             r.mid_slashes = 0
             r.mid_parens = sw.resume_parens
             r.mid_braces = sw.resume_braces
-        } else if r.pem || r.quote is .Some(_) || r.block is .Some(_) || r.mid_unclosed {
+        } else if r.pem || r.quote is .Some(_) || r.block is .Some(_) {
+            r.mid_bare = .None
+            r.bare_pending.clear()
             r.mid_quote = 0
             r.mid_slashes = 0
             r.mid_parens = 0
             r.mid_braces = 0
+        } else if r.mid_bare is .Some(_) {
+            let .Some(cur) = std.mem.take(mut r.mid_bare) else { return }
+            if cur.mode == .TokenBearer || cur.mode == .TokenAws || cur.mode == .TokenShape {
+                open.advance(s, s.len())
+                cur.open_quote = open.active
+                cur.open_parens = open.parens
+                cur.open_braces = open.braces
+            }
+            r.mid_quote = cur.open_quote
+            r.mid_slashes = 0
+            r.mid_parens = cur.open_parens
+            r.mid_braces = cur.open_braces
+            r.mid_bare = .Some(move cur)
         } else {
             open.advance(s, s.len())
             r.mid_quote = open.active

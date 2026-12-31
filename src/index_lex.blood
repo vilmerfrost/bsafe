@@ -339,7 +339,9 @@ priv fn is_ts_generic_close(toks: [Tok], k: u64) -> bool {
                 } else if t.ch == '<' {
                     if depth == 0 { return false }
                     depth -= 1
-                    if depth == 0 { return j >= 1 && toks[j - 1].kind == .Word }
+                    if depth == 0 {
+                        return j >= 1 && (toks[j - 1].kind == .Word || (toks[j - 1].kind == .Mark && toks[j - 1].ch == '.' && toks[j - 1].from > toks[j - 1].at))
+                    }
                 } else if t.ch == '+' || t.ch == '-' || t.ch == '*' || t.ch == '/' || t.ch == '%' || t.ch == '!' || t.ch == '~' || t.ch == '^' {
                     return false
                 } else if (t.ch == '&' || t.ch == '|' || t.ch == '?') && j >= 1 && toks[j - 1].kind == .Mark && toks[j - 1].ch == t.ch && toks[j - 1].end == t.at {
