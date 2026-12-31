@@ -751,6 +751,70 @@ test "redact: diagnostic expected/unexpected token and Q1 delimiter preservation
     expect("user=bob password=hunter2 token=s3cr3t host=db", "user=bob password=[REDACTED] token=[REDACTED] host=db")
 }
 
+test "redact: trailing shell and env tokens preserved after unquoted secret values" {
+    expect("DB_PASSWORD=hunter2 DEBUG=1", "DB_PASSWORD=[REDACTED] DEBUG=1")
+    expect("export DB_PW=hunter2; echo ready", "export DB_PW=[REDACTED]; echo ready")
+    expect("export API_KEY=secret123 && run_cmd", "export API_KEY=[REDACTED] && run_cmd")
+    expect("TOKEN=abc123 | wc -c", "TOKEN=[REDACTED] | wc -c")
+    expect("TOKEN=abc123 || fallback", "TOKEN=[REDACTED] || fallback")
+    expect("TOKEN=abc123 & wait", "TOKEN=[REDACTED] & wait")
+    expect("TOKEN=abc123 > /tmp/out", "TOKEN=[REDACTED] > /tmp/out")
+    expect("TOKEN=abc123 < /dev/null", "TOKEN=[REDACTED] < /dev/null")
+    expect("PASSWORD=xyz # note", "PASSWORD=[REDACTED] # note")
+    expect("API_KEY=a1 SECRET=b2 NEXT=ok", "API_KEY=[REDACTED] SECRET=[REDACTED] NEXT=ok")
+    expect("env FOO=1 DB_PW=hunter2; echo ready", "env FOO=1 DB_PW=[REDACTED]; echo ready")
+    expect("export DB_PW=hunter2; export API_KEY=secret123; echo ready", "export DB_PW=[REDACTED]; export API_KEY=[REDACTED]; echo ready")
+    expect("DB_PASSWORD=hunter2 && API_KEY=secret123 | wc -c", "DB_PASSWORD=[REDACTED] && API_KEY=[REDACTED] | wc -c")
+    expect("DB_PASSWORD=\"my secret; echo ok\" DEBUG=1", "DB_PASSWORD=\"[REDACTED]\" DEBUG=1")
+    expect("export DB_PW='my secret; echo ok'; echo ready", "export DB_PW='[REDACTED]'; echo ready")
+
+    // Multi-token auth schemes, multi-word unquoted secrets and embedded punctuation stay 100% hidden.
+    let auth_tok = "tok_1234567890"
+    let basic_b64 = "dXNlcjpwYXNz"
+    expect("Authorization: Bearer $auth_tok", "Authorization: [REDACTED]")
+    expect("TOKEN=Bearer $auth_tok", "TOKEN=[REDACTED]")
+    expect("TOKEN=Basic $basic_b64", "TOKEN=[REDACTED]")
+    expect("TOKEN=Token $auth_tok", "TOKEN=[REDACTED]")
+    expect("TOKEN=Digest username=\"a\", response=\"b\"", "TOKEN=[REDACTED]")
+    expect("DB_PASSWORD=my secret passphrase", "DB_PASSWORD=[REDACTED]")
+    expect("DB_PASSWORD=p@ss;w0rd", "DB_PASSWORD=[REDACTED]")
+    expect("DB_PASSWORD=p@ss#123", "DB_PASSWORD=[REDACTED]")
+    expect("DB_PASSWORD=p@ss|w0rd", "DB_PASSWORD=[REDACTED]")
+    expect("DB_PASSWORD=p@ss&w0rd", "DB_PASSWORD=[REDACTED]")
+    expect("DB_PASSWORD=a\\; b", "DB_PASSWORD=[REDACTED]")
+    expect("  password: Q7[      ]: Q7", "  password: [REDACTED]")
+
+    // Benign harmless values followed by shell/env tokens stay intact.
+    same("DB_PASSWORD=null DEBUG=1")
+    same("export DB_PW=none; echo ready")
+    same("API_KEY=$$API_KEY DEBUG=1")
+
+    // Streaming parity (64B & 4096B chunks + straddling 64 KiB flush boundary) and idempotency.
+    for (src, want) in [
+        ("DB_PASSWORD=hunter2 DEBUG=1\n", "DB_PASSWORD=[REDACTED] DEBUG=1\n"),
+        ("export DB_PW=hunter2; echo ready\n", "export DB_PW=[REDACTED]; echo ready\n"),
+        ("export API_KEY=secret123 && run_cmd\n", "export API_KEY=[REDACTED] && run_cmd\n"),
+        ("API_KEY=a1 SECRET=b2 NEXT=ok\n", "API_KEY=[REDACTED] SECRET=[REDACTED] NEXT=ok\n"),
+    ] {
+        let raw = std.bytes.of_str(src)
+        let one = bsafe.redact.redact_bytes(raw)
+        assert std.text.from_utf8_lossy(one) == want
+        assert stream_chunked(raw, 64) == one
+        assert stream_chunked(raw, 4096) == one
+        assert bsafe.redact.redact(want) == want
+    }
+
+    let sh_line = std.bytes.Bytes.with_capacity(65_600)
+    push_repeat(mut sh_line, 'v', 49_140)
+    sh_line.push_str(" DB_PASSWORD=hunter2 DEBUG=1; export DB_PW=s3cr3t; echo ready ")
+    push_repeat(mut sh_line, 'w', 16_384)
+    let sh_vec = sh_line.into_vec()
+    let one_sh = bsafe.redact.redact_bytes(sh_vec)
+    assert std.text.from_utf8_lossy(one_sh[49_138..49_215]).contains(" DB_PASSWORD=[REDACTED] DEBUG=1; export DB_PW=[REDACTED]; echo ready ")
+    assert stream_chunked_limit(sh_vec, 65_536, 64) == one_sh
+    assert stream_chunked_limit(sh_vec, 65_536, 4096) == one_sh
+}
+
 fn stream_chunked_limit(data: [u8], max_line: u64, chunk_size: u64) -> Vec<u8> {
     let r = bsafe.redact.Redactor.with_max_line(max_line)
     let out = std.bytes.Bytes.with_capacity(data.len())
@@ -947,9 +1011,48 @@ fn nasty(mut t: std.Tape, spaces: bool) -> str {
     out
 }
 
+fn has_shell_boundary(v: str) -> bool {
+    let s = std.bytes.of_str(v)
+    let i: u64 = 0
+    let slashes: u64 = 0
+    let parens: u64 = 0
+    let braces: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if b == '(' { parens += 1 }
+        else if b == ')' && parens > 0 { parens -= 1 }
+        else if b == '{' { braces += 1 }
+        else if b == '}' && braces > 0 { braces -= 1 }
+        if parens == 0 && braces == 0 && slashes % 2 == 0 {
+            if b == ';' && (i + 1 == s.len() || s[i + 1] == ' ' || s[i + 1] == '\t') { return true }
+            if b == ' ' || b == '\t' {
+                let next = i + 1
+                while next < s.len() && (s[next] == ' ' || s[next] == '\t') { next += 1 }
+                if next >= s.len() { return true }
+                let nb = s[next]
+                if nb == '#' || nb == ';' || nb == '|' || nb == '&' || nb == '>' || nb == '<' { return true }
+                if std.text.is_ascii_digit(nb) && next + 1 < s.len() && (s[next + 1] == '>' || s[next + 1] == '<') { return true }
+                if std.text.is_ascii_alpha(nb) || nb == '_' {
+                    let w = next + 1
+                    while w < s.len() && (std.text.is_ascii_alnum(s[w]) || s[w] == '_' || s[w] == '-' || s[w] == '.') { w += 1 }
+                    if w < s.len() && s[w] == '=' { return true }
+                }
+                return false
+            }
+        }
+        if slashes % 2 == 0 && (b == '"' || b == '\'' || b == '`') { return false }
+        slashes = if b == '\\' { slashes + 1 } else { 0 }
+        i += 1
+    }
+    false
+}
+
 test "redact: no part of a random value on its own line shows" (seed: u64, mut t: std.Tape) {
     let value = nasty(mut t, true)
-    for head in ["DB_PASSWORD=", "+DB_PASSWORD=", "  password: ", "export API_KEY=", "Authorization: Token "] { assert !bsafe.redact.redact("$head$value\nHOST=db").contains("Q7") }
+    for head in ["  password: ", "Authorization: Token "] { assert !bsafe.redact.redact("$head$value\nHOST=db").contains("Q7") }
+    // A bare shell separator (`; `, ` &&`, ` |`, ` #`) or adjacent `KEY=val` ends a shell assignment by design.
+    if has_shell_boundary(value) { return }
+    for head in ["DB_PASSWORD=", "+DB_PASSWORD=", "export API_KEY="] { assert !bsafe.redact.redact("$head$value\nHOST=db").contains("Q7") }
 }
 
 test "redact: no part of a random URL password shows" (seed: u64, mut t: std.Tape) {

@@ -132,7 +132,7 @@ priv fn take_string(mut x: Lexer, src: [u8], i: u64, d: Dialect) -> u64 {
         .Js => {
             if b == '`' { return take_open(mut x, src, i, i + 1, '`') }
             if b == '"' || b == '\'' { return take_line_string(mut x, src, i, i) }
-            if b == '/' && regex_may_start(x.toks, src) {
+            if b == '/' && regex_may_start(x.toks, src, x.fresh) {
                 let end = regex_end(src, i)
                 if end > i { push(mut x, .Number, 0, false, i, i, end, end, x.line) }
                 return end
@@ -262,13 +262,13 @@ priv fn take_raw(mut x: Lexer, src: [u8], at: u64) -> u64 {
     to
 }
 
-/// A `/` divides after a value and begins a pattern after anything else.
-priv fn regex_may_start(toks: [Tok], src: [u8]) -> bool {
+/// A `/` divides after a value and begins a pattern after anything else (including a block `}` on a fresh line).
+priv fn regex_may_start(toks: [Tok], src: [u8], fresh: bool) -> bool {
     if toks.is_empty() { return true }
     let t = toks[toks.len() - 1]
     match t.kind {
         .Number | .Text => false,
-        .Mark => !(t.ch == ')' || t.ch == ']' || t.ch == '}' || t.ch == '<'),
+        .Mark => !(t.ch == ')' || t.ch == ']' || (t.ch == '}' && !fresh) || t.ch == '<'),
         .Word => {
             let w = src[t.from..t.to]
             for k in ["return", "typeof", "case", "in", "of", "delete", "void", "throw", "else", "do", "await", "yield"] { if std.bytes.eq(w, k) { return true } }
@@ -282,9 +282,12 @@ priv fn regex_end(src: [u8], at: u64) -> u64 {
     let inside = false
     // The limit keeps a line of many lone slashes from being read again for each of them.
     let limit = std.num.min(at + 1000, src.len())
-    while i < limit && src[i] != '\n' {
+    while i < limit && src[i] != '\n' && src[i] != '\r' {
         let b = src[i]
-        if b == '\\' { i += 2; continue }
+        if b == '\\' {
+            if i + 1 < limit && src[i + 1] != '\n' && src[i + 1] != '\r' { i += 2; continue }
+            return at
+        }
         if b == '[' { inside = true } else if b == ']' { inside = false } else if b == '/' && !inside {
             i += 1
             while i < src.len() && std.text.is_ascii_alpha(src[i]) { i += 1 }

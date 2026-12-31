@@ -108,7 +108,10 @@ priv fn is_arrow(code: Code, i: u64) -> bool { is_mark(code, i, '=') && is_mark(
 
 /// The token after `i`, or after the bracket that closes `i`. Always more than `i`, so that a loop over it ends: the mate of
 /// a closing bracket stands before it, and going there would read the same tokens again for ever.
-priv fn over(code: Code, i: u64) -> u64 { std.num.min(std.num.max(code.toks[i].mate, i), code.toks.len() - 1) + 1 }
+priv fn over(code: Code, i: u64) -> u64 {
+    if i >= code.toks.len() { return code.toks.len() }
+    std.num.min(std.num.max(code.toks[i].mate, i), code.toks.len() - 1) + 1
+}
 
 /// Whether `i` closes a bracket. A scan that steps with `over` and meets one began inside that bracket, and ends there.
 priv fn is_close(code: Code, i: u64) -> bool { i < code.toks.len() && code.toks[i].mate < i }
@@ -581,6 +584,7 @@ priv fn read_js(mut c: Ctx, code: Code) {
 
 /// `import x from "m"`, `import "m"`, `export { x } from "m"`, `import("m")` and `require("m")`.
 priv fn read_js_import(mut c: Ctx, code: Code, i: u64) -> bool {
+    if i > 0 && is_mark(code, i - 1, '.') { return false }
     let line = code.toks[i].line
     if is_any(code, i, ["import", "require"]) && is_mark(code, i + 1, '(') {
         if is_kind(code, i + 2, .Text) && !code.toks[i + 2].open { add_js_import(mut c, text_of(code, i + 2), "", line) }
@@ -589,6 +593,8 @@ priv fn read_js_import(mut c: Ctx, code: Code, i: u64) -> bool {
     if !code.toks[i].first && !(i > 0 && is_mark(code, i - 1, ';')) { return false }
     let exports = is_word(code, i, "export")
     if !exports && !is_word(code, i, "import") { return false }
+    // `import.meta...` is a meta-property expression, never a static ES import declaration.
+    if !exports && is_mark(code, i + 1, '.') { return false }
     if is_kind(code, i + 1, .Text) { add_js_import(mut c, text_of(code, i + 1), "", line); return true }
     if exports && !(is_mark(code, i + 1, '{') || is_mark(code, i + 1, '*') || (is_word(code, i + 1, "type") && is_mark(code, i + 2, '{'))) { return false }
     let k = i + 1
@@ -596,7 +602,9 @@ priv fn read_js_import(mut c: Ctx, code: Code, i: u64) -> bool {
     while k < code.toks.len() && k < i + 12 && !is_word(code, k, "from") && !is_close(code, k) {
         if is_mark(code, k, ';') || is_mark(code, k, '=') || is_mark(code, k, '(') { return false }
         if alias.is_empty() && is_kind(code, k, .Word) && !is_any(code, k, ["type", "as"]) { alias = std.text.from_utf8_lossy(text_of(code, k)) }
-        k = over(code, k)
+        let next_k = over(code, k)
+        if next_k <= k { break }
+        k = next_k
     }
     if is_word(code, k, "from") && is_kind(code, k + 1, .Text) { add_js_import(mut c, text_of(code, k + 1), move alias, line); return true }
     exports

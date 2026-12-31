@@ -289,7 +289,8 @@ test "extract: broken and hostile text ends, in time" {
     let start = std.perf.now_ns()
     let pieces = ["(", ")", "{", "}", "((((}", "\"", "'", "`", "`$${", "/", "/[", "<<A\n", "$$a$$", "$$a$$ (", "r#", "r#\"", "a<", "a.b", "a.", "@", "class A{", "def f(\n", "fn f", "fn f(", "impl a ", "const a = (", "const a = b => ",
         "function f(", "import a from ", "from a import (", "\\", "\u{E5}", "# ", "/*", "'''", "with a as (", "from a, ", "create table a ", "<script>", "a:", "test \"", " \n", "=>", "a => ", "it(\"a\", ", "-", "$$", "a?.", "xoxb-", "&&",
-        "{\nexport { a as b } }", "{ let a: b }", "{ class A }", "class A { f<T }", "{ const a = (b): c }", "(create table a)"]
+        "{\nexport { a as b } }", "{ let a: b }", "{ class A }", "class A { f<T }", "{ const a = (b): c }", "(create table a)",
+        "(\nimport.meta.env.DEV\n)", "/\"/", "/\\//", "/[\"\']/"]
     for piece in pieces {
         let text = std.text.repeat(piece, 24_000 / piece.len())
         for path in ["a.blood", "a.py", "a.ts", "a.vue", "a.sql", "a.sh", "a.md"] {
@@ -319,6 +320,31 @@ test "extract: a scan that begins inside a bracket ends with it" {
     expect("a.sql", "(create table a)\n;select 1 from b;", ["Table a 1-1 pub", "Sql - > b 2"])
     expect("a.sql", "do $$$$ begin\ncreate table a (id int)\nend $$$$\nselect 1 from b\n", ["Table a 2-3 pub", "Sql - > b 4"])
     expect("a.vue", "<script>\nfunction f() { let x: number }\n</script>", ["Class a 1-3 pub", "Fn a.f 2-2"])
+}
+
+test "extract: TypeScript import.meta in parens and regex literals with quotes finish fast" {
+    let repro1 = "export function foo() {}\nconst dev = (\n  import.meta.env.DEV\n)\nfoo()\n"
+    let t1 = std.perf.now_ns()
+    expect("a.ts", repro1, ["Fn foo 1-1 pub", "Const dev 2-4", "Direct - > foo 5"])
+    assert std.perf.now_ns() - t1 < 50_000_000
+
+    let repro2 = "export function foo() {}\nconst dev = /\"/.test(\"ok\") && (\n  import.meta.env.DEV\n)\nfoo()\n"
+    let t2 = std.perf.now_ns()
+    expect("b.ts", repro2, ["Fn foo 1-1 pub", "Const dev 2-4", "Method - > test 2", "Direct - > foo 5"])
+    assert std.perf.now_ns() - t2 < 50_000_000
+
+    let repro3 = "export function foo() {}\n/\"/.test(\"ok\")\nconst r1 = /[\"\']/\nconst r2 = /\\//\nconst x = import.meta.from(\"not-import\")\nfoo()\n"
+    expect("c.ts", repro3, [
+        "Fn foo 1-1 pub", "Const r1 3-3", "Const r2 4-4", "Const x 5-5",
+        "Method - > test 2", "Method - > import.meta.from 5", "Direct - > foo 6",
+    ])
+
+    let repro4 = "const m = obj.import(\"./not-an-import\")\nconst d = import(\"./real\")\n"
+    expect("d.ts", repro4, [
+        "Const m 1-1", "Const d 2-2",
+        "import real 2 relative",
+        "Method - > obj.import 1",
+    ])
 }
 
 test "extract: any order of pieces ends, and every step goes forward" (seed: u64, mut t: std.Tape) {
