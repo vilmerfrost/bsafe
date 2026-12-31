@@ -4,7 +4,9 @@ namespace bsafe.index
 // code gives fewer facts, never a failure. Every loop moves forward, so the time follows the length of the text.
 
 @derive(Copy, Eq)
-priv enum Dialect { Blood, Js, Python, Sql, Shell }
+priv enum Dialect { Blood, Js, Jsx, Python, Sql, Shell }
+
+priv fn is_js_dialect(d: Dialect) -> bool { d == .Js || d == .Jsx }
 
 @derive(Copy, Eq)
 priv enum TokKind { Word, Number, Text, Mark }
@@ -34,6 +36,7 @@ priv struct Outer { close: u8, braces: u64, js_open: [u64; 3], js_expr_hdr: u64,
 priv struct Lexer {
     toks: Vec<Tok>, line: u64, line_at: u64, fresh: bool, outer: Vec<Outer>, braces: u64, heredoc: Option<str>, open_heredocs: u64,
     js_delims: Vec<JsDelim>, js_open: [u64; 3], js_expr_hdr: Vec<u64>, js_ternary: Vec<u64>, js_jsx_saved: Vec<JsxSaved>,
+    js_close_last: Map<u64, u64>, js_close_scanned: bool, js_no_attr_quote: [bool; 2],
     js_regex_ok: bool, js_sign_ch: u8, js_sign_end: u64, js_sign_postfix: bool, js_async_expr: bool, js_colon_ternary: bool,
 }
 
@@ -42,7 +45,7 @@ priv struct Code { src: [u8], toks: Vec<Tok> }
 priv fn is_word_byte(b: u8, d: Dialect) -> bool {
     if std.text.is_ascii_alnum(b) || b == '_' || b >= 128 { return true }
     match d {
-        .Js => b == '$',
+        .Js | .Jsx => b == '$',
         .Shell => b == '-' || b == '.' || b == '/' || b == ':' || b == '+' || b == '@' || b == '%' || b == '~',
         .Blood | .Python | .Sql => false,
     }
@@ -55,14 +58,16 @@ priv fn lex(src: [u8], d: Dialect, line: u64) -> Code {
     let x = Lexer {
         toks: Vec.with_capacity(src.len() / 5 + 4), line, line_at: 0, fresh: true, outer: [], braces: 0, heredoc: .None, open_heredocs: 0,
         js_delims: [], js_open: [0, 0, 0], js_expr_hdr: [], js_ternary: [], js_jsx_saved: [],
+        js_close_last: Map.new<u64, u64>(), js_close_scanned: false, js_no_attr_quote: [false, false],
         js_regex_ok: true, js_sign_ch: 0, js_sign_end: 0, js_sign_postfix: false, js_async_expr: false, js_colon_ternary: false,
     }
+    let is_js = is_js_dialect(d)
     let i: u64 = 0
     while i < src.len() {
         let b = src[i]
         if b == '\n' { i = new_line(mut x, src, i); continue }
         if b <= ' ' { i += 1; continue }
-        if d == .Js {
+        if is_js {
             if in_jsx_elem(x) { i = take_jsx_elem(mut x, src, i); continue }
             if in_jsx_tag(x) { i = take_jsx_tag(mut x, src, i); continue }
         }
@@ -75,8 +80,8 @@ priv fn lex(src: [u8], d: Dialect, line: u64) -> Code {
         if past > i { i = past; continue }
         let past = take_string(mut x, src, i, d)
         if past > i { i = past; continue }
-        if d == .Js && b == '<' {
-            let past = try_jsx_open(mut x, src, i)
+        if is_js && b == '<' {
+            let past = try_jsx_open(mut x, src, i, d == .Jsx)
             if past > i { i = past; continue }
         }
         i = take_plain(mut x, src, i, d)
@@ -127,13 +132,13 @@ priv fn pass_lines(mut x: Lexer, src: [u8], from: u64, to: u64) {
 priv fn skip_comment(mut x: Lexer, src: [u8], i: u64, d: Dialect) -> u64 {
     let b = src[i]
     let to_line_end = match d {
-        .Blood | .Js => b == '/' && starts_at(src, i, "//"),
+        .Blood | .Js | .Jsx => b == '/' && starts_at(src, i, "//"),
         .Python => b == '#',
         .Sql => b == '-' && starts_at(src, i, "--"),
         .Shell => b == '#' && (i == 0 || src[i - 1] <= ' ' || src[i - 1] == ';' || src[i - 1] == '('),
     }
     if to_line_end { return std.bytes.find_byte(src, i, src.len(), '\n') }
-    if b != '/' || !(d == .Js || d == .Sql) || !starts_at(src, i, "/*") { return i }
+    if b != '/' || !(is_js_dialect(d) || d == .Sql) || !starts_at(src, i, "/*") { return i }
     let end = std.num.min(std.bytes.find(src, i + 2, src.len(), "*/") + 2, src.len())
     pass_lines(mut x, src, i, end)
     end
@@ -153,7 +158,7 @@ priv fn take_string(mut x: Lexer, src: [u8], i: u64, d: Dialect) -> u64 {
             if b == 'r' && i + 1 < src.len() && (src[i + 1] == '#' || src[i + 1] == '"') { return take_raw(mut x, src, i) }
             i
         },
-        .Js => {
+        .Js | .Jsx => {
             if b == '`' { return take_open(mut x, src, i, i + 1, '`') }
             if b == '"' || b == '\'' { return take_line_string(mut x, src, i, i) }
             if b == '/' && x.js_regex_ok {
@@ -366,28 +371,108 @@ priv fn push_jsx_span(mut x: Lexer, src: [u8], at: u64, end: u64) {
     x.line_at = now
 }
 
+/// Skips ASCII whitespace and JS/TS comments (`//...`, `/*...*/`) up to `limit`.
+priv fn skip_js_ws_and_comments(src: [u8], at: u64, limit: u64) -> u64 {
+    let i = at
+    while i < limit {
+        let b = src[i]
+        if b <= ' ' { i += 1; continue }
+        if b == '/' && i + 1 < limit {
+            if src[i + 1] == '/' {
+                i = std.bytes.find_byte(src, i + 2, limit, '\n')
+                continue
+            }
+            if src[i + 1] == '*' {
+                let end = std.bytes.find(src, i + 2, limit, "*/")
+                if end == limit { return limit }
+                i = std.num.min(end + 2, limit)
+                continue
+            }
+        }
+        break
+    }
+    i
+}
+
+priv fn is_ts_primitive_type(tag: [u8]) -> bool {
+    for kw in ["number", "string", "boolean", "any", "unknown", "never", "void", "object", "symbol", "bigint"] {
+        if std.bytes.eq(tag, kw) { return true }
+    }
+    false
+}
+
+/// Scans `src` once for all `</Tag>` closing tags and records each tag's last offset so `has_closing_tag` is O(1).
+priv fn scan_jsx_close_tags(mut x: Lexer, src: [u8]) {
+    x.js_close_scanned = true
+    let p: u64 = 0
+    while p < src.len() {
+        let at = std.bytes.find(src, p, src.len(), "</")
+        if at >= src.len() { break }
+        let name_start = at + 2
+        if name_start < src.len() && is_jsx_ident_start(src[name_start]) {
+            let name_end = name_start + 1
+            while name_end < src.len() && is_jsx_tag_byte(src[name_end]) { name_end += 1 }
+            let end = name_end
+            while end < src.len() && src[end] <= ' ' { end += 1 }
+            if end < src.len() && src[end] == '>' {
+                x.js_close_last.insert(std.hash.xxh64(src[name_start..name_end], 0), at)
+                p = end + 1
+                continue
+            }
+        }
+        p = at + 2
+    }
+}
+
+priv fn has_closing_tag(mut x: Lexer, src: [u8], after: u64, tag: [u8]) -> bool {
+    if !x.js_close_scanned { scan_jsx_close_tags(mut x, src) }
+    match x.js_close_last.lookup(std.hash.xxh64(tag, 0)) {
+        .Some(pos) => pos >= after,
+        .None => false,
+    }
+}
+
 /// Whether `src[at..]` begins `(...) =>` or `(...): Ret =>` (TS generic arrow like `<T>(x: T) => g()`).
 priv fn after_gt_is_arrow_params(src: [u8], at: u64) -> bool {
-    let i = at
-    while i < src.len() && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+    let ws_limit = std.num.min(at + 512, src.len())
+    let i = skip_js_ws_and_comments(src, at, ws_limit)
     if i >= src.len() || src[i] != '(' { return false }
-    let limit = std.num.min(i + 256, src.len())
+    let limit = std.num.min(i + 512, src.len())
     let parens: u64 = 0
     let braces: u64 = 0
     let brackets: u64 = 0
+    let closed = false
     while i < limit {
         let b = src[i]
+        if b == '/' && i + 1 < limit {
+            if src[i + 1] == '/' {
+                i = std.bytes.find_byte(src, i + 2, limit, '\n')
+                continue
+            }
+            if src[i + 1] == '*' {
+                let end = std.bytes.find(src, i + 2, limit, "*/")
+                if end == limit { return false }
+                i = std.num.min(end + 2, limit)
+                continue
+            }
+        }
         if b == '"' || b == '\'' || b == '`' {
             let q = b
             i += 1
-            while i < limit && src[i] != q && src[i] != '\n' { i += if src[i] == '\\' { 2 } else { 1 } }
+            while i < limit && src[i] != q && (q == '`' || src[i] != '\n') { i += if src[i] == '\\' { 2 } else { 1 } }
             if i < limit { i += 1 }
             continue
         }
         if b == '(' { parens += 1 }
         else if b == ')' {
+            if parens == 0 { return false }
             parens -= 1
-            if parens == 0 && braces == 0 && brackets == 0 { i += 1; break }
+            if parens == 0 {
+                if braces != 0 || brackets != 0 { return false }
+                i += 1
+                closed = true
+                break
+            }
         }
         else if b == '{' { braces += 1 }
         else if b == '}' { if braces == 0 { return false }; braces -= 1 }
@@ -395,19 +480,31 @@ priv fn after_gt_is_arrow_params(src: [u8], at: u64) -> bool {
         else if b == ']' { if brackets == 0 { return false }; brackets -= 1 }
         i += 1
     }
-    if parens != 0 { return false }
-    let limit2 = std.num.min(i + 256, src.len())
-    while i < limit2 && src[i] <= ' ' { i += 1 }
+    if !closed || parens != 0 || braces != 0 || brackets != 0 { return false }
+    let limit2 = std.num.min(i + 512, src.len())
+    i = skip_js_ws_and_comments(src, i, limit2)
     if starts_at(src, i, "=>") { return true }
     if i >= limit2 || src[i] != ':' { return false }
     i += 1
     let angles: u64 = 0
     while i < limit2 {
         let b = src[i]
+        if b == '/' && i + 1 < limit2 {
+            if src[i + 1] == '/' {
+                i = std.bytes.find_byte(src, i + 2, limit2, '\n')
+                continue
+            }
+            if src[i + 1] == '*' {
+                let end = std.bytes.find(src, i + 2, limit2, "*/")
+                if end == limit2 { return false }
+                i = std.num.min(end + 2, limit2)
+                continue
+            }
+        }
         if b == '"' || b == '\'' || b == '`' {
             let q = b
             i += 1
-            while i < limit2 && src[i] != q && src[i] != '\n' { i += if src[i] == '\\' { 2 } else { 1 } }
+            while i < limit2 && src[i] != q && (q == '`' || src[i] != '\n') { i += if src[i] == '\\' { 2 } else { 1 } }
             if i < limit2 { i += 1 }
             continue
         }
@@ -457,10 +554,22 @@ priv fn skip_tsx_type_args(src: [u8], at: u64) -> u64 {
     let brackets: u64 = 0
     while i < limit {
         let b = src[i]
+        if b == '/' && i + 1 < limit {
+            if src[i + 1] == '/' {
+                i = std.bytes.find_byte(src, i + 2, limit, '\n')
+                continue
+            }
+            if src[i + 1] == '*' {
+                let end = std.bytes.find(src, i + 2, limit, "*/")
+                if end == limit { return at }
+                i = std.num.min(end + 2, limit)
+                continue
+            }
+        }
         if b == '"' || b == '\'' || b == '`' {
             let q = b
             i += 1
-            while i < limit && src[i] != q && src[i] != '\n' { i += if src[i] == '\\' { 2 } else { 1 } }
+            while i < limit && src[i] != q && (q == '`' || src[i] != '\n') { i += if src[i] == '\\' { 2 } else { 1 } }
             if i < limit { i += 1 }
             continue
         }
@@ -475,6 +584,7 @@ priv fn skip_tsx_type_args(src: [u8], at: u64) -> u64 {
             if b == ';' { return at }
             if b == '<' { angles += 1 }
             else if b == '>' {
+                if angles == 0 { return at }
                 angles -= 1
                 if angles == 0 { return i + 1 }
             }
@@ -485,7 +595,7 @@ priv fn skip_tsx_type_args(src: [u8], at: u64) -> u64 {
 }
 
 /// Enters a JSX opening tag or fragment at `src[i] == '<'` when in expression position, or returns `i`.
-priv fn try_jsx_open(mut x: Lexer, src: [u8], i: u64) -> u64 {
+priv fn try_jsx_open(mut x: Lexer, src: [u8], i: u64, allow_unclosed: bool) -> u64 {
     if !x.js_regex_ok || i + 1 >= src.len() { return i }
     if x.toks.len() > 0 && x.toks[x.toks.len() - 1].kind == .Mark && x.toks[x.toks.len() - 1].ch == '<' && x.toks[x.toks.len() - 1].end == i {
         return i
@@ -499,13 +609,15 @@ priv fn try_jsx_open(mut x: Lexer, src: [u8], i: u64) -> u64 {
         return j + 1
     }
     if !is_jsx_ident_start(src[i + 1]) { return i }
-    let tag_end = i + 2
+    let name_end = i + 2
     let simple_ident = true
-    while tag_end < src.len() && is_jsx_tag_byte(src[tag_end]) {
-        let tb = src[tag_end]
+    while name_end < src.len() && is_jsx_tag_byte(src[name_end]) {
+        let tb = src[name_end]
         if tb == '.' || tb == '-' || tb == ':' { simple_ident = false }
-        tag_end += 1
+        name_end += 1
     }
+    let tag_name = src[i + 1..name_end]
+    let tag_end = name_end
     let had_type_args = false
     if tag_end < src.len() && src[tag_end] == '<' {
         let after_type = skip_tsx_type_args(src, tag_end)
@@ -518,7 +630,7 @@ priv fn try_jsx_open(mut x: Lexer, src: [u8], i: u64) -> u64 {
     let k = tag_end
     while k < src.len() && src[k] <= ' ' { k += 1 }
     if k >= src.len() { return i }
-    // Self-closing `<Tag/>` or `<Tag />`
+    // Self-closing `<Tag/>`, `<Tag />`, or `<Comp<T>/>`
     if src[k] == '/' && k + 1 < src.len() && src[k + 1] == '>' {
         push_jsx_span(mut x, src, i, k + 2)
         x.js_regex_ok = false
@@ -526,9 +638,13 @@ priv fn try_jsx_open(mut x: Lexer, src: [u8], i: u64) -> u64 {
         x.js_colon_ternary = false
         return k + 2
     }
-    // Simple opening tag `<Tag>` (reject TS generic arrow `<T>(x: T) => ...` and TS `<Array<T>>expr`)
+    // Simple opening tag `<Tag>` or generic `<Comp<T>>` (reject TS generic arrows and unclosed TS type assertions)
     if src[k] == '>' {
-        if had_type_args || (simple_ident && after_gt_is_arrow_params(src, k + 1)) { return i }
+        if simple_ident && after_gt_is_arrow_params(src, k + 1) { return i }
+        let has_close = has_closing_tag(mut x, src, k + 1, tag_name)
+        if !has_close {
+            if had_type_args || !allow_unclosed || is_ts_primitive_type(tag_name) { return i }
+        }
         push_jsx_span(mut x, src, i, k + 1)
         x.js_delims.push(.JsxElem)
         return k + 1
@@ -547,8 +663,7 @@ priv fn try_jsx_open(mut x: Lexer, src: [u8], i: u64) -> u64 {
     // Reject TS generic `<T extends Base>(...) => ...` and `<const T...>(...) => ...`
     if simple_ident && std.bytes.eq(src[k..w_end], "extends") && (m >= src.len() || src[m] != '=') { return i }
     if simple_ident {
-        let tag = src[i + 1..tag_end]
-        if std.bytes.eq(tag, "const") || std.bytes.eq(tag, "in") || std.bytes.eq(tag, "out") {
+        if std.bytes.eq(tag_name, "const") || std.bytes.eq(tag_name, "in") || std.bytes.eq(tag_name, "out") {
             if m >= src.len() || src[m] == ',' || src[m] == '=' || is_jsx_ident_start(src[m]) || (src[m] == '>' && after_gt_is_arrow_params(src, m + 1)) {
                 return i
             }
@@ -565,11 +680,17 @@ priv fn try_jsx_open(mut x: Lexer, src: [u8], i: u64) -> u64 {
 
 priv fn take_jsx_attr_string(mut x: Lexer, src: [u8], at: u64) -> u64 {
     let q = src[at]
-    let to = at + 1
-    while to < src.len() && src[to] != q && src[to] != '\n' { to += 1 }
-    let closed = to < src.len() && src[to] == q
-    let end = take_block(mut x, src, at, at + 1, to, if closed { 1 } else { 0 })
-    if !closed && in_jsx_tag(x) {
+    let qi: u64 = if q == '"' { 0 } else { 1 }
+    if !x.js_no_attr_quote[qi] {
+        let to = std.bytes.find_byte(src, at + 1, src.len(), q)
+        if to < src.len() {
+            return take_block(mut x, src, at, at + 1, to, 1)
+        }
+        x.js_no_attr_quote[qi] = true
+    }
+    let line_end = std.bytes.find_byte(src, at + 1, src.len(), '\n')
+    let end = take_block(mut x, src, at, at + 1, line_end, 0)
+    if in_jsx_tag(x) {
         x.js_delims.truncate(x.js_delims.len() - 1)
         if !in_jsx_elem(x) {
             x.js_regex_ok = true
@@ -976,7 +1097,7 @@ priv fn take_plain(mut x: Lexer, src: [u8], i: u64, d: Dialect) -> u64 {
             while to < src.len() && is_word_byte(src[to], d) { to += 1 }
         }
         push(mut x, if number { .Number } else { .Word }, 0, false, i, i, to, to, x.line)
-        if d == .Js { js_step(mut x, src) }
+        if is_js_dialect(d) { js_step(mut x, src) }
         return to
     }
     if b == '{' { x.braces += 1 }
@@ -1013,9 +1134,9 @@ priv fn take_plain(mut x: Lexer, src: [u8], i: u64, d: Dialect) -> u64 {
         return take_heredoc(mut x, src, i + 2)
     }
     // `a?.b` reads like `a.b`.
-    let from = if d == .Js && b == '?' && i + 1 < src.len() && src[i + 1] == '.' { i + 1 } else { i }
+    let from = if is_js_dialect(d) && b == '?' && i + 1 < src.len() && src[i + 1] == '.' { i + 1 } else { i }
     push(mut x, .Mark, src[from], false, i, from, from + 1, from + 1, x.line)
-    if d == .Js { js_step(mut x, src) }
+    if is_js_dialect(d) { js_step(mut x, src) }
     from + 1
 }
 
@@ -1053,7 +1174,7 @@ priv fn pair(src: [u8], mut toks: Vec<Tok>) {
             let k = stack[stack.len() - 1]
             stack.truncate(stack.len() - 1)
             let was = match toks[k].ch { '(' => 0, '[' => 1, '{' => 2, _ => 3 }
-            open[was] -= 1
+            if open[was] > 0 { open[was] -= 1 }
             if was != kind { continue }
             toks[k].mate = i
             toks[i].mate = k

@@ -39,6 +39,14 @@ pub fn is_test_path(rel_path: str) -> bool {
     language_of(rel_path) != .Markdown && (std.bytes.starts_with(stem, "test_") || std.bytes.ends_with(stem, "_test") || std.bytes.ends_with(stem, "_tests"))
 }
 
+/// Whether `rel_path` has an explicit JSX/TSX extension where `<Tag>` cannot be a TS type assertion.
+priv fn is_jsx_path(rel_path: str) -> bool {
+    let s: [u8] = rel_path
+    let .Some(dot) = std.bytes.rfind_byte(s, '.') else { return false }
+    let ext = std.text.ascii_lower_str(std.text.from_utf8_lossy(s[dot + 1..]))
+    ext == "jsx" || ext == "tsx"
+}
+
 /// A path as imports name it: `src/ui/index.ts` is `src/ui`, and `app/__init__.py` is `app`.
 priv fn module_path(path: str) -> str {
     let lang = language_of(path)
@@ -78,7 +86,7 @@ pub fn extract_file_facts(rel_path: str, content: [u8], size_bytes: u64, mtime_n
     match lang {
         .Blood => read_blood(mut c, lex(content, .Blood, 1)),
         .Python => { c.module = module_path(rel_path).replace("/", "."); read_python(mut c, lex(content, .Python, 1)) },
-        .TypeScript | .JavaScript => read_js(mut c, lex(content, .Js, 1)),
+        .TypeScript | .JavaScript => read_js(mut c, lex(content, if is_jsx_path(rel_path) { .Jsx } else { .Js }, 1)),
         .Vue => read_vue(mut c, content, lines),
         .Sql => read_sql(mut c, lex(content, .Sql, 1)),
         .Shell => read_shell(mut c, lex(content, .Shell, 1)),

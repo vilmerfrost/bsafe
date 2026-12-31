@@ -506,6 +506,78 @@ test "extract: forward JSX stack never crosses statements and handles JSX text, 
             let _ = facts(path, bad)?
         }
     }
+    // QA #7 exact Astra repros across both `.js` and `.ts` (plus `.tsx` where applicable).
+    for path in ["qa7.js", "qa7.ts"] {
+        // 1. Critical unsigned underflow on unbalanced delimiters after `<Tag>` (`([))`).
+        let _ = facts(path, "<b>([))</b>\n")?
+        let _ = facts(path, "<a>([))\n")?
+        expect(path, "<b>([))</b>; real()\n", ["Direct - > real 1"])
+        expect(path, "const v = <b>([)){f()}</b>; real()\n", ["Const v 1-1", "Direct - > f 1", "Direct - > real 1"])
+
+        // 2. TS angle-bracket type assertion `<number>f(); real()` (and custom types / mixed with JSX later).
+        expect(path, "const v = <number>f(); real()\n", ["Const v 1-1", "Direct - > f 1", "Direct - > real 1"])
+        expect(path, "const v = <string>f(); real()\n", ["Const v 1-1", "Direct - > f 1", "Direct - > real 1"])
+        expect(path, "const v = <Foo>f(); real()\n", ["Const v 1-1", "Direct - > f 1", "Direct - > real 1"])
+        expect(path, "const v = <number>f(); const jsx = <b>ok</b>; real()\n", ["Const v 1-1", "Const jsx 1-1", "Direct - > f 1", "Direct - > real 1"])
+        expect(path, "const v = <Foo>f(); const jsx = <b>ok</b>; real()\n", ["Const v 1-1", "Const jsx 1-1", "Direct - > f 1", "Direct - > real 1"])
+
+        // 3. Multiline TS generic arrow `<T>\n(x: T) => g(); real()` (and comments / return type).
+        expect(path, "const f = <T>\n(x: T) => g(); real()\n", ["Fn f 1-2", "Direct f > g 2", "Direct - > real 2"])
+        expect(path, "const f = <T> // type\n/* params */ (x: T): Promise<T> => g(); real()\n", ["Fn f 1-2", "Direct f > g 2", "Direct - > real 2"])
+        expect(path, "const f = <const T>\n(x: T) => g(); real()\n", ["Fn f 1-2", "Direct f > g 2", "Direct - > real 2"])
+
+        // 4. Multiline JSX attribute string `<b title="one\ntwo">fake(){f()}</b>; real()`.
+        expect(path, "const v = <b title=\"one\ntwo\">fake(){f()}</b>; real()\n", ["Const v 1-2", "Direct - > f 2", "Direct - > real 2"])
+        expect(path, "const v = <b title='one\ntwo'>fake(){f()}</b>; real()\n", ["Const v 1-2", "Direct - > f 2", "Direct - > real 2"])
+
+        // 5. Generic TSX component without attrs `<Comp<T>>fake(){f()}</Comp>; real()`.
+        expect(path, "const v = <Comp<T>>fake(){f()}</Comp>; real()\n", ["Const v 1-1", "Direct - > f 1", "Direct - > real 1"])
+        expect(path, "const v = <Ns.Comp<T>>fake(){f()}</Ns.Comp>; real()\n", ["Const v 1-1", "Direct - > f 1", "Direct - > real 1"])
+        expect(path, "const v = <Comp<T>/>; real()\n", ["Const v 1-1", "Direct - > real 1"])
+        expect(path, "const v = <Array<number>>f(); real()\n", ["Const v 1-1", "Direct - > f 1", "Direct - > real 1"])
+    }
+    expect("qa7.tsx", "const v = <number>f(); real()\n", ["Const v 1-1", "Direct - > f 1", "Direct - > real 1"])
+    expect("qa7.tsx", "const v = <Comp<T>>fake(){f()}</Comp>; real()\n", ["Const v 1-1", "Direct - > f 1", "Direct - > real 1"])
+    expect("qa7.tsx", "const v = <b title=\"one\ntwo\">fake(){f()}</b>; real()\n", ["Const v 1-2", "Direct - > f 2", "Direct - > real 2"])
+}
+
+test "extract: 10000 randomized delimiter, JSX, and TS generic fuzz inputs never underflow or hang" {
+    let start = std.perf.now_ns()
+    let pieces = [
+        "<b>([))</b>", "<a>([))", "([))", "({))", "([}])", "<a<b<c", "<Comp<T>>", "</Comp>", "<Comp<T>/>",
+        "<number>", "<string>", "<T>", "<T>\n(", "<b title=\"one\ntwo\">", "<b title='a\nb'>",
+        "<>", "</>", "<b>", "</b>", "<b/>", "<div a=\"x\n", "</div>", "<T,>", "<T extends A>", "<const T>",
+        "(", ")", "[", "]", "{", "}", "<", ">", "=>", ":", ";", ",", "=", "\"", "'", "`", "$${",
+        "// c\n", "/* c */", "/*", "\\", "\n", "fake()", "{f()}", "real()", "it's",
+    ]
+    let s: u64 = 0x243f6a8885a308d3
+    for case_idx in 0..10000u64 {
+        let buf = std.bytes.Bytes.with_capacity(192)
+        s ^= s << 13
+        s ^= s >> 7
+        s ^= s << 17
+        let count = 3 + (s % 24)
+        for _ in 0..count {
+            s ^= s << 13
+            s ^= s >> 7
+            s ^= s << 17
+            buf.push_str(pieces[s % pieces.len()])
+        }
+        let text = buf.to_str() ?? ""
+        let d = if case_idx % 2 == 0 { Dialect.Js } else { Dialect.Jsx }
+        let code = lex(text, d, 1)
+        let past: u64 = 0
+        for i in 0..code.toks.len() {
+            let tok = code.toks[i]
+            assert tok.at >= past && tok.end > tok.at && tok.end <= text.len()
+            past = tok.end
+        }
+        if case_idx % 5 == 0 {
+            let path = match case_idx % 3 { 0 => "qa7_fuzz.js", 1 => "qa7_fuzz.ts", _ => "qa7_fuzz.tsx" }
+            let _ = facts(path, text)?
+        }
+    }
+    assert std.perf.now_ns() - start < 20_000_000_000
 }
 
 test "extract: 5000 randomized JSX, TS generic, and template fuzz inputs stay linear and valid" {
@@ -590,7 +662,7 @@ test "extract: any order of pieces ends, and every step goes forward" (seed: u64
     let text = ""
     for _ in 0..t.pick(40) { text.push(pieces[t.pick(pieces.len())]); if t.pick(3) > 0 { text.push(" ") } }
     for path in ["a.blood", "a.py", "a.ts", "a.test.ts", "a.vue", "a.sql", "a.sh", "a.md"] { facts(path, text)? }
-    for d in [Dialect.Blood, .Js, .Python, .Sql, .Shell] {
+    for d in [Dialect.Blood, .Js, .Jsx, .Python, .Sql, .Shell] {
         let code = lex(text, d, 1)
         let past: u64 = 0
         for i in 0..code.toks.len() {
