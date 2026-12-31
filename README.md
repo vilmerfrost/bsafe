@@ -173,7 +173,10 @@ pub fn Redactor.finish(mut r: Redactor, mut out: std.bytes.Bytes)
 ```
 
 For a stream, `feed` takes chunks cut anywhere and `finish` ends it. Output comes one line late or more, because a secret
-must be seen whole. `Redactor` replaces a line over its limit as a whole; `redact` has no limit.
+must be seen whole. Above its default 8 MiB limit (or any `with_max_line` of at least 64 KiB), `Redactor` flushes longer
+lines mid-line at a safe boundary with a 16 KiB tail overlap carried forward so secrets straddling the boundary stay whole
+and chunk sizes produce the same output as `redact`. Smaller explicit `with_max_line` limits fail closed and replace a line
+over the limit as a whole; `redact` has no limit.
 
 - **Private keys:** PEM and PGP blocks, also without their end, without their beginning, in a diff, or in one JSON string.
 - **URLs:** the password in `scheme://user:password@host`, up to the last `@`.
@@ -187,8 +190,10 @@ Names are judged by their words, so `comment`, `author_id`, `public_key`, `token
 
 ### Limits
 
-When the end of a secret is not clear, the rest of the line goes. Expect too much rather than too little: in source code,
-`let token = next()` loses its right side. Redacted text is for reading, not for parsing or writing back.
+When the end of a secret is not clear, the rest of the line goes. Benign code calls and expressions such as
+`let token = next()` or `const token = lexer.next();` preserve their right side, while secret literals (including wrapped
+calls such as `Some("...")`) are redacted. Still, expect too much rather than too little on ambiguous text: redacted text is
+for reading, not for parsing or writing back.
 
 It does not find:
 

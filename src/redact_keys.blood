@@ -91,7 +91,7 @@ priv fn classify_words(all: Vec<str>) -> KeyClass {
     if last == "id" && before == "secret" { return .Secret }
     if one_of(last, HARMLESS_ENDS) { return .Plain }
     if last == "pass" { return if n == 1 || one_of(before, PASS_OWNERS) { .Secret } else { .Plain } }
-    if last == "pwd" { return .Secret }
+    if last == "pwd" || last == "pw" { return .Secret }
     if last == "signature" && n > 1 && all[0] == "x" { return .Secret }
     for i in 0..n {
         let word = all[i].clone()

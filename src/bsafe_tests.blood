@@ -683,6 +683,37 @@ test "redact: wrapper calls and prefixed string literals redact secrets while pr
     }
 }
 
+test "redact: pw key variants redact secrets while preserving benign code and standalone prefixed literals" {
+    assert bsafe.redact.is_secret_key("pw")
+    assert bsafe.redact.is_secret_key("db_pw")
+    assert bsafe.redact.is_secret_key("user_pw")
+    assert bsafe.redact.is_secret_key("DB_PW")
+    assert !bsafe.redact.is_secret_key("pwsh")
+    assert !bsafe.redact.is_secret_key("pw_len")
+
+    expect("let pw = \"hunter2\".to_string();", "let pw = \"[REDACTED]\".to_string();")
+    expect("db_pw = \"s3cr3t\"", "db_pw = \"[REDACTED]\"")
+    expect("db_pw = \"hunter2\"", "db_pw = \"[REDACTED]\"")
+    expect("user_pw = \"hunter2\"", "user_pw = \"[REDACTED]\"")
+    expect("DB_PW=hunter2", "DB_PW=[REDACTED]")
+    expect("pw = r#\"hunter2\"#", "pw = r#\"[REDACTED]\"#")
+    expect("pw = b\"hunter2\"", "pw = b\"[REDACTED]\"")
+
+    for line in [
+        "let pw = next_pw();",
+        "let token = next()",
+        "pw: str",
+        "pw = \"\"",
+        "pwsh = \"/usr/bin/pwsh\"",
+        "let s = b\"hunter2\";",
+        "let s = r#\"hunter2\"#;",
+        "b\"hunter2\"",
+        "r#\"hunter2\"#",
+    ] {
+        same(line)
+    }
+}
+
 test "redact: diagnostic expected/unexpected token and Q1 delimiter preservation" {
     same("expected token: identifier")
     same("unexpected token: EOF")
