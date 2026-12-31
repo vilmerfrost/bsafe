@@ -412,10 +412,15 @@ test "extract: JS/TS regex-vs-division across block/expr braces, control parens,
     std.test.assert_eq("aj4.js", shown(facts("aj4.js", "a < b > x</>f()/\n")?), "")
     std.test.assert_eq("aj5.js", shown(facts("aj5.js", "a<</foo>f()/\n")?), "")
     std.test.assert_eq("aj6.tsx", shown(facts("aj6.tsx", "const v = <div>{x</>f()/}</div>\n")?), "Const v 1-1")
+    std.test.assert_eq("aj7.js", shown(facts("aj7.js", "+{}</>f()/\n")?), "")
+    std.test.assert_eq("aj8.ts", shown(facts("aj8.ts", "+{}</>f()/\n")?), "")
     expect("ak.tsx", "const v = <div>{f()}</div><span>{g()}</span>\n", ["Const v 1-1", "Direct - > f 1", "Direct - > g 1"])
     expect("ak2.tsx", "<><Å></Å>{f()}</>\n", ["Direct - > f 1"])
     expect("ak3.tsx", "const v = <div>hello</div><span>{g()}</span>\n", ["Const v 1-1", "Direct - > g 1"])
     expect("ak4.tsx", "const v = <>hello</><>{g()}</>\n", ["Const v 1-1", "Direct - > g 1"])
+    expect("ak5.tsx", "<><b>;a</b>{f()}</>\n", ["Direct - > f 1"])
+    expect("ak6.tsx", "<><b>a;b</b>{f()}</>\n", ["Direct - > f 1"])
+    expect("ak7.tsx", "<><b>&amp;a</b>{f()}</>\n", ["Direct - > f 1"])
 
     // Contextual `of`: identifier outside `for (... of ...)` and after the single `of`/`in`/`;` inside `for (...)`.
     expect("al.js", "let of; of / f() / 2\n", ["Direct - > f 1"])
@@ -429,6 +434,11 @@ test "extract: JS/TS regex-vs-division across block/expr braces, control parens,
     expect("ap5.js", "for (const x of of) /\"/.test(x); f()\n", ["Method - > test 1", "Direct - > f 1"])
     expect("ap6.js", "for (x in of / f() / 2);\n", ["Direct - > f 1"])
     expect("ap7.js", "for (const of of of / f() / 2);\n", ["Direct - > f 1"])
+    std.test.assert_eq("ap8.js", shown(facts("ap8.js", "for(x.let of /f()/);\n")?), "")
+    std.test.assert_eq("ap9.js", shown(facts("ap9.js", "for(x?.let of /f()/);\n")?), "")
+    expect("ap10.js", "for(x.let of of/f()/2);\n", ["Direct - > f 1"])
+    expect("ap11.ts", "for(x.let of of/f()/2);\n", ["Direct - > f 1"])
+    std.test.assert_eq("ap12.js", shown(facts("ap12.js", "for(x.const of /f()/);\nfor(x.var of /f()/);\n")?), "")
 
     // TypeScript postfix non-null assertion `!` divides; prefix `!` allows regex.
     expect("aq.ts", "a! / f() / 2\n", ["Direct - > f 1"])
