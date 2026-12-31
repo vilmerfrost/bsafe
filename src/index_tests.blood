@@ -450,6 +450,98 @@ test "extract: JS/TS regex-vs-division across block/expr braces, control parens,
     std.test.assert_eq("aw.ts", shown(facts("aw.ts", "x != /foo()/\n")?), "")
 }
 
+test "extract: forward JSX stack never crosses statements and handles JSX text, TS generics, and malformed JSX" {
+    // QA #6 regressions and JSX text cases in both `.js` and `.ts`.
+    for path in ["qa6.js", "qa6.ts"] {
+        std.test.assert_eq("$path: +{}<a>b", shown(facts(path, "+{}<a>b; x</>f()/\n")?), "")
+        expect(path, "i++ < j > k; x</>f()/; real()\n", ["Direct - > real 1"])
+        expect(path, "const v = <b/>; x</>f()/; real()\n", ["Const v 1-1", "Direct - > real 1"])
+        expect(path, "<><b>(a</b>{f()}</>\n", ["Direct - > f 1"])
+        expect(path, "<><b>it's</b>{f()}</>\n", ["Direct - > f 1"])
+        // QA #5 cases across both `.js` and `.ts`.
+        std.test.assert_eq("$path: +{}</>f()/", shown(facts(path, "+{}</>f()/\n")?), "")
+        std.test.assert_eq("$path: for x.let regex", shown(facts(path, "for(x.let of /f()/);\n")?), "")
+        expect(path, "for(x.let of of/f()/2);\n", ["Direct - > f 1"])
+        expect(path, "<><b>;a</b>{f()}</>\n", ["Direct - > f 1"])
+        expect(path, "<><b>a;b</b>{f()}</>\n", ["Direct - > f 1"])
+        expect(path, "<><b>&amp;a</b>{f()}</>\n", ["Direct - > f 1"])
+    }
+
+    // TypeScript generics never falsely enter JSX mode.
+    expect("gen1.ts", "const x = fn<A, B>(f())\n", ["Const x 1-1", "Direct - > f 1"])
+    expect("gen1b.ts", "const x = run<A, B>(f())\n", ["Const x 1-1", "Direct - > run 1", "Direct - > f 1"])
+    expect("gen2.ts", "const f = <T,>(x: T) => g()\n", ["Fn f 1-1", "Direct f > g 1"])
+    expect("gen3.ts", "const f = <T>(x: T) => g()\n", ["Fn f 1-1", "Direct f > g 1"])
+    expect("gen4.ts", "const f = <T extends Base>(x: T) => { use(x) }\n", ["Fn f 1-1", "Direct f > use 1"])
+    expect("gen5.ts", "const f = <T = string>(x: T) => g()\n", ["Fn f 1-1", "Direct f > g 1"])
+    expect("gen6.ts", "const f = <const T>(x: T) => g()\n", ["Fn f 1-1", "Direct f > g 1"])
+    expect("gen7.tsx", "const f = <T,>(x: T) => <><b>it's (ok);</b>{g()}</>\n", ["Fn f 1-1", "Direct f > g 1"])
+    expect("gen8.ts", "const x = <Array<number>>f()\n", ["Const x 1-1", "Direct - > f 1"])
+
+    // Nested JSX fragments, components, attributes, expressions, template nesting, and post-JSX division.
+    expect("jsx1.tsx", "const v = <Comp a={a()} b=\"it's > ok\" {...p}><Inner.Sub>don't (stop); // no comment &amp;</Inner.Sub><SelfClosing prop={b()} />{cond ? <span>{c()}</span> : <p>it's</p>}</Comp>\n", [
+        "Const v 1-1", "Direct - > a 1", "Direct - > b 1", "Direct - > c 1",
+    ])
+    expect("jsx2.tsx", "const v = <b/> / f() / 2\n", ["Const v 1-1", "Direct - > f 1"])
+    expect("jsx3.tsx", "const v = <div>a</div> / f() / 2\n", ["Const v 1-1", "Direct - > f 1"])
+    expect("jsx4.tsx", "const v = <div>a</div>; x</>f()/; real()\n", ["Const v 1-1", "Direct - > real 1"])
+    expect("jsx5.tsx", "const v = <div>{{ a: 1 } / f() / 2}</div>\n", ["Const v 1-1", "Direct - > f 1"])
+    expect("jsx6.tsx", "const v = <Comp<T> prop={f()}>it's (a); {g()}</Comp>\n", ["Const v 1-1", "Direct - > f 1", "Direct - > g 1"])
+    expect("jsx7.tsx", "const s = `$${<><b>it's</b>{`$${f()}`}</>}`; g()\n", ["Const s 1-1", "Direct - > f 1", "Direct - > g 1"])
+    expect("jsx8.tsx", "const f = () => <Comp onClick={() => g()} />\n", ["Fn f 1-1", "Direct f > g 1"])
+    expect("jsx9.tsx", "const v = <><b>\"q\"</b><i>`bt`</i><u>(a [b c) d] e}</u>{f()}</>\n", ["Const v 1-1", "Direct - > f 1"])
+
+    // Malformed unclosed JSX never panics, hangs, or loses reachable calls.
+    expect("bad1.tsx", "const v = <div>{f()}\n", ["Const v 1-1", "Direct - > f 1"])
+    expect("bad2.tsx", "const v = <div><b>(a; it's {f()}\n", ["Const v 1-1", "Direct - > f 1"])
+    expect("bad3.tsx", "const v = <div a={f()} b=\"unclosed\n", ["Const v 1-1", "Direct - > f 1"])
+    expect("bad3b.tsx", "const v = <div a={f()} b=\"unclosed\nfunction g() { h() }\n", ["Const v 1-1", "Fn g 2-2", "Direct - > f 1", "Direct g > h 2"])
+    expect("bad4.tsx", "const v = <div a=\"x\"\n<div>{f()}</div>\n", ["Const v 1-1", "Direct - > f 2"])
+    expect("bad5.tsx", "<div><a / b>{f()}</div>\n", ["Direct - > f 1"])
+    for bad in [
+        "`$${<div>{({)}</div>}`", "`$${<div>{f()}`", "(<div>{a)}</div>)", "<><b><c>{f()}",
+        "<div a={b(} >it's", "<a <b <c", "<T a }\ng()\n", "const v = <div>a < b</div>; f()",
+    ] {
+        for path in ["bad.js", "bad.ts"] {
+            let _ = facts(path, bad)?
+        }
+    }
+}
+
+test "extract: 5000 randomized JSX, TS generic, and template fuzz inputs stay linear and valid" {
+    let start = std.perf.now_ns()
+    let pieces = [
+        "<>", "</>", "<b>", "</b>", "<b/>", "<div>", "</div>", "<Å>", "</Å>", "<T,>", "<T>", "<T extends A>",
+        "{", "}", "(", ")", "[", "]", "`", "$${", "/", "//", "/*", "*/", "'", "\"", ";", "&amp;", "=>", "=", "<", ">", "\n", "a", "f()", "it's",
+    ]
+    let s: u64 = 0x517cc1b727220a95
+    for _ in 0..5000u64 {
+        let buf = std.bytes.Bytes.with_capacity(160)
+        s ^= s << 13
+        s ^= s >> 7
+        s ^= s << 17
+        let count = 4 + (s % 40)
+        for _ in 0..count {
+            s ^= s << 13
+            s ^= s >> 7
+            s ^= s << 17
+            buf.push_str(pieces[s % pieces.len()])
+        }
+        let text = buf.to_str() ?? ""
+        for path in ["jsx_fuzz.js", "jsx_fuzz.ts"] {
+            let _ = facts(path, text)?
+        }
+        let code = lex(text, .Js, 1)
+        let past: u64 = 0
+        for i in 0..code.toks.len() {
+            let tok = code.toks[i]
+            assert tok.at >= past && tok.end > tok.at && tok.end <= text.len()
+            past = tok.end
+        }
+    }
+    assert std.perf.now_ns() - start < 15_000_000_000
+}
+
 test "extract: 5000 malformed JS/TS template-delimiter fuzz inputs never panic or hang" {
     let start = std.perf.now_ns()
     let raw_bytes: [u8] = "`$${}()[]/\"'\\\na+!:<"

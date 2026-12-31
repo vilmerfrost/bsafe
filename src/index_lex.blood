@@ -19,18 +19,22 @@ priv struct Tok {
     up: u64,
 }
 
-/// Delimiters tracked in JS/TS so closing `}` and `)` disambiguate regex literals from division.
+/// Delimiters tracked in JS/TS so closing `}` and `)` disambiguate regex literals from division and JSX modes.
 @derive(Copy, Eq)
-priv enum JsDelim { ParenCtrl, ParenFor, ParenForAfterOf, ParenExpr, Bracket, BraceBlock, BraceExpr, TemplateInterp }
+priv enum JsDelim { ParenCtrl, ParenFor, ParenForAfterOf, ParenExpr, Bracket, BraceBlock, BraceExpr, TemplateInterp, JsxTag, JsxElem, JsxExpr }
+
+/// JS delimiter counts saved while lexing a `{...}` JSX expression so stray delimiters stay isolated.
+@derive(Copy)
+priv struct JsxSaved { braces: u64, js_open: [u64; 3], js_expr_hdr: u64, js_ternary: u64 }
 
 /// A string that is open around an interpolation: how it closes, and the open braces outside.
 @derive(Copy)
-priv struct Outer { close: u8, braces: u64, js_open: [u64; 3], js_expr_hdr: u64, js_ternary: u64 }
+priv struct Outer { close: u8, braces: u64, js_open: [u64; 3], js_expr_hdr: u64, js_ternary: u64, js_jsx_saved: u64 }
 
 priv struct Lexer {
     toks: Vec<Tok>, line: u64, line_at: u64, fresh: bool, outer: Vec<Outer>, braces: u64, heredoc: Option<str>, open_heredocs: u64,
-    js_delims: Vec<JsDelim>, js_open: [u64; 3], js_expr_hdr: Vec<u64>, js_ternary: Vec<u64>,
-    js_regex_ok: bool, js_sign_ch: u8, js_sign_end: u64, js_sign_postfix: bool, js_async_expr: bool, js_colon_ternary: bool, js_lt_jsx: bool,
+    js_delims: Vec<JsDelim>, js_open: [u64; 3], js_expr_hdr: Vec<u64>, js_ternary: Vec<u64>, js_jsx_saved: Vec<JsxSaved>,
+    js_regex_ok: bool, js_sign_ch: u8, js_sign_end: u64, js_sign_postfix: bool, js_async_expr: bool, js_colon_ternary: bool,
 }
 
 priv struct Code { src: [u8], toks: Vec<Tok> }
@@ -50,14 +54,18 @@ priv fn starts_at(src: [u8], at: u64, what: str) -> bool { at + what.len() <= sr
 priv fn lex(src: [u8], d: Dialect, line: u64) -> Code {
     let x = Lexer {
         toks: Vec.with_capacity(src.len() / 5 + 4), line, line_at: 0, fresh: true, outer: [], braces: 0, heredoc: .None, open_heredocs: 0,
-        js_delims: [], js_open: [0, 0, 0], js_expr_hdr: [], js_ternary: [],
-        js_regex_ok: true, js_sign_ch: 0, js_sign_end: 0, js_sign_postfix: false, js_async_expr: false, js_colon_ternary: false, js_lt_jsx: false,
+        js_delims: [], js_open: [0, 0, 0], js_expr_hdr: [], js_ternary: [], js_jsx_saved: [],
+        js_regex_ok: true, js_sign_ch: 0, js_sign_end: 0, js_sign_postfix: false, js_async_expr: false, js_colon_ternary: false,
     }
     let i: u64 = 0
     while i < src.len() {
         let b = src[i]
         if b == '\n' { i = new_line(mut x, src, i); continue }
         if b <= ' ' { i += 1; continue }
+        if d == .Js {
+            if in_jsx_elem(x) { i = take_jsx_elem(mut x, src, i); continue }
+            if in_jsx_tag(x) { i = take_jsx_tag(mut x, src, i); continue }
+        }
         if b == '\\' && i + 1 < src.len() {
             // A continued line, and `\n` inside SQL that stands in a string.
             if src[i + 1] == '\n' { x.line += 1; x.line_at = i + 2; i += 2; continue }
@@ -67,6 +75,10 @@ priv fn lex(src: [u8], d: Dialect, line: u64) -> Code {
         if past > i { i = past; continue }
         let past = take_string(mut x, src, i, d)
         if past > i { i = past; continue }
+        if d == .Js && b == '<' {
+            let past = try_jsx_open(mut x, src, i)
+            if past > i { i = past; continue }
+        }
         i = take_plain(mut x, src, i, d)
     }
     let toks = std.mem.take(mut x.toks)
@@ -144,14 +156,13 @@ priv fn take_string(mut x: Lexer, src: [u8], i: u64, d: Dialect) -> u64 {
         .Js => {
             if b == '`' { return take_open(mut x, src, i, i + 1, '`') }
             if b == '"' || b == '\'' { return take_line_string(mut x, src, i, i) }
-            if b == '/' && x.js_regex_ok && !is_jsx_close(x, src, i) {
+            if b == '/' && x.js_regex_ok {
                 let end = regex_end(src, i)
                 if end > i {
                     push(mut x, .Number, 0, false, i, i, end, end, x.line)
                     x.js_regex_ok = false
                     x.js_sign_ch = 0
                     x.js_colon_ternary = false
-                    x.js_lt_jsx = false
                 }
                 return end
             }
@@ -215,7 +226,6 @@ priv fn take_block(mut x: Lexer, src: [u8], at: u64, from: u64, to: u64, quote: 
     x.js_regex_ok = false
     x.js_sign_ch = 0
     x.js_colon_ternary = false
-    x.js_lt_jsx = false
     end
 }
 
@@ -240,7 +250,7 @@ priv fn take_open(mut x: Lexer, src: [u8], at: u64, from: u64, close: u8) -> u64
                 take_block(mut x, src, at, from, to, 0)
                 let last = x.toks.len() - 1
                 x.toks[last].open = true
-                x.outer.push(Outer { close, braces: x.braces, js_open: x.js_open, js_expr_hdr: x.js_expr_hdr.len(), js_ternary: x.js_ternary.len() })
+                x.outer.push(Outer { close, braces: x.braces, js_open: x.js_open, js_expr_hdr: x.js_expr_hdr.len(), js_ternary: x.js_ternary.len(), js_jsx_saved: x.js_jsx_saved.len() })
                 if close == '`' {
                     x.js_delims.push(.TemplateInterp)
                     x.js_open = [0, 0, 0]
@@ -249,7 +259,6 @@ priv fn take_open(mut x: Lexer, src: [u8], at: u64, from: u64, close: u8) -> u64
                 x.js_regex_ok = true
                 x.js_sign_ch = 0
                 x.js_colon_ternary = false
-                x.js_lt_jsx = false
                 return to + 2
             }
         }
@@ -339,105 +348,346 @@ priv fn is_ts_generic_close(toks: [Tok], k: u64) -> bool {
     false
 }
 
-/// Whether `<` at `x.toks[lt]` can begin a JSX opening tag rather than a binary `<` or TS generic.
-priv fn jsx_open_before(x: Lexer, src: [u8], lt: u64) -> bool {
-    if lt == 0 { return true }
-    let p = x.toks[lt - 1]
-    match p.kind {
-        .Number => false,
-        .Text => p.open,
-        .Word => {
-            if lt >= 2 && tok_is_dot(x.toks, lt - 2) { return false }
-            let w = src[p.from..p.to]
-            for kw in ["return", "yield", "throw", "await", "case", "in", "of", "else", "do", "typeof", "void", "delete", "new", "default"] {
-                if std.bytes.eq(w, kw) { return true }
-            }
-            false
-        },
-        .Mark => p.ch != ')' && p.ch != ']' && p.ch != '<',
-    }
+priv fn in_jsx_elem(x: Lexer) -> bool { x.js_delims.len() > 0 && x.js_delims[x.js_delims.len() - 1] == .JsxElem }
+
+priv fn in_jsx_tag(x: Lexer) -> bool { x.js_delims.len() > 0 && x.js_delims[x.js_delims.len() - 1] == .JsxTag }
+
+priv fn is_jsx_ident_start(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' || b == '$' || b >= 128 }
+
+priv fn is_jsx_tag_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b == '.' || b == '-' || b == ':' || b >= 128 }
+
+priv fn push_jsx_span(mut x: Lexer, src: [u8], at: u64, end: u64) {
+    let line = x.line
+    let line_at = x.line_at
+    pass_lines(mut x, src, at, end)
+    let now = x.line_at
+    x.line_at = line_at
+    push(mut x, .Number, 0, false, at, at, end, end, line)
+    x.line_at = now
 }
 
-/// Whether `x.toks[gt]` (`>`, not `=>`) closes a JSX tag (`<>`, `<tag ...>`, `<tag .../>`, or `</tag>`).
-priv fn is_jsx_tag_gt(x: Lexer, src: [u8], gt: u64) -> bool {
-    if gt == 0 { return false }
-    let j = gt - 1
-    let braces: u64 = 0
+/// Whether `src[at..]` begins `(...) =>` or `(...): Ret =>` (TS generic arrow like `<T>(x: T) => g()`).
+priv fn after_gt_is_arrow_params(src: [u8], at: u64) -> bool {
+    let i = at
+    while i < src.len() && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+    if i >= src.len() || src[i] != '(' { return false }
+    let limit = std.num.min(i + 256, src.len())
     let parens: u64 = 0
+    let braces: u64 = 0
     let brackets: u64 = 0
-    let steps: u64 = 0
-    while steps < 64 {
-        steps += 1
-        let t = x.toks[j]
-        if t.kind == .Mark {
-            if t.ch == '}' { braces += 1 }
-            else if t.ch == '{' { if braces == 0 { return false }; braces -= 1 }
-            else if t.ch == ')' { parens += 1 }
-            else if t.ch == '(' { if parens == 0 { return false }; parens -= 1 }
-            else if t.ch == ']' { brackets += 1 }
-            else if t.ch == '[' { if brackets == 0 { return false }; brackets -= 1 }
-            else if braces == 0 && parens == 0 && brackets == 0 {
-                if t.ch == ';' || t.ch == '>' || t.ch == '&' || t.ch == '|' || t.ch == '?' { return false }
-                if t.ch == '<' {
-                    if j + 1 == gt { return jsx_open_before(x, src, j) }
-                    let next = x.toks[j + 1]
-                    if next.kind == .Mark && next.ch == '/' { return true }
-                    if next.kind == .Word { return jsx_open_before(x, src, j) }
-                    return false
-                }
-            }
+    while i < limit {
+        let b = src[i]
+        if b == '"' || b == '\'' || b == '`' {
+            let q = b
+            i += 1
+            while i < limit && src[i] != q && src[i] != '\n' { i += if src[i] == '\\' { 2 } else { 1 } }
+            if i < limit { i += 1 }
+            continue
         }
-        if j == 0 { return false }
-        j -= 1
+        if b == '(' { parens += 1 }
+        else if b == ')' {
+            parens -= 1
+            if parens == 0 && braces == 0 && brackets == 0 { i += 1; break }
+        }
+        else if b == '{' { braces += 1 }
+        else if b == '}' { if braces == 0 { return false }; braces -= 1 }
+        else if b == '[' { brackets += 1 }
+        else if b == ']' { if brackets == 0 { return false }; brackets -= 1 }
+        i += 1
+    }
+    if parens != 0 { return false }
+    let limit2 = std.num.min(i + 256, src.len())
+    while i < limit2 && src[i] <= ' ' { i += 1 }
+    if starts_at(src, i, "=>") { return true }
+    if i >= limit2 || src[i] != ':' { return false }
+    i += 1
+    let angles: u64 = 0
+    while i < limit2 {
+        let b = src[i]
+        if b == '"' || b == '\'' || b == '`' {
+            let q = b
+            i += 1
+            while i < limit2 && src[i] != q && src[i] != '\n' { i += if src[i] == '\\' { 2 } else { 1 } }
+            if i < limit2 { i += 1 }
+            continue
+        }
+        if starts_at(src, i, "=>") {
+            if parens == 0 && braces == 0 && brackets == 0 && angles == 0 { return true }
+            i += 2
+            continue
+        }
+        if b == '(' { parens += 1 }
+        else if b == ')' { if parens == 0 { return false }; parens -= 1 }
+        else if b == '{' { braces += 1 }
+        else if b == '}' { if braces == 0 { return false }; braces -= 1 }
+        else if b == '[' { brackets += 1 }
+        else if b == ']' { if brackets == 0 { return false }; brackets -= 1 }
+        else if b == '<' {
+            if parens == 0 && braces == 0 && brackets == 0 && angles == 0 && i + 1 < limit2 && src[i + 1] == '/' { return false }
+            angles += 1
+        }
+        else if b == '>' { if angles > 0 { angles -= 1 } }
+        else if b == ';' && parens == 0 && braces == 0 && brackets == 0 && angles == 0 { return false }
+        i += 1
     }
     false
 }
 
-/// Whether `x.toks[n - 1]` (`<`) sits inside JSX child text after a JSX tag (`<tag>text</tag>`).
-priv fn in_jsx_text(x: Lexer, src: [u8]) -> bool {
-    let n = x.toks.len()
-    if n < 3 { return false }
-    let j = n - 2
-    let braces: u64 = 0
-    let parens: u64 = 0
-    let brackets: u64 = 0
-    let steps: u64 = 0
-    while steps < 64 {
-        steps += 1
-        let t = x.toks[j]
-        if t.kind == .Mark {
-            if t.ch == '}' { braces += 1 }
-            else if t.ch == '{' { if braces == 0 { return false }; braces -= 1 }
-            else if t.ch == ')' { parens += 1 }
-            else if t.ch == '(' { if parens == 0 { return false }; parens -= 1 }
-            else if t.ch == ']' { brackets += 1 }
-            else if t.ch == '[' { if brackets == 0 { return false }; brackets -= 1 }
-            else if braces == 0 && parens == 0 && brackets == 0 {
-                if t.ch == '>' {
-                    if j >= 1 && x.toks[j - 1].kind == .Mark && x.toks[j - 1].ch == '=' && x.toks[j - 1].end == t.at {
-                        return false
-                    }
-                    return is_jsx_tag_gt(x, src, j)
-                }
-            }
-        }
-        if j == 0 { return false }
-        j -= 1
-    }
-    false
+/// Enters a `{...}` JS expression inside a JSX opening tag attribute or JSX children.
+priv fn enter_jsx_expr(mut x: Lexer, i: u64) -> u64 {
+    x.js_jsx_saved.push(JsxSaved { braces: x.braces, js_open: x.js_open, js_expr_hdr: x.js_expr_hdr.len(), js_ternary: x.js_ternary.len() })
+    x.braces += 1
+    x.js_open = [0, 0, 0]
+    x.js_delims.push(.JsxExpr)
+    push(mut x, .Mark, '{', false, i, i, i + 1, i + 1, x.line)
+    x.js_regex_ok = true
+    x.js_sign_ch = 0
+    x.js_colon_ternary = false
+    i + 1
 }
 
-/// Whether `src[slash]` is the `/` of a JSX closing tag (`</tag>` or `</>`), not a regex after `<`.
-priv fn is_jsx_close(x: Lexer, src: [u8], slash: u64) -> bool {
-    if slash == 0 || src[slash - 1] != '<' { return false }
-    let j = slash + 1
-    if j < src.len() && (std.text.is_ascii_alpha(src[j]) || src[j] == '_' || src[j] == '$' || src[j] >= 128) {
-        j += 1
-        while j < src.len() && (std.text.is_ascii_alnum(src[j]) || src[j] == '_' || src[j] == '$' || src[j] == '.' || src[j] == '-' || src[j] == ':' || src[j] >= 128) { j += 1 }
+/// Skips balanced `<...>` TSX component type arguments at `src[at] == '<'`, or returns `at`.
+priv fn skip_tsx_type_args(src: [u8], at: u64) -> u64 {
+    if at >= src.len() || src[at] != '<' { return at }
+    let limit = std.num.min(at + 256, src.len())
+    let i = at + 1
+    let angles: u64 = 1
+    let parens: u64 = 0
+    let braces: u64 = 0
+    let brackets: u64 = 0
+    while i < limit {
+        let b = src[i]
+        if b == '"' || b == '\'' || b == '`' {
+            let q = b
+            i += 1
+            while i < limit && src[i] != q && src[i] != '\n' { i += if src[i] == '\\' { 2 } else { 1 } }
+            if i < limit { i += 1 }
+            continue
+        }
+        if starts_at(src, i, "=>") { i += 2; continue }
+        if b == '(' { parens += 1 }
+        else if b == ')' { if parens == 0 { return at }; parens -= 1 }
+        else if b == '{' { braces += 1 }
+        else if b == '}' { if braces == 0 { return at }; braces -= 1 }
+        else if b == '[' { brackets += 1 }
+        else if b == ']' { if brackets == 0 { return at }; brackets -= 1 }
+        else if parens == 0 && braces == 0 && brackets == 0 {
+            if b == ';' { return at }
+            if b == '<' { angles += 1 }
+            else if b == '>' {
+                angles -= 1
+                if angles == 0 { return i + 1 }
+            }
+        }
+        i += 1
     }
+    at
+}
+
+/// Enters a JSX opening tag or fragment at `src[i] == '<'` when in expression position, or returns `i`.
+priv fn try_jsx_open(mut x: Lexer, src: [u8], i: u64) -> u64 {
+    if !x.js_regex_ok || i + 1 >= src.len() { return i }
+    if x.toks.len() > 0 && x.toks[x.toks.len() - 1].kind == .Mark && x.toks[x.toks.len() - 1].ch == '<' && x.toks[x.toks.len() - 1].end == i {
+        return i
+    }
+    // Fragment `<>`
+    let j = i + 1
     while j < src.len() && (src[j] == ' ' || src[j] == '\t') { j += 1 }
-    if j >= src.len() || src[j] != '>' { return false }
-    x.js_lt_jsx || in_jsx_text(x, src)
+    if j < src.len() && src[j] == '>' {
+        push_jsx_span(mut x, src, i, j + 1)
+        x.js_delims.push(.JsxElem)
+        return j + 1
+    }
+    if !is_jsx_ident_start(src[i + 1]) { return i }
+    let tag_end = i + 2
+    let simple_ident = true
+    while tag_end < src.len() && is_jsx_tag_byte(src[tag_end]) {
+        let tb = src[tag_end]
+        if tb == '.' || tb == '-' || tb == ':' { simple_ident = false }
+        tag_end += 1
+    }
+    let had_type_args = false
+    if tag_end < src.len() && src[tag_end] == '<' {
+        let after_type = skip_tsx_type_args(src, tag_end)
+        if after_type > tag_end {
+            tag_end = after_type
+            simple_ident = false
+            had_type_args = true
+        }
+    }
+    let k = tag_end
+    while k < src.len() && src[k] <= ' ' { k += 1 }
+    if k >= src.len() { return i }
+    // Self-closing `<Tag/>` or `<Tag />`
+    if src[k] == '/' && k + 1 < src.len() && src[k + 1] == '>' {
+        push_jsx_span(mut x, src, i, k + 2)
+        x.js_regex_ok = false
+        x.js_sign_ch = 0
+        x.js_colon_ternary = false
+        return k + 2
+    }
+    // Simple opening tag `<Tag>` (reject TS generic arrow `<T>(x: T) => ...` and TS `<Array<T>>expr`)
+    if src[k] == '>' {
+        if had_type_args || (simple_ident && after_gt_is_arrow_params(src, k + 1)) { return i }
+        push_jsx_span(mut x, src, i, k + 1)
+        x.js_delims.push(.JsxElem)
+        return k + 1
+    }
+    if k == tag_end && src[k] != '{' { return i }
+    if src[k] == '{' || (src[k] == '/' && k + 1 < src.len() && (src[k + 1] == '/' || src[k + 1] == '*')) {
+        push_jsx_span(mut x, src, i, tag_end)
+        x.js_delims.push(.JsxTag)
+        return tag_end
+    }
+    if !is_jsx_ident_start(src[k]) { return i }
+    let w_end = k + 1
+    while w_end < src.len() && is_jsx_tag_byte(src[w_end]) { w_end += 1 }
+    let m = w_end
+    while m < src.len() && src[m] <= ' ' { m += 1 }
+    // Reject TS generic `<T extends Base>(...) => ...` and `<const T...>(...) => ...`
+    if simple_ident && std.bytes.eq(src[k..w_end], "extends") && (m >= src.len() || src[m] != '=') { return i }
+    if simple_ident {
+        let tag = src[i + 1..tag_end]
+        if std.bytes.eq(tag, "const") || std.bytes.eq(tag, "in") || std.bytes.eq(tag, "out") {
+            if m >= src.len() || src[m] == ',' || src[m] == '=' || is_jsx_ident_start(src[m]) || (src[m] == '>' && after_gt_is_arrow_params(src, m + 1)) {
+                return i
+            }
+        }
+    }
+    if m >= src.len() { return i }
+    let valid_attr_next = src[m] == '=' || src[m] == '>' || (src[m] == '/' && m + 1 < src.len() && src[m + 1] == '>') ||
+        (m > w_end && (src[m] == '{' || is_jsx_ident_start(src[m]) || (src[m] == '/' && m + 1 < src.len() && (src[m + 1] == '/' || src[m + 1] == '*'))))
+    if !valid_attr_next { return i }
+    push_jsx_span(mut x, src, i, tag_end)
+    x.js_delims.push(.JsxTag)
+    tag_end
+}
+
+priv fn take_jsx_attr_string(mut x: Lexer, src: [u8], at: u64) -> u64 {
+    let q = src[at]
+    let to = at + 1
+    while to < src.len() && src[to] != q && src[to] != '\n' { to += 1 }
+    let closed = to < src.len() && src[to] == q
+    let end = take_block(mut x, src, at, at + 1, to, if closed { 1 } else { 0 })
+    if !closed && in_jsx_tag(x) {
+        x.js_delims.truncate(x.js_delims.len() - 1)
+        if !in_jsx_elem(x) {
+            x.js_regex_ok = true
+            x.js_sign_ch = 0
+            x.js_colon_ternary = false
+        }
+    }
+    end
+}
+
+/// Scans one item inside a JSX opening tag `<Tag ...>` (attributes, `{expr}`, `/>`, or `>`).
+priv fn take_jsx_tag(mut x: Lexer, src: [u8], i: u64) -> u64 {
+    let b = src[i]
+    if b == '/' && i + 1 < src.len() && src[i + 1] == '>' {
+        push(mut x, .Number, 0, false, i, i, i + 2, i + 2, x.line)
+        x.js_delims.truncate(x.js_delims.len() - 1)
+        if !in_jsx_elem(x) {
+            x.js_regex_ok = false
+            x.js_sign_ch = 0
+            x.js_colon_ternary = false
+        }
+        return i + 2
+    }
+    if b == '>' {
+        push(mut x, .Number, 0, false, i, i, i + 1, i + 1, x.line)
+        let last = x.js_delims.len() - 1
+        x.js_delims[last] = .JsxElem
+        return i + 1
+    }
+    let past = skip_comment(mut x, src, i, .Js)
+    if past > i { return past }
+    if b == '"' || b == '\'' { return take_jsx_attr_string(mut x, src, i) }
+    if b == '{' { return enter_jsx_expr(mut x, i) }
+    if b == '=' { return i + 1 }
+    if is_jsx_ident_start(b) {
+        let to = i + 1
+        while to < src.len() && is_jsx_tag_byte(src[to]) { to += 1 }
+        return to
+    }
+    // Malformed opening tag: bail out of `JsxTag` without pushing `JsxElem` and re-lex from `i`.
+    x.js_delims.truncate(x.js_delims.len() - 1)
+    if !in_jsx_elem(x) {
+        x.js_regex_ok = true
+        x.js_sign_ch = 0
+        x.js_colon_ternary = false
+    }
+    i
+}
+
+/// Scans one step of JSX children text: skips literal text bytes, enters `{expr}` or nested tags, and pops on `</...>`.
+priv fn take_jsx_elem(mut x: Lexer, src: [u8], i: u64) -> u64 {
+    let b = src[i]
+    if b == '{' { return enter_jsx_expr(mut x, i) }
+    if b == '<' {
+        if i + 1 < src.len() && src[i + 1] == '/' {
+            let j = i + 2
+            if j < src.len() && is_jsx_ident_start(src[j]) {
+                j += 1
+                while j < src.len() && is_jsx_tag_byte(src[j]) { j += 1 }
+            }
+            while j < src.len() && src[j] <= ' ' { j += 1 }
+            if j < src.len() && src[j] == '>' {
+                push_jsx_span(mut x, src, i, j + 1)
+                x.js_delims.truncate(x.js_delims.len() - 1)
+                if !in_jsx_elem(x) {
+                    x.js_regex_ok = false
+                    x.js_sign_ch = 0
+                    x.js_colon_ternary = false
+                }
+                return j + 1
+            }
+            return i + 1
+        }
+        let j = i + 1
+        while j < src.len() && (src[j] == ' ' || src[j] == '\t') { j += 1 }
+        if j < src.len() && src[j] == '>' {
+            push_jsx_span(mut x, src, i, j + 1)
+            x.js_delims.push(.JsxElem)
+            return j + 1
+        }
+        if i + 1 < src.len() && is_jsx_ident_start(src[i + 1]) {
+            let tag_end = i + 2
+            while tag_end < src.len() && is_jsx_tag_byte(src[tag_end]) { tag_end += 1 }
+            if tag_end < src.len() && src[tag_end] == '<' {
+                tag_end = skip_tsx_type_args(src, tag_end)
+            }
+            if tag_end < src.len() {
+                let nb = src[tag_end]
+                if nb == '>' {
+                    push_jsx_span(mut x, src, i, tag_end + 1)
+                    x.js_delims.push(.JsxElem)
+                    return tag_end + 1
+                }
+                if nb == '/' && tag_end + 1 < src.len() && src[tag_end + 1] == '>' {
+                    push_jsx_span(mut x, src, i, tag_end + 2)
+                    return tag_end + 2
+                }
+                if nb <= ' ' || nb == '{' {
+                    push_jsx_span(mut x, src, i, tag_end)
+                    x.js_delims.push(.JsxTag)
+                    return tag_end
+                }
+            }
+        }
+        return i + 1
+    }
+    let j = i
+    while j < src.len() && src[j] != '<' && src[j] != '{' {
+        if src[j] == '\n' {
+            x.line += 1
+            x.line_at = j + 1
+            x.fresh = true
+        } else if src[j] > ' ' {
+            x.fresh = false
+        }
+        j += 1
+    }
+    j
 }
 
 /// Whether `toks[k]` (the word `of`) is the contextual `for (... of ...)` keyword rather than an identifier.
@@ -476,6 +726,7 @@ priv fn js_expr_before(x: Lexer, src: [u8], k: u64, prev_regex_ok: bool, prev_co
         },
         .Mark => match p.ch {
             '=' | '(' | '[' | '?' | '~' | '*' | '/' | '%' | '&' | '|' | '^' | '<' => true,
+            '{' => x.js_delims.len() > 0 && x.js_delims[x.js_delims.len() - 1] == .JsxExpr,
             ',' => !(for_decl_kw && top_expr_brace),
             ':' => in_expr_delim || prev_colon_ternary || (!for_decl_kw && x.js_expr_hdr.len() > 0 && x.js_expr_hdr[x.js_expr_hdr.len() - 1] == x.js_delims.len() && k >= 1 && x.toks[k - 1].kind == .Mark && x.toks[k - 1].ch == ')'),
             '+' | '-' | '!' => prev_regex_ok,
@@ -494,9 +745,14 @@ priv fn js_pop_delim(mut x: Lexer, kind: u64) -> Option<JsDelim> {
     if x.js_open[kind] == 0 { return .None }
     while x.js_delims.len() > 0 {
         let top = x.js_delims[x.js_delims.len() - 1]
-        if top == .TemplateInterp { break }
+        if top == .TemplateInterp || top == .JsxExpr || top == .JsxElem || top == .JsxTag { break }
         x.js_delims.truncate(x.js_delims.len() - 1)
-        let was: u64 = match top { .ParenCtrl | .ParenFor | .ParenForAfterOf | .ParenExpr => 0, .Bracket => 1, .BraceBlock | .BraceExpr => 2, .TemplateInterp => break }
+        let was: u64 = match top {
+            .ParenCtrl | .ParenFor | .ParenForAfterOf | .ParenExpr => 0,
+            .Bracket => 1,
+            .BraceBlock | .BraceExpr => 2,
+            .TemplateInterp | .JsxExpr | .JsxElem | .JsxTag => break,
+        }
         if x.js_open[was] > 0 { x.js_open[was] -= 1 }
         if was == kind {
             while x.js_expr_hdr.len() > 0 && x.js_expr_hdr[x.js_expr_hdr.len() - 1] > x.js_delims.len() {
@@ -511,6 +767,25 @@ priv fn js_pop_delim(mut x: Lexer, kind: u64) -> Option<JsDelim> {
     .None
 }
 
+priv fn js_pop_jsx_expr(mut x: Lexer) -> bool {
+    let below = x.js_open[0] + x.js_open[1]
+    if x.js_delims.len() <= below { return false }
+    let idx = x.js_delims.len() - 1 - below
+    if x.js_delims[idx] != .JsxExpr { return false }
+    x.js_delims.truncate(idx)
+    if x.js_jsx_saved.len() > 0 {
+        let saved = x.js_jsx_saved[x.js_jsx_saved.len() - 1]
+        x.js_jsx_saved.truncate(x.js_jsx_saved.len() - 1)
+        x.js_open = saved.js_open
+        x.braces = saved.braces
+        if x.js_expr_hdr.len() > saved.js_expr_hdr { x.js_expr_hdr.truncate(saved.js_expr_hdr) }
+        if x.js_ternary.len() > saved.js_ternary { x.js_ternary.truncate(saved.js_ternary) }
+    } else {
+        x.js_open = [0, 0, 0]
+    }
+    true
+}
+
 /// Updates JS/TS delimiter stack and regex-vs-division state after pushing `x.toks[n - 1]`.
 priv fn js_step(mut x: Lexer, src: [u8]) {
     let n = x.toks.len()
@@ -522,7 +797,6 @@ priv fn js_step(mut x: Lexer, src: [u8]) {
     let prev_colon_ternary = x.js_colon_ternary
     x.js_sign_ch = 0
     x.js_colon_ternary = false
-    x.js_lt_jsx = false
     match t.kind {
         .Number | .Text => { x.js_regex_ok = false },
         .Word => {
@@ -610,7 +884,13 @@ priv fn js_step(mut x: Lexer, src: [u8]) {
                 x.js_regex_ok = true
             },
             '}' => {
-                x.js_regex_ok = match js_pop_delim(mut x, 2) { .Some(.BraceExpr) => false, _ => true }
+                if x.js_open[2] > 0 {
+                    x.js_regex_ok = match js_pop_delim(mut x, 2) { .Some(.BraceExpr) => false, _ => true }
+                } else if js_pop_jsx_expr(mut x) {
+                    x.js_regex_ok = false
+                } else {
+                    x.js_regex_ok = true
+                }
             },
             ';' => {
                 while x.js_expr_hdr.len() > 0 && x.js_expr_hdr[x.js_expr_hdr.len() - 1] >= x.js_delims.len() {
@@ -656,11 +936,6 @@ priv fn js_step(mut x: Lexer, src: [u8]) {
                     x.js_sign_postfix = same_line && !prev_regex_ok
                     x.js_regex_ok = true
                 }
-            },
-            '<' => {
-                let shift = n >= 2 && x.toks[n - 2].kind == .Mark && x.toks[n - 2].ch == '<' && x.toks[n - 2].end == t.at
-                x.js_lt_jsx = !shift && prev_regex_ok
-                x.js_regex_ok = true
             },
             '.' | '#' | '@' => { x.js_regex_ok = false },
             _ => { x.js_regex_ok = true },
@@ -719,6 +994,7 @@ priv fn take_plain(mut x: Lexer, src: [u8], i: u64, d: Dialect) -> u64 {
                 x.js_open = outer.js_open
                 if x.js_expr_hdr.len() > outer.js_expr_hdr { x.js_expr_hdr.truncate(outer.js_expr_hdr) }
                 if x.js_ternary.len() > outer.js_ternary { x.js_ternary.truncate(outer.js_ternary) }
+                if x.js_jsx_saved.len() > outer.js_jsx_saved { x.js_jsx_saved.truncate(outer.js_jsx_saved) }
                 x.js_colon_ternary = false
             }
             return take_open(mut x, src, i, i + 1, outer.close)
