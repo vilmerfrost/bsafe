@@ -513,6 +513,8 @@ test "contracts: the order of overloads counts, and that of other members does n
     for (a, b) in [
         ("pick(v: unknown): string", "pick(v: number): number"), ("(v: unknown): string", "(v: number): number"), ("new (v: unknown): A", "new (v: number): B"), ("<T>(v: T): string", "(v: number): number"), ("new <T>(v: T): A", "new (v: number): B"),
         ("'pick'(v: unknown): string", "pick(v: number): number"), ("[Symbol.iterator](v: unknown): A", "[Symbol.iterator](v: number): B"), ("pick?(v: unknown): string", "pick?(v: number): number"), ("readonly pick: A", "pick: B"), ("get(v: unknown): A", "get(v: number): B"),
+        // One property, written as a name, a number, a string or a literal in brackets.
+        ("[0](v: unknown): string", "0(v: number): number"), ("['0'](v: unknown): string", "[0](v: number): number"), ("[\"foo\"](v: unknown): string", "foo(v: number): number"), ("['foo'](v: unknown): string", "\"foo\"(v: number): number"), ("'()'(v: unknown): string", "['()'](v: number): number"),
     ] {
         for (from, to) in [("export interface User {", "}"), ("export type User = {", "}"), ("export type User = {", "};"), ("interface User {", "}\nexport { User }")] {
             expect_broken([("$from\n  $a;\n  $b;\n$to\n", "$from\n  $b;\n  $a;\n$to\n"), ("$from $a; id: A; $b $to\n", "$from $b; id: A; $a $to\n")])?
@@ -523,6 +525,8 @@ test "contracts: the order of overloads counts, and that of other members does n
     // Members that are no overloads of each other.
     for (a, b) in [
         ("a: A", "b: B"), ("b(x: A): void", "a(x: A): void"), ("'b c': A", "'a c': B"), ("get a(): A", "set a(v: A)"), ("[k: string]: A", "[k: number]: A"), ("(x: A): void", "new (x: A): B"), ("readonly b: A", "readonly a: A"), ("get: A", "set: A"), ("[Symbol.b]: A", "[Symbol.a]: A"), ("new: A", "new (): A"), ("1: A", "2: B"),
+        // A string that is written like the key of another kind of member.
+        ("'()': string", "(x: number): void"), ("'new()': A", "new (x: A): B"), ("'[]string': A", "[k: string]: B"), ("'[Symbol.a': A", "[Symbol.a]: B"), ("'call:': A", "(x: A): B"), ("'a get': A", "get a(): B"), ("['Symbol.a']: A", "[Symbol.a]: B"), ("get ['Symbol.a'](): A", "get [Symbol.a](): B"),
     ] { expect_same([("export interface User { $a; $b }\n", "export interface User { $b; $a }\n"), ("export type User = { $a; $b }\n", "export type User = { $b; $a }\n")])? }
 }
 

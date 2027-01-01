@@ -586,8 +586,8 @@ pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str>
   public Rust trait and the types of Go variables. The signature of an exported TypeScript interface or type holds its members, and
   that of a Go interface holds the interfaces and types it embeds. Layout changes nothing there. Nor does the order of the members
   of an interface or of an alias that is one object type, `type A = { .. }`. The order of overloads, which are members with one
-  name, call signatures or `new` signatures, does count, and so does the order inside of an inner `{ }`, an intersection or a
-  union. An overlay for another commit fails `StaleOverlay`.
+  name (`a`, `'a'` and `['a']` are one, and so are `0` and `[0]`), call signatures or `new` signatures, does count, and so does
+  the order inside of an inner `{ }`, an intersection or a union. An overlay for another commit fails `StaleOverlay`.
 - **`is_breaking`** is true when something is gone, moved or different, and for an added item with `is_required`: a method of a Go
   interface, or an item of a public Rust trait without a default, when the interface or trait was public before. `broken_names`
   then gives the item and its interface or trait. A Rust method with a default body breaks nothing.

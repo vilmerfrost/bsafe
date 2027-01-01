@@ -316,8 +316,10 @@ priv fn ordered_members(code: Code, open: u64, lang: IndexLang) -> Vec<str> {
     [r.1.clone() for r in rows]
 }
 
-/// What the member that begins at `at` is called: its name, `()` for a call, `new()`, or `[]` and the type of the key for an index
-/// signature. Members with one key are overloads. The text of a string is in it, so it is for the order only and never shown.
+/// What the member that begins at `at` is called. The kind stands first, so that no name looks like another kind: `call:`, `new:`,
+/// `idx:` and the type of the key for an index signature, `comp:` and the tokens of a computed name, or `prop:` and the name, which
+/// is the same for `a`, `'a'` and `['a']`, and for `0` and `[0]`. `get` and `set` belong to the kind. Members with one key are
+/// overloads. The text of a string is in it, so it is for the order only and never shown.
 priv fn member_key(code: Code, at: u64) -> str {
     let k = at
     let access = ""
@@ -325,17 +327,16 @@ priv fn member_key(code: Code, at: u64) -> str {
         if !is_word(code, k, "readonly") { access = " ${std.text.from_utf8_lossy(text_of(code, k))}" }
         k += 1
     }
-    if is_mark(code, k, '(') || is_mark(code, k, '<') { return "()" }
-    if is_word(code, k, "new") && (is_mark(code, k + 1, '(') || is_mark(code, k + 1, '<')) { return "new()" }
-    if !is_mark(code, k, '[') || code.toks[k].mate >= code.toks.len() { return "${std.text.from_utf8_lossy(text_of(code, k))}$access" }
+    if is_mark(code, k, '(') || is_mark(code, k, '<') { return "call:" }
+    if is_word(code, k, "new") && (is_mark(code, k + 1, '(') || is_mark(code, k + 1, '<')) { return "new:" }
+    if !is_mark(code, k, '[') || code.toks[k].mate >= code.toks.len() { return "prop$access:${std.text.from_utf8_lossy(text_of(code, k))}" }
     let close = code.toks[k].mate
-    // `['a']` is the name `a`.
-    if close == k + 2 && is_kind(code, k + 1, .Text) { return "${std.text.from_utf8_lossy(text_of(code, k + 1))}$access" }
+    if close == k + 2 && (is_kind(code, k + 1, .Text) || is_kind(code, k + 1, .Number)) { return "prop$access:${std.text.from_utf8_lossy(text_of(code, k + 1))}" }
     let index = is_kind(code, k + 1, .Word) && is_mark(code, k + 2, ':')
     let out = std.bytes.Bytes.new()
-    out.push_str(if index { "[]" } else { "[" })
+    out.push_str(if index { "idx:" } else { "comp$access:" })
     for i in if index { k + 3 } else { k + 1 }..close { out.push_bytes(text_of(code, i)) }
-    "${std.text.from_utf8_lossy(out)}$access"
+    std.text.from_utf8_lossy(out)
 }
 
 /// A signature that is too long ends with a hash of all of it, so that a change behind the cut still shows.
