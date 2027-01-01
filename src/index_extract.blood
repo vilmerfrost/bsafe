@@ -1004,13 +1004,14 @@ priv fn over_types(code: Code, i: u64) -> u64 {
 }
 
 /// The `{` of a class, an interface or an enum whose head goes on at `from`. The one in `extends Base<{ id: string }>` is not it,
-/// unless that `<` never closes.
+/// unless that `<` never closes. A line that begins the next declaration ends a head without a body.
 priv fn js_type_body(code: Code, from: u64) -> Option<u64> {
     let angles: u64 = 0
     let inside: Option<u64> = .None
     let k = from
     for _ in 0..MAX_AHEAD {
         if k >= code.toks.len() || is_mark(code, k, ';') || is_close(code, k) { break }
+        if code.toks[k].first && is_any(code, k, ["interface", "enum", "class", "function", "export"]) && !is_word(code, k - 1, "extends") { break }
         if angles == 0 && is_mark(code, k, '=') { return .None }
         if is_arrow(code, k) { k += 2; continue }
         if is_mark(code, k, '<') { angles += 1 }

@@ -324,15 +324,16 @@ test "extract: what a list exports, and an export on a line of its own" {
     ])
     expect("a.ts", "export\ninterface A {}\nexport\n  async function b() {}\nasync\nfunction c() {}\nclass D {\n  export\n  m() {}\n}\n", ["Trait A 1-2 pub", "Fn b 3-4 pub", "Fn c 6-6", "Class D 7-10", "Method D.m 9-9 pub"])
     expect("a.vue", "<script>\nexport { a }\nfunction a() {}\n</script>\n<script setup>\nfunction a() {}\n</script>\n", ["Class a 1-7 pub", "Fn a.a 3-3 pub", "Fn a.a 6-6"])
+    // A head without a body does not take the one of the next declaration. One may stand behind `extends`.
+    expect("a.ts", "interface A\ninterface B {}\nclass C\nexport enum D { E }\nclass F extends\nclass {} {}\n", ["Trait B 2-2", "Enum D 4-4 pub", "Class F 5-6"])
     // A head with more parameters than any scan looked ahead before.
     let many = std.text.join(["P$i = A" for i in 0..300u64], ", ")
     expect("a.ts", "interface A<$many> {}\nclass B<$many> extends C<{ a: A }> {}\n", ["Trait A 1-1", "Class B 2-2"])
 }
 
 test "extract: long runs of words before a declaration take time in proportion to their length" {
-    // Each `interface A` looks up to `MAX_AHEAD` steps ahead for its body, so it gets a shorter text.
-    for (piece, size) in [("export\n", 400_000u64), ("export ", 400_000), ("async ", 400_000), ("export default\n", 400_000), ("export { a }\n", 400_000), ("export type A<", 400_000), ("interface A\n", 100_000)] {
-        let text = std.text.repeat(piece, size / piece.len())
+    for piece in ["export\n", "export ", "async ", "export default\n", "export { a }\n", "export type A<", "interface A\n", "interface A<\n", "class A\n"] {
+        let text = std.text.repeat(piece, 400_000 / piece.len())
         let from = std.perf.now_ns()
         let _ = facts("a.ts", text)?
         let ms = (std.perf.now_ns() - from) / 1_000_000
