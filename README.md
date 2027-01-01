@@ -599,6 +599,8 @@ pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str>
   interface or a type they are the same.
 - **Declarations without code:** the signature of `export declare const a: T` holds its type, and that of an exported `declare class`,
   or of any exported class in a `.d.ts` file, holds its members, as for an interface.
+- **Arrow functions:** the head goes up to the `=>` before the body. A function type that it gives back belongs to the head, as in
+  `(a: A): () => B => () => b`, where the body is `() => b`.
 - **`is_breaking`** is true when something is gone, moved or different, and for an added item with `is_required`: a method of a Go
   interface, or an item of a public Rust trait without a default, when the interface or trait was public before. `broken_names`
   then gives the item and its interface or trait. A Rust method with a default body breaks nothing.

@@ -544,6 +544,35 @@ test "contracts: every signature that is cut ends with a hash of all of it" {
     }
 }
 
+test "contracts: a function type that an arrow function gives back is a part of its head" {
+    let long = std.text.join(["a$i: number" for i in 1..37u64], ", ")
+    expect_broken([
+        ("export const User = ($long): () => number => () => { throw 0 };\n", "export const User = ($long): () => string => () => { throw 0 };\n"),
+        ("export const User = (x: number): () => number => () => 1;\n", "export const User = (x: number): () => string => () => 1;\n"),
+    ])?
+    // `A` stands behind the last arrow of the type, or before it.
+    for of in [
+        "() => A", "() => () => A", "(a: A) => (b: string) => number", "(a: number) => (b: string) => A", "(a) => A", "(a, b) => A", "(a?: B) => A", "(...a: B[]) => A", "(this: B) => A", "<T>(x: T) => A", "new () => A", "abstract new (a: B) => A",
+        "({ a }) => A", "({ a, b: [c], ...d }: B) => A", "([a, , b = f(1)]: B) => A", "() => { a: A }", "() => (B | A)[]", "() => B extends (infer U)[] ? U : A", "Map<() => void, A>", "() =>\n  A", "\n  | B\n  | (() => A)",
+        // Types in brackets, and types without an arrow.
+        "A", "(B | A)", "(A[])", "(() => A)", "(void)", "({ a: A; b: B })", "({\n  a: A\n  b: B\n})", "({ a: A[] })", "([a: A, b: B])", "x is A", "{ a: () => A }", "Promise<A>",
+    ] {
+        for body in ["1", "{ f() }", "() => { throw 0 }", "b => c => 1", "(b) => (c) => 1", "(b: B): B => 1", "({ b: 1 })"] {
+            for (from, to) in [("export const User = (", ";"), ("export const User = async <T>(", ""), ("export const User = (", "\nexport const other = (a: B) => 1")] {
+                let now = of.replace("A", "Z")
+                if now != of { expect_broken([("$from$long): $of => $body$to\n", "$from$long): $now => $body$to\n")])? }
+                // What stands behind the arrow of the body is no part of the head.
+                if body != "{ f() }" { expect_same([("$from$long): $of => $body$to\n", "$from$long): $of => ${body.replace("1", "2").replace("0", "2").replace("c", "d")}$to\n")])? }
+            }
+        }
+    }
+    // Without a return type the first arrow begins the body.
+    for (a, b) in [("1", "2"), ("() => 1", "() => 2"), ("(b: B) => 1", "(b: C) => 1"), ("{ return () => 1 }", "{ return () => 2 }")] { expect_same([("export const User = ($long) => $a\n", "export const User = ($long) => $b\n")])? }
+    for (before, now) in [("export class C { f = ($long): () => A => () => 1 }", "export class C { f = ($long): () => B => () => 1 }"), ("export default ($long): () => A => () => 1", "export default ($long): () => B => () => 1")] {
+        assert compared("a.ts", "$before\n", "$now\n")?.is_breaking()
+    }
+}
+
 test "contracts: export on a line of its own" {
     for (before, now) in [("interface User { a: number }", "interface User { a: string }"), ("type User = number", "type User = string"), ("function User(a: A) {}", "function User(a: B) {}"), ("async function User(a: A) {}", "async function User(a: B) {}"), ("class User<A> {}", "class User<B> {}"), ("const User: A = 1", "const User: B = 1"), ("enum User { A }", "const enum User { A }")] {
         for head in ["export\n", "export // public\n\n"] {

@@ -1349,6 +1349,41 @@ priv fn js_value(code: Code, from: u64, mut read_to: u64) -> Option<u64> {
     value
 }
 
+/// Whether the bracket at `open`, with a `=>` behind it, holds the parameters of a function type, by the rules of the compiler:
+/// `()`, `(...a: A)`, `(a: A)`, `(a)` and `({ a }: A)` do. `(A | B)`, `(A[])` and `({ a: A; b: B })` are types in brackets.
+priv fn opens_function_type(code: Code, open: u64) -> bool {
+    if !is_mark(code, open, '(') { return false }
+    let k = open + 1
+    if is_close(code, k) || is_mark(code, k, '.') { return true }
+    let past = over(code, k)
+    if !(is_close(code, past) || is_mark(code, past, ':') || is_mark(code, past, ',') || is_mark(code, past, '?') || is_mark(code, past, '=')) { return false }
+    if is_kind(code, k, .Word) { return !is_any(code, k, NO_NAMES) }
+    (is_mark(code, k, '{') || is_mark(code, k, '[')) && is_pattern(code, k)
+}
+
+/// Words that are a type and no name of a parameter.
+const NO_NAMES: [str; 4] = ["void", "null", "true", "false"]
+
+/// Whether the `{ }` or `[ ]` at `open` can take a value apart, as `{ a, b: [c], ...d }` does. `{ a: A; b: B }` cannot.
+priv fn is_pattern(code: Code, open: u64) -> bool {
+    let k = open + 1
+    while k < code.toks[open].mate {
+        let t = code.toks[k]
+        if t.kind == .Mark && t.ch == '=' {
+            // A default may be any value.
+            while k < code.toks[open].mate && !is_close(code, k) && !is_mark(code, k, ',') { k = over(code, k) }
+            continue
+        }
+        let ends = is_close(code, k + 1) || is_mark(code, k + 1, ',') || is_mark(code, k + 1, '=')
+        let fits = if t.kind == .Word { (ends && !is_any(code, k, NO_NAMES)) || is_mark(code, k + 1, ':') }
+            else if t.kind != .Mark { is_mark(code, k + 1, ':') }
+            else { match t.ch { '}' | ']' => ends || is_mark(code, k + 1, ':'), ':' => is_mark(code, t.up, '{'), '{' | '[' | ',' | '.' => true, _ => false } }
+        if !fits { return false }
+        k += 1
+    }
+    true
+}
+
 /// The body of `(a) => ..`, `a => ..` and `function (a) {..}` at `from`, and the first token behind the head. Without a `{` the body is
 /// the last token of the value.
 priv fn js_arrow(code: Code, from: u64, mut read_to: u64) -> Option<(u64, u64)> {
@@ -1362,11 +1397,17 @@ priv fn js_arrow(code: Code, from: u64, mut read_to: u64) -> Option<(u64, u64)> 
     if is_mark(code, k, '<') { k = over_types(code, k, mut read_to) }
     if is_mark(code, k, '(') { k = over(code, k) } else if is_kind(code, k, .Word) { k += 1 } else { return .None }
     if is_mark(code, k, ':') {
+        // The first `=>` of a function type in the return type, as in `(a): () => A => b`. In broken code it may be all there is.
+        let inner: Option<u64> = .None
         for _ in 0..ahead(code, k, read_to) {
             if k >= code.toks.len() || is_arrow(code, k) || is_mark(code, k, ';') || is_close(code, k) { break }
-            k = over(code, k)
+            if inner.is_some() && code.toks[k].first && !type_goes_on(code, k, false) { break }
+            let past = over(code, k)
+            if is_arrow(code, past) && opens_function_type(code, k) { inner = .Some(inner ?? past); past += 2 }
+            k = past
         }
         read_to = std.num.max(read_to, k)
+        if !is_arrow(code, k) { k = inner ?? k }
     }
     if !is_arrow(code, k) || k + 2 >= code.toks.len() { return .None }
     .Some((if is_mark(code, k + 2, '{') { k + 2 } else { statement_end(code, k + 2) }, k + 2))

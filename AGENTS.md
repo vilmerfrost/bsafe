@@ -66,6 +66,8 @@ Other Blood tools link `bsafe` 0.5.0. Its public API is in [README.md](README.md
   are no end, and `MIN_AHEAD` steps elsewhere. It has to move `read_to` to where it stopped, also when it found nothing. It steps with
   `over`, which always goes forward, and ends at a token for which `is_close` holds: that bracket closes around the place where
   the scan began. Never set an index to a `mate` without that check.
+  In the return type of an arrow function, `opens_function_type` tells the `=>` of a function type from the one before the body, by the
+  rules of the compiler. Do not take the first `=>`.
   A new shape gets a line in the exact list of its language's test, a piece in the `hostile text` test, and its words in the
   `any order of pieces` test. Strings do not go into signatures, and names from strings go through `safe_name`.
 - `contract_diff` reads signatures, so what others rely on has to be in one. `type_parts` writes the members of a type in one way,
