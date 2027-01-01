@@ -375,6 +375,85 @@ test "contracts: methods of traits and interfaces, and the types of variables" {
     }
 }
 
+fn compared(path: str, before: str, now: str) -> ContractDiff fails { bsafe.index.IndexErr, std.NotFound } {
+    let o = bsafe.index.WorktreeOverlay.empty("w", "c")
+    o.upsert_file(facts(path, now)?)
+    contract_diff(snapshot([(path.clone(), before.clone())])?, o)?
+}
+
+test "contracts: the members of TypeScript interfaces and types" {
+    let long = std.text.join(["field_$i: string" for i in 0..60u64], "; ")
+    for (before, now) in [
+        ("export interface User { id: number; name: string }\n", "export interface User { id: string; name: string }\n"),
+        ("export interface User {\n  fetch(): Promise<A>\n}\n", "export interface User {\n  fetch(): Promise<B>\n}\n"),
+        ("export interface User { id: number }\n", "export interface User { id?: number }\n"), ("export interface User { id: number }\n", "export interface User { id: number; age: number }\n"),
+        ("export interface User { id: number }\n", "export interface User { readonly id: number }\n"), ("export interface User { id: number }\n", "export interface User {}\n"),
+        ("export interface User { at: { x: number } }\n", "export interface User { at: { x: string } }\n"), ("export interface User { [k: string]: A }\n", "export interface User { [k: string]: B }\n"),
+        ("export interface User extends Base<{ a: A }> { id: number }\n", "export interface User extends Base<{ a: A }> { id: string }\n"),
+        ("export type User = { id: number }\n", "export type User = { id: string }\n"), ("export type User = { a: A } | { b: B }\n", "export type User = { a: A } | { b: C }\n"),
+        // Behind the 240 bytes that are shown.
+        ("export interface User { $long; zz: A }\n", "export interface User { $long; zz: B }\n"), ("export type User = { $long; zz: A }\n", "export type User = { $long; zz: B }\n"),
+    ] {
+        let d = compared("a.ts", before, now)?
+        std.test.assert_eq(now, listed(d), "Changed User a.ts:1")
+        assert d.is_breaking() && d.broken_names() == ["User"] && d.items[0].before != d.items[0].after && d.items[0].after.len() <= 240
+    }
+    // What a formatter does, another order, a comment, and types that nobody else sees.
+    for (before, now) in [
+        ("export interface User { id: number; at: Map<A, B>; load(x: number): void }\n", "export interface User {\n  // new\n  at: Map<\n    A,\n    B,\n  >,\n\n  load( x:number ) : void\n  id : number\n}\n"),
+        ("export interface User { at: { x: A; y: B }; f: (a: A) => void }\n", "export interface User {\n  at: {\n    x: A\n    y: B\n  }\n  f: (\n    a: A,\n  ) => void\n}\n"),
+        ("export interface User { id: A | B }\n", "export interface User {\n  id:\n    | A\n    | B\n}\n"), ("export type User = A | { b: B, c: C }\n", "export type User =\n  | A\n  | {\n      b: B\n      c: C\n    };\n"),
+        ("interface User { id: number }\n", "interface User { id: string }\n"), ("export interface User { id: number }\n", "export interface User { id: number }\nconst x = 1\n"),
+    ] { std.test.assert_eq(now, listed(compared("a.ts", before, now)?), "") }
+    let d = compared("a.ts", "export interface User { b: 'x'; a(): A }\n", "export interface User { b: 'x'; a(): B }\n")?
+    std.test.assert_eq("", d.items[0].after, "export interface User { a(): B; b: \"…\" }")
+}
+
+test "contracts: embedded interfaces in Go" {
+    for (before, now) in [
+        ("interface { io.Reader }", "interface { io.Writer }"), ("interface {\n\tio.Reader\n\tClose() error\n}", "interface {\n\tio.Writer\n\tClose() error\n}"),
+        ("interface { io.Reader }", "interface { io.Reader; io.Writer }"), ("interface { io.Reader; Close() }", "interface { Close() }"), ("interface { Close() }", "interface { Close(); io.Reader }"),
+        ("interface { ~int | ~string }", "interface { ~int | ~int64 }"), ("interface { List[int] }", "interface { List[string] }"),
+    ] {
+        let d = compared("p/a.go", "package p\ntype Port $before\n", "package p\ntype Port $now\n")?
+        std.test.assert_eq(now, listed(d), "Changed p.Port p/a.go:2")
+        assert d.is_breaking() && d.broken_names() == ["p.Port"]
+    }
+    for (before, now) in [
+        ("interface { io.Reader; io.Writer }", "interface {\n\tio.Writer\n\n\tio.Reader // both\n}"), ("interface { ~int | ~string }", "interface {\n\t~int |\n\t\t~string\n}"), ("interface { Close(); io.Reader }", "interface { io.Reader; Close() }"),
+    ] { std.test.assert_eq(now, listed(compared("p/a.go", "package p\ntype Port $before\n", "package p\ntype Port $now\n")?), "") }
+    assert compared("p/a.go", "package p\ntype port interface { io.Reader }\n", "package p\ntype port interface { io.Writer }\n")?.items.is_empty()
+}
+
+test "contracts: an interface or a trait that asks for more breaks those who implement it" {
+    for (path, before, now, names) in [
+        ("p/a.go", "package p\ntype R interface { Read() int }\n", "package p\ntype R interface { Read() int; Close() error }\n", "p.R.Close p.R"),
+        ("p/a.go", "package p\ntype R interface {}\n", "package p\ntype R interface {\n\tA()\n\tB()\n}\n", "p.R.A p.R p.R.B"),
+        ("src/a.rs", "pub trait R { fn read(&self); }\n", "pub trait R { fn read(&self); fn close(&self) -> i32; }\n", "a.R.close a.R"),
+        ("src/a.rs", "pub trait R { }\n", "pub trait R { type Out: Iterator<Item = u8>; }\n", "a.R.Out a.R"), ("src/a.rs", "pub trait R { }\n", "pub trait R { const N: usize; }\n", "a.R.N a.R"),
+        // The default body is gone.
+        ("src/a.rs", "pub trait R { fn read(&self) {} }\n", "pub trait R { fn read(&self); }\n", "a.R.read"),
+    ] {
+        let d = compared(path, before, now)?
+        assert d.is_breaking()
+        std.test.assert_eq(now, std.text.join(d.broken_names(), " "), names)
+    }
+    for (path, before, now, want) in [
+        ("src/a.rs", "pub trait R { fn read(&self); }\n", "pub trait R { fn read(&self); fn twice(&self) { self.read() } }\n", "Added a.R.twice src/a.rs:1"),
+        ("src/a.rs", "pub trait R { }\n", "pub trait R { const N: usize = 3; }\n", "Added a.R.N src/a.rs:1"), ("src/a.rs", "pub trait R { fn read(&self); }\n", "pub trait R { fn read(&self) { } }\n", ""),
+        // A trait or an interface that is new, or was not public, has nobody yet who implements it.
+        ("src/a.rs", "\n", "pub trait R { fn read(&self); }\n", "Added a.R src/a.rs:1\nAdded a.R.read src/a.rs:1"), ("src/a.rs", "trait R { }\n", "trait R { fn read(&self); }\n", ""),
+        ("p/a.go", "package p\n", "package p\ntype R interface { Read() int }\n", "Added p.R p/a.go:2\nAdded p.R.Read p/a.go:2"),
+        // Methods of types are no demands.
+        ("p/a.go", "package p\ntype S struct {}\n", "package p\ntype S struct {}\nfunc (s *S) Close() {}\n", "Added p.S.Close p/a.go:3"),
+        ("src/a.rs", "pub trait R { }\n", "pub trait R { }\nimpl dyn R { pub fn more(&self) {} }\n", "Added a.R.more src/a.rs:2"),
+    ] {
+        let d = compared(path, before, now)?
+        std.test.assert_eq(now, listed(d), want)
+        assert !d.is_breaking() && d.broken_names().is_empty()
+    }
+}
+
 // ---- Time
 
 /// 400 files with twelve functions each, where file `i` calls file `i + 1`, a handler for every route, and 400 tests.

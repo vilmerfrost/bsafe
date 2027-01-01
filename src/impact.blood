@@ -462,23 +462,59 @@ pub fn affected_tests(v: bsafe.index.MergedIndexView, q: FabricQuery) -> Affecte
 pub enum ContractChange { Added, Removed, Changed, Moved }
 
 /// One public symbol, route or table that is not as it was. `file_path` and `line` say where it is, or where it was when it is
-/// gone. `before` and `after` are signatures, and `old_path` is there when the file is another one.
+/// gone. `before` and `after` are signatures, and `old_path` is there when the file is another one. `is_required` marks what was
+/// added to a Go interface or a public Rust trait that was there before, and what each type that implements it now has to bring.
 @derive(Eq, Show)
 pub struct ContractItem {
     change: ContractChange, kind: bsafe.index.SymbolKind, qualified_name: str, file_path: str, line: u64, before: str = "", after: str = "", old_path: str = "",
+    is_required: bool = false,
 }
 
 @derive(Eq, Show)
 pub struct ContractDiff { items: Vec<ContractItem> = [] }
 
-/// Whether something that others may use is gone or looks different.
+priv fn breaks(i: ContractItem) -> bool { i.change != .Added || i.is_required }
+
+/// Whether something that others may use is gone or looks different, or whether an interface or a trait asks for more.
 pub fn ContractDiff.is_breaking(d: ContractDiff) -> bool {
-    for i in d.items { if i.change != .Added { return true } }
+    for i in d.items { if breaks(i) { return true } }
     false
 }
 
-/// The names to give to `affected_symbols` to find who used what is gone or different.
-pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str> { [i.qualified_name.clone() for i in d.items if i.change != .Added] }
+/// The names to give to `affected_symbols` to find who used what is gone or different. Behind the name of a new required method
+/// stands that of its interface or trait. No name is there twice.
+pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in d.items {
+        if !breaks(i) { continue }
+        if seen.insert(i.qualified_name.clone()) { out.push(i.qualified_name.clone()) }
+        let holder = if i.is_required { holder_of(i.qualified_name) } else { "" }
+        if !holder.is_empty() && seen.insert(holder.clone()) { out.push(holder) }
+    }
+    out
+}
+
+/// `app.Reader` for `app.Reader.Read`.
+priv fn holder_of(name: str) -> str {
+    let s: [u8] = name
+    std.text.from_utf8_lossy(s[0..std.bytes.rfind_byte(s, '.') ?? 0])
+}
+
+/// Whether each type that implements the interface or trait around `s` has to bring it. Go has no default methods, and a method
+/// of a type begins with `func`. In Rust the extractor ends such a signature with `;`.
+priv fn is_required(s: bsafe.index.SymbolEntry) -> bool {
+    match bsafe.index.language_of(s.file_path) {
+        .Go => s.kind == .Method && !s.signature.starts_with("func "),
+        .Rust => s.signature.ends_with(";"),
+        _ => false,
+    }
+}
+
+/// Whether `now` looks as `before` did. A required item of a trait that got a default body asks nothing new of anyone.
+priv fn is_same(before: bsafe.index.SymbolEntry, now: bsafe.index.SymbolEntry) -> bool {
+    before.kind == now.kind && (before.signature == now.signature || (before.kind == .Method && is_required(before) && before.signature == "${now.signature};"))
+}
 
 priv fn is_contract(s: bsafe.index.SymbolEntry) -> bool { s.is_pub && !s.is_test && !(s.kind is .Test | .Heading) }
 
@@ -489,8 +525,9 @@ priv fn contract_key(s: bsafe.index.SymbolEntry) -> str { "${family(bsafe.index.
 priv fn is_path_bound(path: str) -> bool { family(bsafe.index.language_of(path)) is .TypeScript | .C }
 
 /// Compares the public symbols of the changed files before and after. Signatures show strings as `"…"` and end after 240 bytes,
-/// and a table has only its name, so a new default text or column is not seen. Fails `StaleOverlay` when the overlay was made
-/// for another commit.
+/// and a table has only its name, so a new default text or column is not seen. An exported TypeScript interface or type and a Go
+/// interface with embedded ones end with a hash when they are longer, so there a change far behind is seen too. Fails
+/// `StaleOverlay` when the overlay was made for another commit.
 pub fn contract_diff(base: bsafe.index.CodeSnapshot, overlay: bsafe.index.WorktreeOverlay) -> ContractDiff fails { bsafe.index.IndexErr } {
     if base.commit_sha != overlay.base_commit_sha { fail .StaleOverlay }
     let changed: Set<str> = Set.new()
@@ -517,7 +554,7 @@ pub fn contract_diff(base: bsafe.index.CodeSnapshot, overlay: bsafe.index.Worktr
             let twin: Option<u64> = .None
             for k in old.get(contract_key(s)) ?? [] {
                 let b = base.symbols[k]
-                if twin is .None && left.contains(k) && b.kind == s.kind && b.signature == s.signature && (b.file_path == s.file_path) == same_file { twin = .Some(k) }
+                if twin is .None && left.contains(k) && is_same(b, s) && (b.file_path == s.file_path) == same_file { twin = .Some(k) }
             }
             match twin {
                 .Some(k) => {
@@ -540,7 +577,15 @@ pub fn contract_diff(base: bsafe.index.CodeSnapshot, overlay: bsafe.index.Worktr
                 let b = base.symbols[k]
                 out.items.push(item(.Changed, s, b.signature, s.signature, if b.file_path == s.file_path { "" } else { b.file_path }))
             },
-            .None => out.items.push(item(.Added, s, "", s.signature, "")),
+            .None => {
+                let new = item(.Added, s, "", s.signature, "")
+                if is_required(s) {
+                    // A new interface asks nothing of the types that are there. Only one that was public before does.
+                    let holder = "${family(bsafe.index.language_of(s.file_path))} ${holder_of(s.qualified_name)}"
+                    for k in old.get(holder) ?? [] { if base.symbols[k].kind == .Trait { new.is_required = true } }
+                }
+                out.items.push(move new)
+            },
         }
     }
     for i in 0..base.symbols.len() { if left.contains(i) { out.items.push(item(.Removed, base.symbols[i], base.symbols[i].signature, "", "")) } }

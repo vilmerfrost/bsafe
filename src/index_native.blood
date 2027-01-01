@@ -218,7 +218,11 @@ priv fn read_go_spec(mut c: Ctx, code: Code, at: u64, i: u64) -> u64 {
     let kind: SymbolKind = if body.is_none() { .Other } else if is_word(code, k, "struct") { .Struct } else { .Trait }
     let end = match body { .Some(b) => std.num.min(code.toks[b].mate, code.toks.len() - 1), .None => statement_end(code, i) }
     let full = qualified(c, word_text(code, i))
-    add_symbol(mut c, word_text(code, i), full.clone(), kind, line, line_at(code, end), signature(code, from, body ?? end + 1), starts_upper(code, i))
+    let head = signature(code, from, body ?? end + 1)
+    // The methods are symbols of their own. `io.Reader` and `~int | ~string` are not, so they stand here.
+    let parts: Vec<(str, u64)> = if kind == .Trait { type_parts(code, k + 2, end, k + 1, .Go) } else { [] }
+    parts.retain { p => !(is_kind(code, p.1, .Word) && is_mark(code, p.1 + 1, '(')) }
+    add_symbol(mut c, word_text(code, i), full.clone(), kind, line, line_at(code, end), if parts.is_empty() { head } else { with_members(head, parts) }, starts_upper(code, i))
     if kind == .Trait { read_go_methods(mut c, code, full, k + 1, end) }
     end + 1
 }
@@ -384,7 +388,13 @@ priv fn read_rust_item(mut c: Ctx, code: Code, i: u64, proves: bool) -> Option<u
     // `pub(crate)` stays inside the crate. What a trait declares has no `pub` of its own and is as public as the trait.
     let shared = !c.scopes.is_empty() && c.scopes[c.scopes.len() - 1].shared
     let is_pub = shared || (is_word(code, from, "pub") && !is_mark(code, from + 1, '('))
-    if !is_word(code, name, "_") { add_symbol(mut c, word_text(code, name), full.clone(), kind, code.toks[from].line, line_at(code, end), signature(code, from, body ?? end), is_pub) }
+    let text = signature(code, from, body ?? end)
+    // In a `pub trait`, a `;` at the end says that each `impl` has to bring this item. One with a body or a value has none.
+    if shared {
+        let required = body.is_none() && is_mark(code, end, ';') && (is_word(code, i, "fn") || !has_value(code, name + 1, end))
+        text = "${cut_text(text, MAX_SIGNATURE - 1)}${if required { ";" } else { "" }}"
+    }
+    if !is_word(code, name, "_") { add_symbol(mut c, word_text(code, name), full.clone(), kind, code.toks[from].line, line_at(code, end), move text, is_pub) }
     // The fields of a type are written like calls: `Line(Point)`.
     if kind == .Struct || kind == .Enum || alias { return .Some(std.num.min(end, code.toks.len() - 1) + 1) }
     match body {
@@ -400,6 +410,18 @@ priv fn read_rust_item(mut c: Ctx, code: Code, i: u64, proves: bool) -> Option<u
             .Some(end + 1)
         },
     }
+}
+
+/// Whether `=` stands in `from..to` outside of `<..>`: in `const N: usize = 3` and not in `type I: Iterator<Item = u8>`.
+priv fn has_value(code: Code, from: u64, to: u64) -> bool {
+    let k = from
+    while k < to {
+        if is_mark(code, k, '=') { return true }
+        let past = if is_mark(code, k, '<') { over_angles(code, k) } else { over(code, k) }
+        if past == k { return false }
+        k = past
+    }
+    false
 }
 
 /// `impl<T> fmt::Display for net::Point<T> where .. {` holds the methods of `Point`.

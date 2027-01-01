@@ -66,6 +66,10 @@ Other Blood tools link `bsafe` 0.5.0. Its public API is in [README.md](README.md
   the scan began. Never set an index to a `mate` without that check.
   A new shape gets a line in the exact list of its language's test, a piece in the `hostile text` test, and its words in the
   `any order of pieces` test. Strings do not go into signatures, and names from strings go through `safe_name`.
+- `contract_diff` reads signatures, so what others rely on has to be in one. `type_parts` writes the members of a type in one way,
+  whatever the layout. `whole_signature` ends a long one with a hash, made after the strings are hidden. `shown_to` keeps a type
+  inside of a type from being read twice. A `;` at the end of an item of a `pub trait` means that it has no default: `is_required`
+  in `src/impact.blood` relies on it.
 - Each of Go, Rust and C has its own list of words that are no calls. A keyword of one is a name in the next, as `select` in C.
 - A Vue file is read block by block. `template_end` and `tag_end` find the end of a block once, and a flag stops the search after
   the first slip, so that broken files stay linear and keep their script.

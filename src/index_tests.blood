@@ -297,7 +297,8 @@ test "extract: broken and hostile text ends, in time" {
         "func (", "func f(", "type A struct{", "type (\n", "import (\n", "var a, ", "a[b](", "use a::{", "use a::{b, ", "a::", "a::<", "impl<", "impl a for ", "fn f<", "mod a { ", "#[cfg(test)]\n", "#[test]\nfn f()", "pub(", "macro_rules! a {",
         "#define A(", "#define A \\\n", "#if a\n{\n#else\n{\n", "#include <", "#\n", "typedef struct ", "typedef int (*", "struct a { ", "int f(", "int f() {\n", "a->", "__attribute__((", "const a = ", "}\n", "\u{FEFF}",
         "<!-- ", "<script></script>", "<script>`", "<script x=\"", "</script>",
-        "<template>", "<template><a>", "<template></template>", "</template>", "<style>", "<docs><a>", "{{", "<template>{{", "<a \">\"", "<a '\">", "<textarea>", "type A interface { B(", "type A interface { B(); ", "type A interface {\nB()\n", "var (\na,\n", "var A int;", "var A []", "pub trait A { fn b(); ", "#[test]\n#[cfg(test)]\n"]
+        "<template>", "<template><a>", "<template></template>", "</template>", "<style>", "<docs><a>", "{{", "<template>{{", "<a \">\"", "<a '\">", "<textarea>", "type A interface { B(", "type A interface { B(); ", "type A interface {\nB()\n", "var (\na,\n", "var A int;", "var A []", "pub trait A { fn b(); ", "#[test]\n#[cfg(test)]\n",
+        "export interface A {\n", "{{export interface A { b: C<", "export interface A extends B<", "export type A = { b: ", "{ export type A = B<", "type A interface { b.C | ", "type A interface {\n~b\n", "pub trait A { const B: <", "pub trait A { type B: C<D = "]
     for piece in pieces {
         let text = std.text.repeat(piece, 24_000 / piece.len())
         for path in ["a.blood", "a.py", "a.ts", "a.vue", "a.sql", "a.sh", "a.md", "a.c", "a.h", "a.go", "a.rs"] {
@@ -755,12 +756,12 @@ test "extract: any order of pieces ends, and every step goes forward" (seed: u64
         "create", "table", "select", "join", "with", "r#", "r\"", "r#\"", "br#\"", "f\"", "f\"{", "f'''", "'a", "'a'", "'''", "/*", "*/", "<<A", "<script>", "</script>", "```", "##",
         "package", "func", "var", "range", "go", "use", "mod", "trait", "enum", "crate", "self", "super", "where", "macro_rules", "!", "#[", "cfg(test)", "::", "->", "-", "&",
         "#include", "#define", "#else", "#if", "typedef", "union", "int", "static", "\\\n", "<!--", "-->", "\u{FEFF}",
-        "<template>", "</template>", "<style", "</style>", "/>", "{{", "}}", "#[test]"]
+        "<template>", "</template>", "<style", "</style>", "/>", "{{", "}}", "#[test]", "~", "|", "?", "export interface A {", "pub trait A {", "type A interface {"]
     let text = ""
     for _ in 0..t.pick(40) { text.push(pieces[t.pick(pieces.len())]); if t.pick(3) > 0 { text.push(" ") } }
     for path in ["a.blood", "a.py", "a.ts", "a.test.ts", "a.vue", "a.sql", "a.sh", "a.md", "a.c", "a.h", "a.go", "a.rs"] {
         let f = facts(path, text)?
-        for s in f.symbols { assert s.start_line >= 1 && s.end_line >= s.start_line && s.end_line <= f.file.line_count + 1 }
+        for s in f.symbols { assert s.start_line >= 1 && s.end_line >= s.start_line && s.end_line <= f.file.line_count + 1 && s.signature.len() <= MAX_SIGNATURE }
     }
     for d in [Dialect.Blood, .Js, .Jsx, .Python, .Go, .Rust, .Sql, .Shell, .C] {
         let code = lex(text, d, 1)

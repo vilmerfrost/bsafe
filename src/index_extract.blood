@@ -71,6 +71,9 @@ priv struct Scope { name: str, holder: bool, body: u64, end: u64, col: u64, row:
 priv struct Ctx {
     path: str, lang: IndexLang, is_test: bool, module: str,
     scopes: Vec<Scope>, symbols: Vec<SymbolEntry>, imports: Vec<ImportEdge>, calls: Vec<CallEdge>,
+    /// Up to this token the members of an exported type are in a signature. A type inside of it, as in broken code, is not read
+    /// again, so that the time stays in proportion to the length.
+    shown_to: u64 = 0,
 }
 
 /// Reads one file. `.None` when `is_indexable` refuses the path, so that no fact of a secret file gets out. A binary file,
@@ -195,6 +198,94 @@ priv fn signature(code: Code, from: u64, to: u64) -> str {
     cut_text(out, MAX_SIGNATURE)
 }
 
+/// Whether a space stands between the tokens `a` and `b` of a type. What the file has there does not count, so that a formatter
+/// changes no signature.
+priv fn is_apart(code: Code, a: u64, b: u64) -> bool {
+    let left = if code.toks[a].kind == .Mark { code.toks[a].ch } else { 0 }
+    let right = if code.toks[b].kind == .Mark { code.toks[b].ch } else { 0 }
+    if left == 0 && (right == 0 || right == '{') { return true }
+    if left == '{' { return right != '}' }
+    if left == '>' && a > 0 && is_arrow(code, a - 1) { return true }
+    if left == '=' && right == '>' { return !is_arrow(code, a) }
+    match left { ',' | ':' | ';' | '|' | '&' | '=' => return true, _ => () }
+    match right { '|' | '&' | '=' | '}' => true, _ => false }
+}
+
+/// The types in the tokens `from..to`, written in one way: without comments, with `;` between the members of an inner `{ }`, and
+/// without a separator at the end of a list or a `|` at its beginning. Each part that stands directly in the bracket `top` gets a
+/// text of its own, with its first token. A string shows as `"…"`.
+priv fn type_parts(code: Code, from: u64, to: u64, top: u64, lang: IndexLang) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let part = std.bytes.Bytes.new()
+    let begin = from
+    let last: Option<u64> = .None
+    let gap = false
+    // How many `<` are open in each bracket around the token. A `,` in `Map<K, V>` separates no members.
+    let angles: Vec<u64> = [0]
+    for k in from..std.num.min(to, code.toks.len()) {
+        let t = code.toks[k]
+        let ch = if t.kind == .Mark { t.ch } else { 0 }
+        if t.mate < k && angles.len() > 1 { angles.truncate(angles.len() - 1) }
+        let depth = angles.len() - 1
+        let listed = angles[depth] == 0 && is_mark(code, t.up, '{')
+        let separates = ch == ';' || ch == ','
+        if (separates && listed) || (!separates && k > from && t.first && listed && ends_member(code, k, lang)) {
+            if t.up == top {
+                if part.len() > 0 { out.push((std.text.from_utf8_lossy(part), begin)) }
+                part.clear()
+                last = .None
+            } else if !is_close(code, k + 1) || !separates { part.push_byte(';'); gap = true }
+            if separates { continue }
+        }
+        if separates && (is_close(code, k + 1) || is_mark(code, k + 1, '>')) { continue }
+        if (ch == '|' || ch == '&') && begins_union(code, last) { continue }
+        match last {
+            .Some(a) => if gap || is_apart(code, a, k) { part.push_byte(' ') },
+            .None => { begin = k },
+        }
+        gap = false
+        if t.kind == .Text { part.push_str("\"…\"") } else { part.push_bytes(code.src[t.at..t.end]) }
+        last = .Some(k)
+        match ch {
+            '<' => { angles[depth] += 1 },
+            '>' => if angles[depth] > 0 && !is_arrow(code, std.num.max(k, 1) - 1) { angles[depth] -= 1 },
+            '(' | '[' | '{' => angles.push(0),
+            _ => (),
+        }
+    }
+    if part.len() > 0 { out.push((std.text.from_utf8_lossy(part), begin)) }
+    out
+}
+
+/// Whether the line at `k` begins a new member. In Go the end of the line before it decides alone.
+priv fn ends_member(code: Code, k: u64, lang: IndexLang) -> bool {
+    if is_close(code, k) { return false }
+    if lang != .Go { return !goes_on(code, k) }
+    code.toks[k - 1].kind != .Mark || is_close(code, k - 1)
+}
+
+/// Whether a `|` behind the token `last` stands before the first choice, where it says nothing.
+priv fn begins_union(code: Code, last: Option<u64>) -> bool {
+    let .Some(a) = last else { return true }
+    if code.toks[a].kind != .Mark { return false }
+    match code.toks[a].ch { ':' | '=' | '(' | '<' | ',' | '[' | '{' => true, '>' => a > 0 && is_arrow(code, a - 1), _ => false }
+}
+
+/// `head { a; b }` with the members in order of their text, because their order in the file changes nothing for others.
+priv fn with_members(head: str, parts: Vec<(str, u64)>) -> str {
+    let texts: Vec<str> = [p.0.clone() for p in parts]
+    if texts.is_empty() { return "$head {}" }
+    texts.sort()
+    whole_signature("$head { ${std.text.join(texts, "; ")} }")
+}
+
+/// A signature that is too long ends with a hash of all of it, so that a change behind the cut still shows.
+priv fn whole_signature(text: str) -> str {
+    if text.len() <= MAX_SIGNATURE { return text.clone() }
+    let sum = std.crypto.sha256(text)
+    "${cut_text(text, MAX_SIGNATURE - 20)}… ${std.enc.hex_str(sum[0..8])}"
+}
+
 // ---- Facts
 
 priv fn holder_name(c: Ctx) -> str { if c.scopes.is_empty() { c.module.clone() } else { c.scopes[c.scopes.len() - 1].name.clone() } }
@@ -230,6 +321,15 @@ priv fn line_at(code: Code, i: u64) -> u64 { code.toks[std.num.min(i, code.toks.
 /// How far a declaration is read ahead for its body or its end. A bracket counts as one step, whatever is in it.
 const MAX_AHEAD: u64 = 2000
 
+/// Whether the line that begins at `k` goes on with the one before it.
+priv fn goes_on(code: Code, k: u64) -> bool {
+    let t = code.toks[k]
+    let before = code.toks[k - 1]
+    // `>` closes a type, unless it ends `=>`.
+    let closed = before.ch == ')' || before.ch == ']' || before.ch == '}' || (before.ch == '>' && !is_arrow(code, k - 2))
+    (t.kind == .Mark && !(t.ch == '@' || t.ch == '[' || t.ch == '{' || t.ch == '#')) || (before.kind == .Mark && !closed)
+}
+
 /// The last token of a declaration without a body: before `;`, or before a line that does not go on with it.
 priv fn statement_end(code: Code, from: u64) -> u64 {
     let k = from
@@ -238,13 +338,7 @@ priv fn statement_end(code: Code, from: u64) -> u64 {
         let t = code.toks[k]
         if t.kind == .Mark && t.ch == ';' { return k }
         if t.kind == .Mark && t.mate < k { return k - 1 }
-        if t.first && k > from {
-            let before = code.toks[k - 1]
-            // `>` closes a type, unless it ends `=>`.
-            let closed = before.ch == ')' || before.ch == ']' || before.ch == '}' || (before.ch == '>' && !is_arrow(code, k - 2))
-            let goes_on = (t.kind == .Mark && !(t.ch == '@' || t.ch == '[' || t.ch == '{' || t.ch == '#')) || (before.kind == .Mark && !closed)
-            if !goes_on { return k - 1 }
-        }
+        if t.first && k > from && !goes_on(code, k) { return k - 1 }
         k = over(code, k)
     }
     k - 1
@@ -801,7 +895,12 @@ priv fn read_js_symbol(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
     let name = i + 1
     if is_any(code, i, ["class", "interface", "enum"]) && !is_any(code, name, ["extends", "implements"]) {
         let b = if is_mark(code, name + 1, '<') { over_types(code, name + 1) } else { name + 1 }
-        while b < n && !is_mark(code, b, '{') { if is_mark(code, b, ';') || is_mark(code, b, '=') || is_close(code, b) { return .None }; b = over(code, b) }
+        while b < n && !is_mark(code, b, '{') {
+            if is_mark(code, b, ';') || is_mark(code, b, '=') || is_close(code, b) { return .None }
+            // The `{` in `extends Base<{ id: string }>` is not the body.
+            let past = if is_mark(code, b, '<') { over_types(code, b) } else { b }
+            b = if past > b { past } else { over(code, b) }
+        }
         if b == n { return .None }
         add_js(mut c, code, if is_word(code, i, "class") { .Class } else if is_word(code, i, "enum") { .Enum } else { .Trait }, from, name, b, exported)
         return .Some(name)
@@ -826,7 +925,13 @@ priv fn add_js(mut c: Ctx, code: Code, kind: SymbolKind, from: u64, name: u64, b
     let end = if braced { code.toks[b].mate } else { b }
     let full = qualified(c, std.text.from_utf8_lossy(text_of(code, name)))
     let shown = if braced { b } else { std.num.min(b + 1, name + 40) }
-    add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, name)), full.clone(), kind, code.toks[from].line, line_at(code, end), signature(code, from, shown), is_pub)
+    // Others rely on the members of an exported interface or type, and no symbol of their own stands for them.
+    let typed = is_pub && (kind == .Trait || kind == .Other) && from >= c.shown_to
+    let text = if !typed { signature(code, from, shown) }
+        else if kind == .Trait { with_members(signature(code, from, b), type_parts(code, b + 1, end, b, c.lang)) }
+        else { whole_signature(std.text.join([p.0.clone() for p in type_parts(code, from, if is_mark(code, b, ';') { b } else { b + 1 }, code.toks.len(), c.lang)], " ")) }
+    if typed { c.shown_to = end + 1 }
+    add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, name)), full.clone(), kind, code.toks[from].line, line_at(code, end), move text, is_pub)
     if kind != .Other { open_scope(mut c, move full, kind == .Class || kind == .Trait || kind == .Enum, b, end) }
 }
 

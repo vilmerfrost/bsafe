@@ -562,7 +562,7 @@ pub struct Affected { symbols: Vec<AffectedSymbol>, is_cut: bool }
 pub struct AffectedSymbol { qualified_name, kind, file_path, start_line, end_line, is_test, depth, cause, edge, by_name_only }
 pub struct AffectedTests { tests: Vec<AffectedSymbol>, files: Vec<str>, importing_files: Vec<str>, is_cut: bool }
 pub enum ContractChange { Added, Removed, Changed, Moved }
-pub struct ContractItem { change, kind, qualified_name, file_path, line, before, after, old_path }
+pub struct ContractItem { change, kind, qualified_name, file_path, line, before, after, old_path, is_required }
 pub struct ContractDiff { items: Vec<ContractItem> }
 pub fn ContractDiff.is_breaking(d: ContractDiff) -> bool
 pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str>
@@ -578,7 +578,12 @@ pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str>
   Of several calls that are equally near, a sure one comes before one with `by_name_only`, and then the first name in the alphabet.
 - **`affected_tests`** keeps two lists apart: tests that reach the change through calls, and test files that only import it.
 - **`contract_diff`** compares public symbols, routes and tables of the changed files, also the methods of a Go interface or a
-  public Rust trait and the types of Go variables. An overlay for another commit fails `StaleOverlay`.
+  public Rust trait and the types of Go variables. The signature of an exported TypeScript interface or type holds its members, and
+  that of a Go interface holds the interfaces and types it embeds. Layout and the order of members change nothing there, except
+  the order inside of an inner `{ }` or of a union. An overlay for another commit fails `StaleOverlay`.
+- **`is_breaking`** is true when something is gone, moved or different, and for an added item with `is_required`: a method of a Go
+  interface, or an item of a public Rust trait without a default, when the interface or trait was public before. `broken_names`
+  then gives the item and its interface or trait. A Rust method with a default body breaks nothing.
 - **`is_cut`** says that `max_depth` or `max_results` left something out. Then the list is no proof that nothing else is reached.
 
 No file is read again. In an index of 1,200 files each question takes less than 1 ms on an Apple silicon Mac, and a test holds it
@@ -591,7 +596,10 @@ to 2 ms.
 - A route whose path is put together from parts in other places is not matched.
 - Signatures hide the text of strings and end after 240 bytes, and a table has only its name. So a new default text, a change far
   behind in a long signature, or a new column is no change of contract. Nor is a new type that only the value of a Go variable
-  tells, as in `var Limit = 10`.
+  tells, as in `var Limit = 10`. A longer exported TypeScript interface or type, or Go interface with embedded ones, ends with a
+  hash of all of it, so there a change far behind is seen. A string in it is still hidden: `'a'` may become `'b'` unseen.
+- A TypeScript interface counts as changed also when it only got an optional member. The fields of classes and the members of
+  enums are not compared, nor is a method of a Go interface that is not exported.
 
 ## `bsafe.prop`
 
