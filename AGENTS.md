@@ -57,6 +57,15 @@ Other Blood tools link `bsafe` 0.4.0. Its public API is in [README.md](README.md
 - After a change to a parser, compare it with another parser over a real code base. The exact lists in the tests came from that.
 - Keep the limits in the `time: 200 files` test: 500 ms to build and write, 100 ms to read, merge and query.
 
+## Property tests
+
+- **`src/prop.blood`:** pure, without services. `assert_prop` alone needs `std.test.Asserts`. All values follow from the seed: no
+  clock, no `std.sys.Random`, no `Map` order. A change to `Rng` or to `PIECES` changes what every seed means, in other tools too.
+- Every step of a shrinker has to be simpler than its value, or the tries run out. `prop: each step of a shrinker` checks that.
+- A law over random input needs a check that the input reaches the rule, as in `law: the random values reach the rules`.
+- Laws use fixed seeds in `src/prop_tests.blood`, so that the same tests run everywhere. To look further, raise the seeds and keep
+  what you find as an exact case in the tests of that module.
+
 ## Before you commit
 
 ```sh

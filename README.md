@@ -12,6 +12,7 @@ only the `.Fs` capability. Dependency grants for 0.2.0 and 0.3.0 still work, and
 | `bsafe.coverage` | Did the operation cover the requested scope and return all its results? |
 | `bsafe.handle` | How does one tool hand a result or a position to the next without a path or a secret in it? |
 | `bsafe.index` | Which files, symbols, imports and calls does this repository have, with the changes of this worktree? |
+| `bsafe.prop` | Does this law hold for random values, and what is the smallest one that breaks it? |
 
 ```blood
 namespace app
@@ -468,6 +469,59 @@ another commit fails with `StaleOverlay`.
 | Measured, 3,082 files with 1,005,304 lines, 19 MB index | 0.9 s, files already in memory | 90 ms, index already in memory, no queries |
 
 Measured with `blood test --release` on an Apple silicon Mac.
+
+## `bsafe.prop`
+
+Property tests for `test` blocks. A law is a closure that says `.Pass` or `.Fail`. It runs for random values, and the first
+value that breaks it is made as small as possible. The same seed gives the same values and the same failure on every machine.
+
+```blood
+test "parse reads what show writes" {
+    bsafe.prop.assert_prop(bsafe.prop.prop_check_str("round trip", 1, 200, 100, { s => bsafe.prop.equal(parse(show(s)), s) }))
+}
+```
+
+That is seed 1, 200 runs and texts of up to 100 bytes. A failure names all it takes to see it again:
+
+```text
+property "no SECRET" failed: SECRET is there
+  seed=1 run=0 shrink_steps=5 shrink_tries=42
+  minimal:  "SECRET"
+  original: "...200 bytes..."
+```
+
+```blood
+pub fn prop_check_str(name: str, seed: u64, runs: u64, max_len: u64, law: |str| -> PropOutcome) -> PropResult<str>
+pub fn prop_check_bytes(name: str, seed: u64, runs: u64, max_len: u64, law: |Vec<u8>| -> PropOutcome) -> PropResult<Vec<u8>>
+pub fn prop_check<T>(name: str, seed: u64, runs: u64, gen: |mut Rng| -> T, shrink: |T, u64| -> Option<T>, law: |T| -> PropOutcome) -> PropResult<T>
+pub fn prop_check_pair<A, B>(name, seed, runs, gen_a, gen_b, shrink_a, shrink_b, law: |A, B| -> PropOutcome) -> PropResult<(A, B)>
+
+pub enum PropOutcome { Pass, Fail { reason: str } }
+pub fn holds(ok: bool, reason: str) -> PropOutcome
+pub fn equal<T>(got: T, want: T) -> PropOutcome
+pub fn assert_prop<T>(r: PropResult<T>) needs { std.test.Asserts }
+pub fn PropResult.is_ok<T>(r: PropResult<T>) -> bool
+pub fn PropResult.message<T>(r: PropResult<T>) -> str
+pub struct PropResult<T> { name: str, seed: u64, runs: u64, failure: Option<Counterexample<T>> }
+pub struct Counterexample<T> { run_index: u64, shrink_steps: u64, shrink_tries: u64, is_minimal: bool, original: T, minimal: T, reason: str }
+
+pub fn Rng.new(seed: u64) -> Rng
+pub fn Rng.for_run(seed: u64, run: u64) -> Rng
+// On a `mut` Rng: next_u64, bool, range_u64(lo, hi), range_i64(lo, hi), bytes(max_len), utf8_string(max_len), cuts(len)
+```
+
+- **Values:** `utf8_string` mixes words with what parsers stumble over: characters of several bytes, combining marks, CRLF, LF and
+  CR, NUL, quotes, escapes, paths and made-up tokens. `cuts` gives places to cut a stream into chunks, also inside a character.
+  Ranges leave out `hi`.
+- **Shrinkers:** `shrink_u64`, `shrink_i64`, `shrink_bytes`, `shrink_str` (never cuts a character), `shrink_none`,
+  `shrink_vec(xs, k, item)` and `shrink_pair(pair, k, first, second)`. Your own gives the `k`th simpler value, the boldest first,
+  and `.None` after the last.
+- **The end:** one failure runs its law at most `MAX_SHRINK_TRIES` times more, which is 500. When that is not enough, `is_minimal`
+  is false and the message says so. There is no limit on time, because that would give other results on a slower machine.
+- **Minimal** means that no single step of the shrinker still fails. A smaller value may exist that takes two steps at once.
+- **Traps:** a law that traps, for example on an index out of bounds, ends the test at once. Blood cannot catch a trap, so there is
+  no smaller value and no seed in the output.
+- No runs prove nothing: `assert_prop` fails for `runs: 0`.
 
 ## Develop
 

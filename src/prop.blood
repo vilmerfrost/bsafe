@@ -1,0 +1,418 @@
+namespace bsafe.prop
+
+// Property tests: make random values from a seed, hold each against a law, and make the first value that breaks it as
+// small as possible. Everything follows from the seed, so a failure comes back exactly. No clock and no services.
+
+/// The most often one failure may run its law while it gets smaller. The bound counts calls and not time, so that the
+/// result is the same on every machine.
+pub const MAX_SHRINK_TRIES: u64 = 500
+
+/// A longer value is cut in a message.
+const MAX_SHOWN: u64 = 1000
+
+// ---- Random values
+
+/// SplitMix64. Equal seeds give equal values on every platform and with every toolchain.
+@derive(Copy)
+pub struct Rng { priv state: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: seed } }
+
+/// The generator of one run. Each run has its own, so a run does not depend on how much the runs before it drew.
+@overflow(wrap)
+pub fn Rng.for_run(seed: u64, run: u64) -> Rng {
+    let r = Rng.new(seed)
+    Rng.new(r.next_u64() + run)
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9E3779B97F4A7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+/// A number in `lo..hi`, without `hi`. `lo` when the range is empty.
+pub fn Rng.range_u64(mut r: Rng, lo: u64, hi: u64) -> u64 {
+    if lo >= hi { return lo }
+    lo + r.next_u64() % (hi - lo)
+}
+
+/// A number in `lo..hi`, without `hi`. `lo` when the range is empty.
+@overflow(wrap)
+pub fn Rng.range_i64(mut r: Rng, lo: i64, hi: i64) -> i64 {
+    if lo >= hi { return lo }
+    lo + (r.next_u64() % (hi.to_u64() - lo.to_u64())).to_i64()
+}
+
+pub fn Rng.bool(mut r: Rng) -> bool { r.next_u64() >> 63 == 1 }
+
+/// A length up to `max`. Nothing, one and the full length come more often than chance would have it.
+priv fn Rng.length(mut r: Rng, max: u64) -> u64 {
+    match r.range_u64(0, 16) { 0 => 0, 1 => std.num.min(1, max), 2 | 3 => max, _ => r.range_u64(0, max + 1) }
+}
+
+/// Up to `max_len` bytes: any byte, and more often those that parsers stumble over.
+pub fn Rng.bytes(mut r: Rng, max_len: u64) -> Vec<u8> {
+    let special: [u8; 12] = [0, '\n', '\r', '\t', ' ', '"', '\'', '\\', '=', ':', 0x80, 0xFF]
+    let n = r.length(max_len)
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(if r.range_u64(0, 4) == 0 { special[r.range_u64(0, special.len())] } else { (r.next_u64() >> 56).to_u8() }) }
+    out
+}
+
+/// Text that parsers stumble over: characters of two to four bytes, combining marks behind a plain letter (NFD), invisible
+/// characters, all line ends, NUL, quotes, escapes, paths and the words around secrets.
+const PIECES: [str; 65] = [
+    "\u{E9}", "e\u{301}", "a\u{30A}", "\u{20AC}", "\u{1F512}", "\u{1F469}\u{200D}\u{1F4BB}", "\u{200B}", "\u{FEFF}", "\u{2028}", "\u{212A}",
+    "\n", "\n", "\n", "\r\n", "\r\n", "\r", "\t", "  ", "\0", "\u{1B}[1m",
+    "\"", "'", "`", "\"\"\"", "'''", "\\", "\\\"", "\\\\", "\\n", "\\u0041",
+    "/", "../", "./", "src/main.ts", ".env", "a/b.pem", "C:\\dir\\x", "~/",
+    "=", ": ", ",", ";", "(", ")", "[", "]", "{", "}", "<", ">", "&", "$${", "//", "/*", "#",
+    "password", "token: ", "SECRET=", "\"api_key\": \"", "Bearer ", "://u:p@h", "-----BEGIN PRIVATE KEY-----\n", "-----END PRIVATE KEY-----", "--password ", "null",
+]
+
+const TOKEN_HEADS: [str; 6] = ["ghp_", "sk-", "AKIA", "xoxb-1-", "eyJ", "npm_"]
+
+priv fn Rng.word(mut r: Rng, len: u64) -> str {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let out: str = ""
+    for _ in 0..len {
+        let at = r.range_u64(0, letters.len())
+        out.push(letters[at..at + 1])
+    }
+    out
+}
+
+/// Up to `max_len` bytes of valid UTF-8: words, the hostile `PIECES`, and made-up tokens with the shape of real ones.
+pub fn Rng.utf8_string(mut r: Rng, max_len: u64) -> str {
+    let want = r.length(max_len)
+    let out: str = ""
+    while out.len() < want {
+        let piece = match r.range_u64(0, 16) {
+            0 => "${TOKEN_HEADS[r.range_u64(0, TOKEN_HEADS.len())]}${r.word(20)}",
+            1 | 2 | 3 => r.word(r.range_u64(1, 9)),
+            4 | 5 => " ",
+            _ => PIECES[r.range_u64(0, PIECES.len())].clone(),
+        }
+        // What does not fit gives way to one letter, so that the loop ends at exactly the length it wants.
+        if out.len() + piece.len() <= want { out.push(piece) } else { out.push(r.word(1)) }
+    }
+    out
+}
+
+/// Where to cut `len` bytes into chunks: up to eight places from 0 to `len`, in order. Two equal places give an empty
+/// chunk. The places do not respect characters, as a read from a pipe does not.
+pub fn Rng.cuts(mut r: Rng, len: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..r.range_u64(0, 9) { out.push(r.range_u64(0, len + 1)) }
+    out.sort()
+    out
+}
+
+// ---- Smaller values
+
+// A shrinker gives the `k`th simpler value, from the boldest step to the smallest, and `.None` after the last. Each value
+// has to be simpler than the one it came from, so that no chain of them comes back to where it began.
+
+/// Nearer to 0 by halves: 0, then half, three quarters and so on up to `n - 1`, each with the number below it. So a law
+/// about odd numbers does not get stuck where every half is even.
+pub fn shrink_u64(n: u64, k: u64) -> Option<u64> {
+    let halvings = (k + 1) / 2
+    if halvings > 63 || n >> halvings == 0 { return if k == 0 && n > 0 { .Some(0) } else { .None } }
+    if k == 0 { return .Some(0) }
+    .Some(n - (n >> halvings) - (k + 1) % 2)
+}
+
+/// The positive number first, then nearer to 0 as `shrink_u64`.
+@overflow(wrap)
+pub fn shrink_i64(n: i64, k: u64) -> Option<i64> {
+    if n >= 0 { return shrink_u64(n.to_u64(), k).map { move m => m.to_i64() } }
+    // The smallest number has no positive twin.
+    let twin = n != std.i64.MIN
+    if twin && k == 0 { return .Some(-n) }
+    shrink_u64((-n).to_u64(), if twin { k - 1 } else { k }).map { move m => -(m.to_i64()) }
+}
+
+/// For a value that cannot get smaller.
+pub fn shrink_none<T>(_: T, _: u64) -> Option<T> { .None }
+
+/// Which part to leave out of `n` items, or what is left of `k` when all such steps are behind it.
+@derive(Copy)
+priv enum Cut { Drop { from: u64, to: u64 }, Past { k: u64 } }
+
+/// All items, then each half, each quarter, and so on down to each item alone.
+priv fn cut(n: u64, k: u64) -> Cut {
+    let left = k
+    let size = n
+    while size > 0 {
+        let parts = (n + size - 1) / size
+        if left < parts { return .Drop { from: left * size, to: std.num.min(n, (left + 1) * size) } }
+        left -= parts
+        size /= 2
+    }
+    .Past { k: left }
+}
+
+const PLAIN: [u8; 3] = ['a', '0', '\n']
+
+/// How many bytes of `PLAIN` are simpler than `b`.
+priv fn rank(b: u8) -> u64 { match b { 'a' => 0, '0' => 1, '\n' => 2, _ => 3 } }
+
+/// Leaves out slices, then single bytes, then puts `a`, `0` or a line end in place of each other byte.
+pub fn shrink_bytes(data: Vec<u8>, k: u64) -> Option<Vec<u8>> {
+    match cut(data.len(), k) {
+        .Drop { from, to } => {
+            let out: Vec<u8> = Vec.with_capacity(data.len())
+            out.push_bytes(data.view_of()[0..from])
+            out.push_bytes(data.view_of()[to..data.len()])
+            .Some(out)
+        },
+        .Past { k: rest } => {
+            let left = rest
+            for i in 0..data.len() {
+                let r = rank(data[i])
+                if left < r { let out = data.clone(); out[i] = PLAIN[left]; return .Some(out) }
+                left -= r
+            }
+            .None
+        },
+    }
+}
+
+/// `s` with `new` in place of `s[from..to]`.
+priv fn spliced(s: str, from: u64, to: u64, new: str) -> str {
+    let out = s[0..from].clone()
+    out.push(new)
+    out.push(s[to..s.len()])
+    out
+}
+
+/// Leaves out lines, then runs of characters, then single characters, then puts `a`, `0` or a line end in place of each
+/// other character. It never cuts a character, so every result is valid UTF-8.
+pub fn shrink_str(s: str, k: u64) -> Option<str> {
+    let lines: Vec<u64> = [0]
+    let chars: Vec<u64> = []
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        if bytes[i] & 0xC0 != 0x80 { chars.push(i) }
+        if bytes[i] == '\n' && i + 1 < bytes.len() { lines.push(i + 1) }
+    }
+    let n = chars.len()
+    chars.push(bytes.len())
+    let left = k
+    if lines.len() > 1 {
+        let count = lines.len()
+        lines.push(bytes.len())
+        match cut(count, left) {
+            .Drop { from, to } => return .Some(spliced(s, lines[from], lines[to], "")),
+            .Past { k: rest } => { left = rest },
+        }
+    }
+    match cut(n, left) {
+        .Drop { from, to } => return .Some(spliced(s, chars[from], chars[to], "")),
+        .Past { k: rest } => { left = rest },
+    }
+    for i in 0..n {
+        let r = rank(bytes[chars[i]])
+        if left < r { return .Some(spliced(s, chars[i], chars[i + 1], ["a", "0", "\n"][left])) }
+        left -= r
+    }
+    .None
+}
+
+/// Leaves out runs of items, then single items, then makes the items smaller with `item`, all of them in turn.
+pub fn shrink_vec<T: std.Clone + std.Storable>(xs: Vec<T>, k: u64, item: |T, u64| -> Option<T>) -> Option<Vec<T>> {
+    let n = xs.len()
+    match cut(n, k) {
+        .Drop { from, to } => .Some([xs[i].clone() for i in 0..n if i < from || i >= to]),
+        .Past { k: rest } => {
+            // An item without a step `rest / n` passes its turn on, so `.None` means that no item has one.
+            for turn in 0..n {
+                let at = (rest + turn) % n
+                if item(xs[at], rest / n) is .Some(small) {
+                    return .Some([if i == at { small.clone() } else { xs[i].clone() } for i in 0..n])
+                }
+            }
+            .None
+        },
+    }
+}
+
+/// Makes the two sides smaller in turn. A side without a step passes its turn on.
+pub fn shrink_pair<A: std.Clone + std.Storable, B: std.Clone + std.Storable>(pair: (A, B), k: u64, first: |A, u64| -> Option<A>, second: |B, u64| -> Option<B>) -> Option<(A, B)> {
+    for turn in 0u64..2 {
+        if (k + turn) % 2 == 0 {
+            if first(pair.0, k / 2) is .Some(a) { return .Some((a.clone(), pair.1.clone())) }
+        } else {
+            if second(pair.1, k / 2) is .Some(b) { return .Some((pair.0.clone(), b.clone())) }
+        }
+    }
+    .None
+}
+
+// ---- Laws and results
+
+/// What a law says about one value.
+@derive(Eq, Show)
+pub enum PropOutcome { Pass, Fail { reason: str } }
+
+pub fn holds(ok: bool, reason: str) -> PropOutcome { if ok { .Pass } else { .Fail { reason: reason.clone() } } }
+
+/// The law `got == want`. The reason shows both.
+pub fn equal<T: std.Eq + std.Show>(got: T, want: T) -> PropOutcome {
+    if got == want { return .Pass }
+    .Fail { reason: "got ${readable(std.text.show(got))}, want ${readable(std.text.show(want))}" }
+}
+
+pub struct Counterexample<T> {
+    run_index: u64,
+    /// How many simpler values took the place of `original`, one after the other, and how often the law ran for that.
+    shrink_steps: u64, shrink_tries: u64,
+    /// Whether every simpler value passes. False when the tries ran out first.
+    is_minimal: bool,
+    original: T, minimal: T,
+    /// Why the law fails for `minimal`.
+    reason: str,
+    priv shown: str,
+}
+
+pub struct PropResult<T> { name: str, seed: u64, runs: u64, failure: Option<Counterexample<T>> }
+
+/// Whether the law held in every run. No runs prove nothing, so they do not count as success.
+pub fn PropResult.is_ok<T>(r: PropResult<T>) -> bool { r.runs > 0 && r.failure is .None }
+
+pub fn PropResult.message<T>(r: PropResult<T>) -> str {
+    match r.failure {
+        .None => if r.runs == 0 { "property \"${r.name}\" had no runs" } else { "property \"${r.name}\" held in ${r.runs} runs, seed=${r.seed}" },
+        .Some(c) => {
+            let note = if c.is_minimal { "" } else { "\n  the tries ran out, so a smaller one may exist" }
+            "property \"${r.name}\" failed: ${c.reason}\n  seed=${r.seed} run=${c.run_index} shrink_steps=${c.shrink_steps} shrink_tries=${c.shrink_tries}\n${c.shown}$note"
+        },
+    }
+}
+
+/// Fails the test with `message` when the law did not hold.
+pub fn assert_prop<T>(r: PropResult<T>) needs { std.test.Asserts } {
+    if !r.is_ok() { std.test.fail_msg(r.message()) }
+}
+
+// ---- Runner
+
+/// Holds up to `runs` values from `gen` against `law`, and makes the first that fails as small as `shrink` can.
+priv fn run<T: std.Clone + std.Storable>(name: str, seed: u64, runs: u64, gen: |mut Rng| -> T, shrink: |T, u64| -> Option<T>, law: |T| -> PropOutcome, show: |T| -> str) -> PropResult<T> {
+    for run_index in 0..runs {
+        let r = Rng.for_run(seed, run_index)
+        let original = gen(mut r)
+        let reason: str = match law(original) { .Pass => continue, .Fail { reason: why } => why.clone() }
+        let minimal = original.clone()
+        let k: u64 = 0
+        let steps: u64 = 0
+        let tries: u64 = 0
+        let is_minimal = false
+        // After a step, `k` stays: what worked once often works again. So the list begins once more when it ends, and is
+        // done where the last step was made: everything behind that place has failed already.
+        let moved = false
+        let last: u64 = 0
+        let stop = std.u64.MAX
+        while true {
+            if !moved && k == stop { is_minimal = true; break }
+            let next = shrink(minimal, k)
+            if next is .None {
+                if !moved { is_minimal = true; break }
+                moved = false
+                stop = last
+                k = 0
+                continue
+            }
+            if tries == MAX_SHRINK_TRIES { break }
+            tries += 1
+            if next is .Some(small) {
+                if law(small) is .Fail { reason: why } {
+                    reason = why.clone()
+                    minimal = small.clone()
+                    steps += 1
+                    moved = true
+                    last = k
+                } else { k += 1 }
+            }
+        }
+        let shown = "  minimal:  ${show(minimal)}\n  original: ${show(original)}"
+        return PropResult { name: name.clone(), seed, runs: run_index + 1, failure: .Some(Counterexample { run_index, shrink_steps: steps, shrink_tries: tries, is_minimal, original, minimal, reason, shown }) }
+    }
+    PropResult { name: name.clone(), seed, runs, failure: .None }
+}
+
+/// Holds `runs` values from `gen` against `law`. The first that fails is made smaller with `shrink`, which may be
+/// `shrink_u64`, `shrink_i64`, `shrink_none`, or a closure that returns the `k`th simpler value.
+pub fn prop_check<T: std.Clone + std.Storable + std.Show>(name: str, seed: u64, runs: u64, gen: |mut Rng| -> T, shrink: |T, u64| -> Option<T>, law: |T| -> PropOutcome) -> PropResult<T> {
+    run(name, seed, runs, gen, shrink, law, { x => readable(std.text.show(x)) })
+}
+
+/// `prop_check` for up to `max_len` random bytes.
+pub fn prop_check_bytes(name: str, seed: u64, runs: u64, max_len: u64, law: |Vec<u8>| -> PropOutcome) -> PropResult<Vec<u8>> {
+    run(name, seed, runs, { mut r => r.bytes(max_len) }, shrink_bytes, law, { x => quoted_bytes(x) })
+}
+
+/// `prop_check` for up to `max_len` bytes of hostile text, always valid UTF-8.
+pub fn prop_check_str(name: str, seed: u64, runs: u64, max_len: u64, law: |str| -> PropOutcome) -> PropResult<str> {
+    run(name, seed, runs, { mut r => r.utf8_string(max_len) }, shrink_str, law, { x => quoted(x) })
+}
+
+/// `prop_check` for two values at once, each with its own generator and shrinker.
+pub fn prop_check_pair<A: std.Clone + std.Storable + std.Show, B: std.Clone + std.Storable + std.Show>(name: str, seed: u64, runs: u64, gen_a: |mut Rng| -> A, gen_b: |mut Rng| -> B, shrink_a: |A, u64| -> Option<A>, shrink_b: |B, u64| -> Option<B>, law: |A, B| -> PropOutcome) -> PropResult<(A, B)> {
+    run(name, seed, runs, { mut r => (gen_a(mut r), gen_b(mut r)) }, { p, k => shrink_pair(p, k, shrink_a, shrink_b) },
+        { p => law(p.0, p.1) }, { p => "(${readable(std.text.show(p.0))}, ${readable(std.text.show(p.1))})" })
+}
+
+// ---- Messages
+
+/// Text as a Blood literal, with everything that is not plain ASCII escaped, to paste into a test.
+priv fn quoted(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        if out.len() > MAX_SHOWN { out.push("\"... (${s.len()} bytes)"); return out }
+        let n: u32 = c
+        if n == '\n' { out.push("\\n") }
+        else if n == '\r' { out.push("\\r") }
+        else if n == '\t' { out.push("\\t") }
+        else if n == '"' { out.push("\\\"") }
+        else if n == '\\' { out.push("\\\\") }
+        else if n == '$' { out.push("$$$$") }
+        else if n >= 32 && n < 127 { out.push_byte(n.to_u8()) }
+        else { out.push("\\u{${hex(n.to_u64())}}") }
+    }
+    out.push("\"")
+    out
+}
+
+/// Bytes as `b"..."`, with `\xNN` for each byte that is not plain ASCII.
+priv fn quoted_bytes(data: Vec<u8>) -> str {
+    let out: str = "b\""
+    for b in data {
+        if out.len() > MAX_SHOWN { out.push("\"... (${data.len()} bytes)"); return out }
+        if b == '\n' { out.push("\\n") }
+        else if b == '\r' { out.push("\\r") }
+        else if b == '"' || b == '\\' { out.push("\\"); out.push_byte(b) }
+        else if b >= 32 && b < 127 { out.push_byte(b) }
+        else { out.push(if b < 16 { "\\x0" } else { "\\x" }); out.push(hex(b.to_u64())) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn hex(n: u64) -> str {
+    let out = if n >= 16 { hex(n / 16) } else { "" }
+    out.push_byte("0123456789ABCDEF".byte(n % 16))
+    out
+}
+
+/// Short plain text as it is, and anything else `quoted`.
+priv fn readable(s: str) -> str {
+    let plain = s.len() > 0 && s.len() <= MAX_SHOWN && s.byte(0) != ' ' && s.byte(s.len() - 1) != ' '
+    let bytes: [u8] = s
+    for b in bytes { if b < 32 || b >= 127 { plain = false } }
+    if plain { s.clone() } else { quoted(s) }
+}
