@@ -1,0 +1,265 @@
+namespace bsafe.fabric
+
+// A made-up repository with a screen, an API, a library and a database, and the questions that a change to it raises.
+
+fn facts(path: str, text: str) -> bsafe.index.FileFacts fails { std.NotFound } {
+    match bsafe.index.extract_file_facts(path, text, text.len(), 0) { .Some(f) => f, .None => fail std.NotFound {} }
+}
+
+fn snapshot(files: [(str, str)]) -> bsafe.index.CodeSnapshot fails { std.NotFound } {
+    let all: Vec<bsafe.index.FileFacts> = []
+    for f in files { all.push(facts(f.0, f.1)?) }
+    bsafe.index.CodeSnapshot.from_facts("c", "t", 0, move all)
+}
+
+fn view_of(files: [(str, str)]) -> bsafe.index.MergedIndexView fails { std.NotFound } {
+    bsafe.index.merge_snapshot_and_overlay(snapshot(files)?, .empty("w", "c")) catch { _ => fail std.NotFound {} }
+}
+
+/// One line for each result: depth, name and what it calls.
+fn shown(a: Affected) -> str {
+    let out: Vec<str> = []
+    for s in a.symbols { out.push("${s.depth} ${if s.qualified_name.is_empty() { s.file_path } else { s.qualified_name }}${if s.cause.is_empty() { "" } else { " < ${s.cause}" }}${if s.by_name_only { " ?" } else { "" }}") }
+    if a.is_cut { out.push("cut") }
+    std.text.join(out, "\n")
+}
+
+fn ask(v: bsafe.index.MergedIndexView, names: [str]) -> str { shown(affected_symbols(v, FabricQuery { symbols: names.to_vec() })) }
+
+fn expect(what: str, got: str, want: [str]) needs { std.test.Asserts } {
+    let all = std.text.join(want.to_vec(), "\n")
+    if got != all { std.test.assert_eq("$what gives\n$got\nand not\n$all\n", got, all) }
+}
+
+const SHOP: [(str, str); 9] = [
+    ("db/schema.sql", "CREATE TABLE app.users (\n  id int\n);\nCREATE TABLE app.orders (id int);\n"),
+    ("api/store.py", "def load_user(id):\n    return db.fetch(\"SELECT * FROM app.users WHERE id = 1\")\n\ndef load_order(id):\n    return db.fetch(\"SELECT * FROM app.orders\")\n"),
+    ("api/users.py", "from api.store import load_user\n\n@router.get(\"/users/{id}\")\ndef read_user(id):\n    return load_user(id)\n\n@router.get(\"/health\")\ndef health():\n    return 1\n"),
+    ("web/src/api.ts", "export async function getUser(id: string) {\n  return fetch(`/users/$${id}`)\n}\nexport function ping() { return fetch('/health') }\n"),
+    ("web/src/Profile.vue", "<script setup lang=\"ts\">\nimport { getUser } from './api'\nfunction show() {\n  getUser('1')\n}\n</script>\n"),
+    ("web/src/api.test.ts", "import { getUser } from './api'\ndescribe('api', () => {\n  it('reads', () => { getUser('1') })\n  it('pings', () => { ping() })\n})\n"),
+    ("tests/test_users.py", "from api.users import read_user\n\ndef helper():\n    return read_user(1)\n\ndef test_read():\n    assert helper()\n\ndef test_other():\n    assert 1\n"),
+    ("tests/test_wiring.py", "import api.users\n"),
+    ("docs/guide.md", "# load_user\n"),
+]
+
+test "fabric: from a table to the screen and the tests" {
+    let v = view_of(SHOP)?
+    expect("users", ask(v, ["app.users"]), [
+        "0 app.users", "1 api.store.load_user < app.users", "2 api.users.read_user < api.store.load_user", "3 GET /users/{id} < api.users.read_user", "3 tests.test_users.helper < api.users.read_user",
+        "4 getUser < GET /users/{id}", "4 tests.test_users.test_read < tests.test_users.helper", "5 Profile.show < getUser", "5 api.reads < getUser",
+    ])
+    let t = affected_tests(v, FabricQuery { symbols: ["app.users"] })
+    assert [s.qualified_name.clone() for s in t.tests] == ["tests.test_users.test_read", "api.reads"]
+    assert t.files == ["tests/test_users.py", "web/src/api.test.ts"] && t.importing_files.is_empty() && !t.is_cut
+    // A change to a file: every symbol in it, and tests that only import it.
+    let t = affected_tests(v, FabricQuery { files: ["api/users.py"] })
+    let names = [s.qualified_name.clone() for s in t.tests]
+    names.sort()
+    assert names == ["api.pings", "api.reads", "tests.test_users.test_read"]
+    assert t.importing_files == ["tests/test_wiring.py"]
+    // A changed test runs itself.
+    let t = affected_tests(v, FabricQuery { files: ["tests/test_users.py"] })
+    assert [s.qualified_name.clone() for s in t.tests] == ["tests.test_users.test_read", "tests.test_users.test_other"] && t.files == ["tests/test_users.py"]
+    // Every spelling of a route, and edges say how they lead on.
+    for name in ["/users/{id}", "GET /users/{id}"] { assert ask(v, [name.clone()]).contains("1 getUser < ") }
+    let all = affected_symbols(v, FabricQuery { symbols: ["app.users"] }).symbols
+    assert all[0].edge is .None && all[1].edge == .Some(.Sql) && all[2].edge == .Some(.Direct) && all[3].edge == .Some(.Route) && all[5].edge == .Some(.Route)
+}
+
+test "fabric: limits are said aloud" {
+    let v = view_of(SHOP)?
+    expect("depth 1", shown(affected_symbols(v, FabricQuery { symbols: ["app.users"], max_depth: 1 })), ["0 app.users", "1 api.store.load_user < app.users", "cut"])
+    expect("two", shown(affected_symbols(v, FabricQuery { symbols: ["app.users"], max_results: 2 })), ["0 app.users", "1 api.store.load_user < app.users", "cut"])
+    expect("none", shown(affected_symbols(v, FabricQuery { symbols: ["app.users"], max_results: 0 })), ["cut"])
+    // Exactly enough is not cut.
+    assert !affected_symbols(v, FabricQuery { symbols: ["app.users"], max_depth: 5, max_results: 9 }).is_cut
+    assert affected_symbols(v, FabricQuery {}) == Affected {} && ask(v, ["", "nobody", "app.nobody", "/nowhere"]) == ""
+    assert affected_symbols(v, FabricQuery { files: ["none.py", "", "../x"] }) == Affected {}
+}
+
+test "fabric: a name leads only where the call can mean it" {
+    let v = view_of([
+        ("a/one.py", "class Store:\n    def save(self):\n        self.check()\n    def check(self): pass\n\ndef save():\n    pass\n\ndef here():\n    save()\n"),
+        ("a/two.py", "class Box:\n    def save(self):\n        self.check()\n    def check(self): pass\n\ndef use(x):\n    x.save()\n    Store.save(x)\n    Box().check()\n"),
+        ("b/other.ts", "export function save() {}\nfunction go() { save() }\nfunction far() { check() }\n"),
+        ("c/x.sql", "CREATE TABLE save (id int);\n"), ("c/y.py", "def q():\n    run(\"SELECT id FROM save WHERE 1\")\n"),
+    ])?
+    expect("function", ask(v, ["a.one.save"]), ["0 a.one.save", "1 a.one.here < a.one.save", "1 a.two.use < a.one.save ?"])
+    expect("Store", ask(v, ["a.one.Store.save"]), ["0 a.one.Store.save", "1 a.two.use < a.one.Store.save ?"])
+    expect("Box.check", ask(v, ["Box.check"]), ["0 a.two.Box.check", "1 a.two.Box.save < a.two.Box.check", "1 a.two.use < a.two.Box.check ?"])
+    // The class stands for its methods.
+    assert ask(v, ["Box"]).starts_with("0 a.two.Box\n0 a.two.Box.save\n0 a.two.Box.check\n")
+    // Another language and a table are other things with the same name.
+    expect("ts", ask(v, ["b.nothing", "go"]), ["0 go"])
+    assert !ask(v, ["a.one.save"]).contains("go") && !ask(v, ["a.one.save"]).contains("c.y")
+    let table = affected_symbols(v, FabricQuery { files: ["c/x.sql"] })
+    expect("table", shown(table), ["0 save", "1 c.y.q < save"])
+}
+
+test "fabric: names that are gone, and calls outside every symbol" {
+    let v = view_of([("a.py", "def f():\n    old_name(1)\nold_name(2)\n"), ("b.test.ts", "import x from './x'\noldName()\n"), ("m.ts", "const table = build()\nfunction build() {}\n")])?
+    expect("gone", ask(v, ["old_name"]), ["1 a.f < old_name ?", "1 a.py < old_name ?"])
+    let got = affected_symbols(v, FabricQuery { symbols: ["old_name"] })
+    assert got.symbols[1].qualified_name.is_empty() && got.symbols[1].file_path == "a.py" && got.symbols[1].start_line == 3
+    let t = affected_tests(v, FabricQuery { symbols: ["oldName"] })
+    assert t.tests.is_empty() && t.files == ["b.test.ts"]
+    expect("constant", ask(v, ["build"]), ["0 build", "1 table < build"])
+}
+
+test "fabric: circles end, and random graphs agree with a plain search" {
+    expect("circle", ask(view_of([("a.py", "def a():\n    b()\ndef b():\n    a()\n    b()\n")])?, ["a.a"]), ["0 a.a", "1 a.b < a.a"])
+    for run in 0u64..40 {
+        let r = bsafe.prop.Rng.for_run(11, run)
+        let n = r.range_u64(1, 14)
+        let calls: Vec<(u64, u64)> = [(r.range_u64(0, n), r.range_u64(0, n)) for _ in 0..r.range_u64(0, 30)]
+        let files: Vec<(str, str)> = []
+        for i in 0..n {
+            let body = "def fun_$i():\n    pass\n"
+            for c in calls { if c.0 == i { body.push("    fun_${c.1}()\n") } }
+            files.push(("m$i.py", body))
+        }
+        let from = r.range_u64(0, n)
+        let far: Vec<u64> = [if i == from { 0 } else { std.u64.MAX } for i in 0..n]
+        for _ in 0..n { for c in calls { if far[c.1] != std.u64.MAX { far[c.0] = std.num.min(far[c.0], far[c.1] + 1) } } }
+        let got = affected_symbols(view_of(files)?, FabricQuery { symbols: ["fun_$from"] })
+        let seen: Map<str, u64> = Map.new()
+        for s in got.symbols { assert !seen.contains_str(s.qualified_name); seen.insert(s.qualified_name.clone(), s.depth) }
+        for i in 0..n { std.test.assert_eq("run $run, fun_$i", seen.get("m$i.fun_$i") ?? std.u64.MAX, far[i]) }
+        for k in 1..std.num.max(got.symbols.len(), 1) { assert got.symbols[k - 1].depth <= got.symbols[k].depth }
+    }
+}
+
+test "fabric: routes meet segment by segment" {
+    for (a, b, want) in [
+        ("/users/{id}", "/users/*", true), ("/users/:id", "/users/7", true), ("/users/<int:id>", "/users/7/", true), ("/users", "/users", true), ("/users/", "/users", true), ("/users/me", "/users/*", true), ("/a//b", "/a/b", true), ("/", "/", true),
+        ("/users/{id}", "/users", false), ("/users/{id}", "/users/1/posts", false), ("/users", "/user", false), ("/users/{id}/x", "/users/1/y", false), ("/", "/a", false),
+    ] { assert is_same_route(a, b) == want && is_same_route(b, a) == want && fits(route_key(a), route_key(b)) == want }
+    // The key may let a pair through that differs, behind the fourth segment, but it never hides one that fits.
+    let same: u64 = 0
+    for run in 0u64..2000 {
+        let r = bsafe.prop.Rng.for_run(13, run)
+        let pair = [std.text.join([["/a", "/b", "/{id}", "/*", "//a", "/"][r.range_u64(0, 6)].clone() for _ in 0..r.range_u64(0, 7)], "") for _ in 0..2u64]
+        let meets = is_same_route(pair[0], pair[1])
+        let (x, y) = (route_key(pair[0]), route_key(pair[1]))
+        if meets { same += 1; assert fits(x, y) } else { assert !fits(x, y) || x.parts > 4 }
+    }
+    assert same > 200
+    for (name, want) in [("/a", "/a"), ("GET /a", "/a"), ("/a?b=/c", "/a"), ("/a#b", "/a"), ("GET", ""), ("", ""), ("a/b", ""), ("get /a", ""), ("Fence.check", "")] { std.test.assert_eq(name, route_path(name), want) }
+}
+
+test "fabric: a fenced path stays out" {
+    let snap = bsafe.index.CodeSnapshot { commit_sha: "c", tree_hash: "t", built_epoch_ms: 0 }
+    for path in [".aws/a.py", "ok.py"] {
+        snap.files.push(bsafe.index.FileEntry { rel_path: path.clone(), size_bytes: 0, mtime_ns: 0, content_hash: "", lang: .Python, is_test: false, line_count: 9 })
+        snap.symbols.push(bsafe.index.SymbolEntry { name: "f", qualified_name: "$path.f", kind: .Fn, file_path: path.clone(), start_line: 1, end_line: 2, signature: "", is_pub: true, is_test: false })
+        for line in [2u64, 5] { snap.calls.push(bsafe.index.CallEdge { file_path: path.clone(), caller_sym: if line == 2 { "$path.f" } else { "" }, callee_name: "g", line, edge_kind: .Direct }) }
+    }
+    let base = bsafe.index.CodeSnapshot { commit_sha: "c", tree_hash: "", built_epoch_ms: 0 }
+    let o = bsafe.index.WorktreeOverlay.empty("w", "c")
+    o.added_files = snap.files.clone()
+    o.symbols = snap.symbols.clone()
+    assert !std.text.show(contract_diff(base, o)?).contains(".aws") && contract_diff(base, o)?.items.len() == 1
+    let v = bsafe.index.merge_snapshot_and_overlay(move snap, .empty("w", "c"))?
+    for q in [FabricQuery { symbols: ["g", "f"] }, FabricQuery { files: [".aws/a.py", "ok.py"] }] {
+        assert !"${affected_symbols(v, q)}".contains(".aws") && affected_symbols(v, q).symbols.len() > 0 && !"${affected_tests(v, q)}".contains(".aws")
+    }
+}
+
+// ---- Contracts
+
+fn listed(d: ContractDiff) -> str {
+    let out: Vec<str> = []
+    for i in d.items { out.push("${"${i.change}".replace("ContractChange.", "")} ${i.qualified_name} ${i.file_path}:${i.line}${if i.old_path.is_empty() { "" } else { " from ${i.old_path}" }}") }
+    std.text.join(out, "\n")
+}
+
+test "contracts: what others see of a change" {
+    let base = snapshot([
+        ("a.ts", "export function keep(x: number) {}\nexport function gone() {}\nexport function wider(x: number) {}\nfunction inner() {}\nexport function hidden() {}\nexport function moved() {}\nexport const NAME = 'a'\n"),
+        ("b.ts", "export function other() {}\n"), ("api.py", "@router.get(\"/users\")\ndef users(): pass\n\ndef stay(a): pass\n"), ("same.ts", "export function untouched() {}\n"), ("s.sql", "CREATE TABLE users (id int);\nCREATE TABLE logs (id int);\n"),
+    ])?
+    let o = bsafe.index.WorktreeOverlay.empty("w", "c")
+    o.upsert_file(facts("a.ts", "// a new first line\nexport function keep(x: number) {}\nexport function wider(x: number, y?: string) {}\nfunction inner(x) {}\nfunction hidden() {}\nexport const NAME = 'b'\nexport function fresh() {}\n")?)
+    o.upsert_file(facts("c.ts", "export function moved() {}\n")?)
+    o.upsert_file(facts("api.py", "@router.get(\"/people\")\ndef users(): pass\n\ndef stay(a): pass\n")?)
+    o.upsert_file(facts("s.sql", "CREATE TABLE users (id int);\n")?)
+    o.delete_file("b.ts")
+    let d = contract_diff(base, o)?
+    expect("diff", listed(d), [
+        "Removed gone a.ts:2", "Changed wider a.ts:3", "Removed hidden a.ts:5", "Added fresh a.ts:7", "Added GET /people api.py:1", "Removed GET /users api.py:1", "Removed other b.ts:1", "Moved moved c.ts:1 from a.ts", "Removed logs s.sql:2",
+    ])
+    assert d.is_breaking() && d.broken_names() == ["gone", "wider", "hidden", "GET /users", "other", "moved", "logs"]
+    assert d.items[1].before == "export function wider(x: number)" && d.items[1].after == "export function wider(x: number, y?: string)"
+    // The names of what broke lead to those who used it.
+    let v = bsafe.index.merge_snapshot_and_overlay(snapshot([("u.ts", "function user() { gone(); wider(1) }\n")])?, .empty("w", "c"))?
+    assert affected_symbols(v, FabricQuery { symbols: d.broken_names() }).symbols.len() == 1
+
+    assert contract_diff(base, .empty("w", "c"))? == ContractDiff {} && !ContractDiff {}.is_breaking()
+    assert (try contract_diff(base, .empty("w", "other"))) == .Err(.StaleOverlay)
+    let more = bsafe.index.WorktreeOverlay.empty("w", "c")
+    more.upsert_file(facts("new.ts", "export function extra() {}\n")?)
+    assert contract_diff(base, more)?.items.len() == 1 && !contract_diff(base, more)?.is_breaking()
+}
+
+test "contracts: two with one name are held against the right one" {
+    let base = snapshot([("a.ts", "export function f(a: string): void;\nexport function f(a: number): void;\nexport function f(a: any) {}\n"), ("p.ts", "export function run(x: A) {}\n"), ("q.ts", "export function run(x: B) {}\n")])?
+    let o = bsafe.index.WorktreeOverlay.empty("w", "c")
+    o.upsert_file(facts("q.ts", "export function run(x: C) {}\n")?)
+    o.upsert_file(facts("p.ts", "export function run(x: A) {}\n\nconst a = 1\n")?)
+    o.upsert_file(facts("a.ts", "export function f(a: number): void;\nexport function f(a: string): void;\nexport function f(a: any) {}\n")?)
+    expect("diff", listed(contract_diff(base, o)?), ["Changed run q.ts:1"])
+    // In Python the module is a part of the name, so a move is a new name.
+    let base = snapshot([("a/x.py", "def f(): pass\n")])?
+    let o = bsafe.index.WorktreeOverlay.empty("w", "c")
+    o.upsert_file(facts("b/x.py", "def f(): pass\n")?)
+    o.delete_file("a/x.py")
+    expect("python", listed(contract_diff(base, o)?), ["Removed a.x.f a/x.py:1", "Added b.x.f b/x.py:1"])
+    // In Go the package is, so a move inside of it changes nothing.
+    let base = snapshot([("p/a.go", "package p\nfunc F() {}\n")])?
+    let o = bsafe.index.WorktreeOverlay.empty("w", "c")
+    o.upsert_file(facts("p/b.go", "package p\nfunc F() {}\n")?)
+    o.delete_file("p/a.go")
+    expect("go", listed(contract_diff(base, o)?), [])
+}
+
+// ---- Time
+
+/// 400 files with twelve functions each, where file `i` calls file `i + 1`, a handler for every route, and 400 tests.
+fn large() -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
+    for i in 0..400u64 {
+        let body = "from app.m${i + 1} import run\n\n"
+        for k in 0..12u64 { body.push("def step_${i}_$k(x):\n    get(x)\n    return step_${i + 1}_$k(x)\n\n") }
+        body.push("@router.get(\"/api/$i/{id}\")\ndef route_$i(id):\n    return step_${i}_0(id)\n")
+        files.push(("app/m$i.py", body))
+        files.push(("web/p$i.ts", "export function open$i() { return fetch(`/api/$i/$${id}`) }\nexport function get$i() { get(1) }\n"))
+        files.push(("tests/test_m$i.py", "def test_$i():\n    step_${i}_0(1)\n"))
+    }
+    files
+}
+
+test "time: a change in a repository of 1200 files is traced in less than 2 ms" {
+    let snap = snapshot(large())?
+    let o = bsafe.index.WorktreeOverlay.empty("w", "c")
+    o.upsert_file(facts("app/m200.py", "def step_200_0(x, y):\n    return 1\n")?)
+    let v = bsafe.index.merge_snapshot_and_overlay(snap.clone(), o.clone())?
+    let best = [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX]
+    for _ in 0..7 {
+        let t0 = std.perf.now_ns()
+        let a = affected_symbols(v, FabricQuery { symbols: ["app.m200.step_200_0"], max_depth: 16 })
+        let t1 = std.perf.now_ns()
+        let b = affected_tests(v, FabricQuery { symbols: ["app.m200.step_200_0"], max_depth: 16 })
+        let t2 = std.perf.now_ns()
+        let c = affected_tests(v, FabricQuery { files: ["app/m200.py"], max_depth: 4 })
+        let t3 = std.perf.now_ns()
+        let d = contract_diff(snap, o)?
+        let t4 = std.perf.now_ns()
+        // The steps, the handlers, the screens and the tests of 16 files.
+        assert a.symbols.len() > 60 && b.tests.len() == 16 && c.tests.len() > 3 && d.items.len() == 14
+        let times = [t1 - t0, t2 - t1, t3 - t2, t4 - t3]
+        for i in 0..4u64 { best[i] = std.num.min(best[i], times[i]) }
+    }
+    dbg("symbols ${best[0] / 1000} us, tests ${best[1] / 1000} us, tests of a file ${best[2] / 1000} us, contracts ${best[3] / 1000} us")
+    for ns in best { assert ns < 2_000_000 }
+}

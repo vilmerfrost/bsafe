@@ -1,0 +1,690 @@
+namespace bsafe.index
+
+// Go, Rust and C, read as `index_extract.blood` reads the other languages: one pass over the tokens, shapes and not names.
+// Paths are written with dots in every language, so `net::http::get` is `net.http.get` and the searches need no second form.
+
+/// Words that stand before `(` and call nothing. Each language has its own: `select(..)` is a call in C and `match(..)` in Go.
+const C_NOT_CALLED: [str; 33] = [
+    "if", "for", "while", "switch", "case", "return", "else", "do", "goto", "sizeof", "typeof", "__typeof__", "alignof", "_Alignof", "defined", "struct", "union",
+    "__attribute__", "asm", "__asm__", "__volatile__", "_Static_assert", "static_assert", "int", "char", "void", "long", "short", "unsigned", "signed", "float", "double", "const",
+]
+const RUST_NOT_CALLED: [str; 33] = [
+    "if", "for", "while", "return", "else", "const", "fn", "pub", "match", "loop", "in", "as", "let", "mut", "ref", "move", "where", "impl", "dyn", "unsafe", "await", "crate", "super", "break", "yield", "struct", "type",
+    "Fn", "FnMut", "FnOnce", "Some", "Ok", "Err",
+]
+const GO_NOT_CALLED: [str; 21] = [
+    "if", "for", "switch", "case", "return", "else", "goto", "const", "func", "go", "defer", "select", "range", "chan", "map", "var", "type", "struct", "interface", "import", "int",
+]
+
+priv fn is_not_called(code: Code, i: u64, lang: IndexLang) -> bool {
+    match lang { .C => is_any(code, i, C_NOT_CALLED), .Rust => is_any(code, i, RUST_NOT_CALLED), _ => is_any(code, i, GO_NOT_CALLED) }
+}
+
+priv fn is_touching(code: Code, i: u64) -> bool { i + 1 < code.toks.len() && code.toks[i].end == code.toks[i + 1].at }
+
+/// `::`
+priv fn is_colons(code: Code, i: u64) -> bool { is_double_mark(code, i, ':') }
+
+/// `->`
+priv fn is_deref(code: Code, i: u64) -> bool { is_mark(code, i, '-') && is_mark(code, i + 1, '>') && is_touching(code, i) }
+
+/// The words of `from..=to` with dots between them.
+priv fn dotted_words(code: Code, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let k = from
+    while k <= to && k < code.toks.len() && out.len() < MAX_NAME {
+        if code.toks[k].kind == .Word { if out.len() > 0 { out.push_byte('.') }; out.push_bytes(text_of(code, k)) }
+        k += 1
+    }
+    cut_text(out, MAX_NAME)
+}
+
+priv fn word_text(code: Code, i: u64) -> str { cut_text(text_of(code, i), MAX_NAME) }
+
+priv fn starts_upper(code: Code, i: u64) -> bool { std.text.is_ascii_upper(code.src[code.toks[i].from]) }
+
+/// The `{` of a body that begins behind `from`, or `.None` when `;` comes first.
+priv fn native_body(code: Code, from: u64) -> Option<u64> {
+    let k = from
+    let limit = std.num.min(from + MAX_AHEAD, code.toks.len())
+    while k < limit {
+        if is_mark(code, k, '{') { return .Some(k) }
+        if is_mark(code, k, ';') || is_close(code, k) { return .None }
+        k = over(code, k)
+    }
+    .None
+}
+
+/// The `;` that ends the statement at `from`, past brackets. The last token before the bracket around it when there is none.
+priv fn native_end(code: Code, from: u64) -> u64 {
+    let k = from
+    let limit = std.num.min(from + MAX_AHEAD, code.toks.len())
+    while k < limit {
+        if is_mark(code, k, ';') { return k }
+        if is_close(code, k) { return std.num.max(k, from + 1) - 1 }
+        k = over(code, k)
+    }
+    std.num.max(limit, from + 1) - 1
+}
+
+/// The first token of `a.b.c`, `a::b::c` and `a->b->c` that ends with the word `i`.
+priv fn native_start(code: Code, i: u64, lang: IndexLang) -> u64 {
+    let k = i
+    loop {
+        if k >= 2 && is_mark(code, k - 1, '.') && is_kind(code, k - 2, .Word) { k -= 2; continue }
+        if lang != .Go && k >= 3 && is_kind(code, k - 3, .Word) && (is_colons(code, k - 2) || (lang == .C && is_deref(code, k - 2))) { k -= 3; continue }
+        return k
+    }
+}
+
+/// What follows the `<..>` at `i`, or `i` when it does not end. `->` closes nothing.
+priv fn over_angles(code: Code, i: u64) -> u64 {
+    let depth: u64 = 0
+    let k = i
+    let limit = std.num.min(i + 300, code.toks.len())
+    while k < limit {
+        if is_deref(code, k) || is_arrow(code, k) { k += 2; continue }
+        if is_mark(code, k, ';') || is_mark(code, k, '{') || is_close(code, k) { return i }
+        if is_mark(code, k, '<') { depth += 1 }
+        if is_mark(code, k, '>') { depth -= 1; if depth == 0 { return k + 1 } }
+        k = over(code, k)
+    }
+    i
+}
+
+/// Whether the word `i` is called: `f(`, `f::<T>(`, `f!(` in Rust and `f[T](` in Go.
+priv fn is_native_call(code: Code, i: u64, lang: IndexLang) -> bool {
+    if is_mark(code, i + 1, '(') { return true }
+    match lang {
+        .Rust => {
+            if is_mark(code, i + 1, '!') && is_touching(code, i) { return is_mark(code, i + 2, '(') || is_mark(code, i + 2, '[') || is_mark(code, i + 2, '{') }
+            if !is_colons(code, i + 1) || !is_mark(code, i + 3, '<') { return false }
+            let past = over_angles(code, i + 3)
+            past > i + 3 && is_mark(code, past, '(')
+        },
+        .Go => is_mark(code, i + 1, '[') && is_touching(code, i) && code.toks[i + 1].mate < code.toks.len() && is_mark(code, code.toks[i + 1].mate + 1, '(') && is_touching(code, code.toks[i + 1].mate),
+        _ => false,
+    }
+}
+
+priv fn read_native_call(mut c: Ctx, code: Code, i: u64) {
+    if !is_native_call(code, i, c.lang) { return }
+    let start = native_start(code, i, c.lang)
+    let member = (i > 0 && is_mark(code, i - 1, '.')) || (c.lang == .C && i > 1 && is_deref(code, i - 2))
+    let path = start < i && !member
+    if start == i && !member && is_not_called(code, i, c.lang) { return }
+    if start > 0 && is_any(code, start - 1, ["fn", "func", "struct", "enum", "union"]) { return }
+    // `Shape::Dot(1)` makes a value.
+    if path && c.lang == .Rust && starts_upper(code, i) { return }
+    add_call(mut c, dotted_words(code, start, i), code.toks[i].line, if member { .Method } else { .Direct })
+}
+
+/// Opens a scope that reaches to the other bracket of `body`.
+priv fn open_body(mut c: Ctx, code: Code, move name: str, holder: bool, body: u64) { open_scope(mut c, move name, holder, body, code.toks[body].mate) }
+
+// ---- Go
+
+priv fn read_go(mut c: Ctx, code: Code) {
+    let n = code.toks.len()
+    let skip: u64 = 0
+    for i in 0..n {
+        close_scopes(mut c, i)
+        if i < skip { continue }
+        let t = code.toks[i]
+        if t.kind == .Text { read_sql_text(mut c, code, i); continue }
+        if t.kind != .Word { continue }
+        if t.up == n && (t.first || is_mark(code, std.num.max(i, 1) - 1, ';')) {
+            if read_go_item(mut c, code, i) is .Some(next) { skip = next; continue }
+        }
+        read_native_call(mut c, code, i)
+    }
+}
+
+/// The token where reading goes on when a declaration begins at `i`.
+priv fn read_go_item(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
+    if is_word(code, i, "package") && is_kind(code, i + 1, .Word) { c.module = word_text(code, i + 1); return .Some(i + 2) }
+    if is_word(code, i, "func") { return read_go_func(mut c, code, i) }
+    if !is_any(code, i, ["import", "type", "const", "var"]) { return .None }
+    let group = is_mark(code, i + 1, '(')
+    if !group { return .Some(read_go_spec(mut c, code, i, i + 1)) }
+    let end = std.num.min(code.toks[i + 1].mate, code.toks.len())
+    let k = i + 2
+    while k < end {
+        let next = over(code, k)
+        if code.toks[k].first || is_mark(code, k - 1, ';') || k == i + 2 { read_go_spec(mut c, code, i, k); () }
+        k = next
+    }
+    // The values of constants and variables may hold calls. Their names stand there without `(`.
+    .Some(if is_any(code, i, ["const", "var"]) { i + 2 } else { end + 1 })
+}
+
+/// One line behind the keyword `at`. Returns where reading goes on.
+priv fn read_go_spec(mut c: Ctx, code: Code, at: u64, i: u64) -> u64 {
+    if is_word(code, at, "import") {
+        let named = !is_kind(code, i, .Text)
+        let path = if named { i + 1 } else { i }
+        if !is_kind(code, path, .Text) { return i + 1 }
+        let target = safe_name(text_of(code, path))
+        let alias = if !named { "" } else if is_mark(code, i, '.') { "." } else { word_text(code, i) }
+        let relative = target.starts_with("./") || target.starts_with("../")
+        add_import(mut c, move target, move alias, code.toks[i].line, relative)
+        return path + 1
+    }
+    if !is_kind(code, i, .Word) { return i }
+    let from = if i == at + 1 { at } else { i }
+    let line = code.toks[from].line
+    if !is_word(code, at, "type") {
+        let end = line_at(code, statement_end(code, i))
+        let k = i
+        loop {
+            let full = qualified(c, word_text(code, k))
+            if !is_word(code, k, "_") { add_symbol(mut c, word_text(code, k), move full, .Const, line, end, signature(code, from, k + 1), starts_upper(code, k)) }
+            if !is_mark(code, k + 1, ',') || !is_kind(code, k + 2, .Word) { return k + 1 }
+            k += 2
+        }
+    }
+    // `type List[T any] struct {`, `type Id = string` and `type Handler func(x int)`.
+    let k = if is_mark(code, i + 1, '[') && !is_mark(code, i + 2, ']') && !is_kind(code, i + 2, .Number) { over(code, i + 1) } else { i + 1 }
+    let body: Option<u64> = if is_any(code, k, ["struct", "interface"]) && is_mark(code, k + 1, '{') { .Some(k + 1) } else { .None }
+    let kind: SymbolKind = if body.is_none() { .Other } else if is_word(code, k, "struct") { .Struct } else { .Trait }
+    let end = match body { .Some(b) => std.num.min(code.toks[b].mate, code.toks.len() - 1), .None => statement_end(code, i) }
+    let full = qualified(c, word_text(code, i))
+    add_symbol(mut c, word_text(code, i), full.clone(), kind, line, line_at(code, end), signature(code, from, body ?? end + 1), starts_upper(code, i))
+    if kind == .Trait {
+        let m = k + 2
+        while m < end {
+            if code.toks[m].first && is_kind(code, m, .Word) && is_mark(code, m + 1, '(') {
+                let last = statement_end(code, m)
+                add_symbol(mut c, word_text(code, m), "$full.${word_text(code, m)}", .Method, code.toks[m].line, line_at(code, last), signature(code, m, last + 1), starts_upper(code, m))
+            }
+            m = over(code, m)
+        }
+    }
+    end + 1
+}
+
+/// `func Name(`, `func (s *Store[T]) Name(` and `func Map[T any](`.
+priv fn read_go_func(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
+    let n = code.toks.len()
+    let holder = ""
+    let name = i + 1
+    if is_mark(code, name, '(') {
+        let close = code.toks[name].mate
+        if close >= n { return .None }
+        for k in name + 1..close { if code.toks[k].up == name && code.toks[k].kind == .Word { holder = word_text(code, k) } }
+        name = close + 1
+    }
+    if !is_kind(code, name, .Word) { return .None }
+    let open = if is_mark(code, name + 1, '[') { over(code, name + 1) } else { name + 1 }
+    if !is_mark(code, open, '(') { return .None }
+    // The body begins on the line of the result. `interface{}` and `struct{}` may stand in the result.
+    let k = over(code, open)
+    let body: Option<u64> = .None
+    let limit = std.num.min(k + 200, n)
+    while k < limit && !code.toks[k].first {
+        if is_mark(code, k, '{') && !is_any(code, k - 1, ["interface", "struct"]) { body = .Some(k); break }
+        if is_mark(code, k, ';') || is_close(code, k) { break }
+        k = over(code, k)
+    }
+    let proves = c.is_test && holder.is_empty() && go_test_name(text_of(code, name))
+    let kind: SymbolKind = if proves { .Test } else if holder.is_empty() { .Fn } else { .Method }
+    let full = qualified(c, if holder.is_empty() { word_text(code, name) } else { "$holder.${word_text(code, name)}" })
+    let end = match body { .Some(b) => code.toks[b].mate, .None => k - 1 }
+    add_symbol(mut c, word_text(code, name), full.clone(), kind, code.toks[i].line, line_at(code, end), signature(code, i, body ?? k), starts_upper(code, name) && !proves)
+    if body is .Some(b) { open_body(mut c, code, move full, false, b) }
+    .Some(body ?? k)
+}
+
+/// `TestSave` and `Test_save`, but not `Testing`, as `go test` has it.
+priv fn go_test_name(s: [u8]) -> bool {
+    for head in ["Test", "Benchmark", "Fuzz", "Example"] {
+        if std.bytes.starts_with(s, head) { return s.len() == head.len() || !std.text.is_ascii_lower(s[head.len()]) }
+    }
+    false
+}
+
+// ---- Rust
+
+/// The module of a file as `crate::` names it: `net.http` for `src/net/http.rs`, `net` for `src/net/mod.rs` and nothing for
+/// `src/lib.rs`.
+priv fn rust_module(path: str) -> str {
+    let parts: Vec<str> = [p.to_owned() for p in std.text.split_views(path, "/")]
+    let last = parts.len() - 1
+    parts[last] = if parts[last].ends_with(".rs") { parts[last][0..parts[last].len() - 3].clone() } else { parts[last].clone() }
+    let from: u64 = 0
+    for i in 0..parts.len() { if parts[i] == "src" { from = i + 1 } }
+    let out: Vec<str> = [parts[i].clone() for i in from..parts.len()]
+    if out.len() > 0 {
+        let end = out[out.len() - 1].clone()
+        if end == "mod" || (out.len() == 1 && (end == "lib" || end == "main")) { out.truncate(out.len() - 1) }
+    }
+    std.text.join(out, ".")
+}
+
+/// What an attribute says about the item below it.
+@derive(Copy, Eq)
+priv enum RustMark { Nothing, Test, TestOnly }
+
+priv fn rust_mark(code: Code, open: u64) -> RustMark {
+    let end = std.num.min(code.toks[open].mate, std.num.min(open + 40, code.toks.len()))
+    if is_word(code, open + 1, "cfg") {
+        for k in open + 2..end { if is_word(code, k, "not") { return .Nothing } }
+        for k in open + 2..end { if is_word(code, k, "test") { return .TestOnly } }
+        return .Nothing
+    }
+    let last = open + 1
+    while is_colons(code, last + 1) && is_kind(code, last + 3, .Word) { last += 3 }
+    if is_any(code, last, ["test", "rstest", "test_case", "bench", "quickcheck", "proptest"]) { .Test } else { .Nothing }
+}
+
+priv fn read_rust(mut c: Ctx, code: Code) {
+    c.module = rust_module(c.path)
+    let n = code.toks.len()
+    let file_is_test = c.is_test
+    let skip: u64 = 0
+    let test_end: u64 = 0
+    let mark = RustMark.Nothing
+    for i in 0..n {
+        close_scopes(mut c, i)
+        if i < skip { continue }
+        if i > test_end { c.is_test = file_is_test }
+        let t = code.toks[i]
+        if t.kind == .Text { read_sql_text(mut c, code, i); continue }
+        if t.kind == .Mark {
+            if t.ch == ';' || t.ch == '{' || t.ch == '}' { mark = .Nothing }
+            if t.ch != '#' { continue }
+            let open = if is_mark(code, i + 1, '!') { i + 2 } else { i + 1 }
+            if !is_mark(code, open, '[') || code.toks[open].mate >= n { continue }
+            let found = if open == i + 1 { rust_mark(code, open) } else { RustMark.Nothing }
+            if found != .Nothing { mark = found }
+            skip = code.toks[open].mate + 1
+            continue
+        }
+        if t.kind != .Word { continue }
+        if mark == .TestOnly && rust_begins(code, rust_from(code, i)) {
+            c.is_test = true
+            test_end = std.num.max(test_end, match native_body(code, i) { .Some(b) => code.toks[b].mate, .None => native_end(code, i) })
+        }
+        match read_rust_item(mut c, code, i, mark == .Test) {
+            .Some(next) => { skip = next; mark = .Nothing },
+            .None => read_native_call(mut c, code, i),
+        }
+    }
+    c.is_test = file_is_test
+}
+
+/// The first token of an item, with `pub(crate)`, `async`, `unsafe` and `extern "C"` before its keyword `i`.
+priv fn rust_from(code: Code, i: u64) -> u64 {
+    let k = i
+    loop {
+        if k > 0 && is_any(code, k - 1, ["pub", "const", "async", "unsafe", "extern", "default", "safe"]) { k -= 1; continue }
+        if k > 1 && is_kind(code, k - 1, .Text) && is_word(code, k - 2, "extern") { k -= 2; continue }
+        if k > 0 && is_mark(code, k - 1, ')') {
+            let open = code.toks[k - 1].mate
+            if open > 0 && open < k && is_word(code, open - 1, "pub") { k = open - 1; continue }
+        }
+        return k
+    }
+}
+
+/// Whether an item may begin at `k`: `impl` in `-> impl Trait` and `const` in `*const T` do not.
+priv fn rust_begins(code: Code, k: u64) -> bool { k == 0 || is_mark(code, k - 1, ';') || is_mark(code, k - 1, '{') || is_mark(code, k - 1, '}') || is_mark(code, k - 1, ']') || is_mark(code, k - 1, ')') }
+
+/// The token where reading goes on when an item begins at `i`.
+priv fn read_rust_item(mut c: Ctx, code: Code, i: u64, proves: bool) -> Option<u64> {
+    if !is_any(code, i, ["fn", "struct", "enum", "union", "trait", "impl", "mod", "use", "const", "static", "type", "macro_rules", "extern"]) { return .None }
+    let from = rust_from(code, i)
+    if !rust_begins(code, from) { return .None }
+    if is_word(code, i, "use") { return read_rust_use(mut c, code, i) }
+    if is_word(code, i, "impl") { return read_rust_impl(mut c, code, i) }
+    if is_word(code, i, "extern") {
+        if !is_word(code, i + 1, "crate") || !is_kind(code, i + 2, .Word) { return .None }
+        let named = is_word(code, i + 3, "as") && is_kind(code, i + 4, .Word)
+        add_import(mut c, word_text(code, i + 2), if named { word_text(code, i + 4) } else { "" }, code.toks[i].line, false)
+        return .Some(i + if named { 5 } else { 3 })
+    }
+    let macro_def = is_word(code, i, "macro_rules") && is_mark(code, i + 1, '!')
+    let name = if macro_def || is_word(code, i + 1, "mut") { i + 2 } else { i + 1 }
+    if !is_kind(code, name, .Word) || is_any(code, name, ["fn", "unsafe", "async", "extern"]) { return .None }
+    let holder = !c.scopes.is_empty() && c.scopes[c.scopes.len() - 1].holder
+    let fixed = is_any(code, i, ["const", "static"])
+    let alias = is_word(code, i, "type")
+    let body: Option<u64> = if fixed || alias { .None } else if macro_def { if is_mark(code, name + 1, '{') || is_mark(code, name + 1, '(') { .Some(name + 1) } else { .None } } else { native_body(code, name + 1) }
+    let end = match body { .Some(b) => code.toks[b].mate, .None => native_end(code, i) }
+    let full = qualified(c, word_text(code, name))
+    if is_word(code, i, "mod") && body.is_none() {
+        add_import(mut c, "crate.$full", "", code.toks[i].line, true)
+        return .Some(end + 1)
+    }
+    let kind: SymbolKind = if is_word(code, i, "fn") { if proves { .Test } else if holder { .Method } else { .Fn } }
+        else if macro_def { .Fn } else if is_any(code, i, ["struct", "union"]) { .Struct } else if is_word(code, i, "enum") { .Enum }
+        else if is_word(code, i, "trait") { .Trait } else if fixed { .Const } else { .Other }
+    // `pub(crate)` stays inside the crate.
+    let is_pub = is_word(code, from, "pub") && !is_mark(code, from + 1, '(')
+    if !is_word(code, name, "_") { add_symbol(mut c, word_text(code, name), full.clone(), kind, code.toks[from].line, line_at(code, end), signature(code, from, body ?? end), is_pub) }
+    // The fields of a type are written like calls: `Line(Point)`.
+    if kind == .Struct || kind == .Enum || alias { return .Some(std.num.min(end, code.toks.len() - 1) + 1) }
+    match body {
+        .Some(b) => {
+            open_body(mut c, code, move full, kind == .Trait, b)
+            if is_word(code, i, "mod") { let last = c.scopes.len() - 1; c.scopes[last].module = true }
+            .Some(b + 1)
+        },
+        .None => {
+            if fixed { open_scope(mut c, move full, false, name, end); return .Some(name + 1) }
+            .Some(end + 1)
+        },
+    }
+}
+
+/// `impl<T> fmt::Display for net::Point<T> where .. {` holds the methods of `Point`.
+priv fn read_rust_impl(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
+    let .Some(body) = native_body(code, i + 1) else { return .None }
+    let at = if is_mark(code, i + 1, '<') { over_angles(code, i + 1) } else { i + 1 }
+    let k = at
+    while k < body && !is_word(code, k, "where") {
+        // `for<'a>` belongs to a type.
+        if is_word(code, k, "for") && !is_mark(code, k + 1, '<') { at = k + 1 }
+        k = over(code, k)
+    }
+    while at < body && (!is_kind(code, at, .Word) || is_any(code, at, ["mut", "dyn", "const"]) || is_mark(code, at - 1, '\'')) { at += 1 }
+    while is_colons(code, at + 1) && is_kind(code, at + 3, .Word) { at += 3 }
+    if at >= body { return .None }
+    let full = qualified(c, word_text(code, at))
+    open_body(mut c, code, move full, true, body)
+    .Some(body + 1)
+}
+
+/// `crate::a`, `self::a` and `super::a` as a path from the root of the crate. Other paths begin with the name of a crate.
+priv fn rust_path(c: Ctx, path: str) -> str {
+    let parts = path.split(".")
+    if parts[0] == "crate" { return path.clone() }
+    if parts[0] != "self" && parts[0] != "super" { return path.clone() }
+    let here: str = rust_module(c.path)
+    for s in c.scopes { if s.module { here = s.name.clone() } }
+    let base: Vec<str> = ["crate"]
+    if !here.is_empty() { for p in here.split(".") { base.push(p.clone()) } }
+    for p in parts {
+        if p == "self" { continue }
+        if p == "super" { if base.len() > 1 { base.truncate(base.len() - 1) }; continue }
+        base.push(p.clone())
+    }
+    std.text.join(base, ".")
+}
+
+priv fn add_rust_import(mut c: Ctx, path: str, move alias: str, line: u64) {
+    if path.is_empty() { return }
+    let bare = if path.ends_with(".self") { path[0..path.len() - 5].clone() } else { path.clone() }
+    let full = rust_path(c, bare)
+    let relative = full == "crate" || full.starts_with("crate.")
+    add_import(mut c, move full, move alias, line, relative)
+}
+
+/// One edge for each name in `use a::{b, c::{self, d as e}, f::*};`.
+priv fn read_rust_use(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
+    let end = native_end(code, i)
+    if !is_mark(code, end, ';') { return .None }
+    let outer: Vec<str> = []
+    let path = ""
+    let alias = ""
+    // The line of the name, which in a long list is not the line of `use`.
+    let line = code.toks[i].line
+    let k = i + 1
+    while k <= end {
+        let t = code.toks[k]
+        if t.kind == .Word {
+            if is_word(code, k, "as") && is_kind(code, k + 1, .Word) { alias = word_text(code, k + 1); k += 2; continue }
+            line = t.line
+            if path.len() < MAX_NAME { path = if path.is_empty() { word_text(code, k) } else { "$path.${word_text(code, k)}" } }
+        } else if t.kind == .Mark {
+            match t.ch {
+                '{' => { if outer.len() >= 32 { return .Some(end + 1) }; outer.push(path.clone()) },
+                '*' => { alias = "*"; line = t.line },
+                ',' | '}' | ';' => {
+                    let around: str = if outer.is_empty() { "" } else { outer[outer.len() - 1].clone() }
+                    // Behind an inner `}` nothing new stands.
+                    if path != around || alias == "*" { add_rust_import(mut c, path, move alias, line) }
+                    alias = ""
+                    if t.ch == '}' && outer.len() > 0 { outer.truncate(outer.len() - 1); around = if outer.is_empty() { "" } else { outer[outer.len() - 1].clone() } }
+                    path = around
+                },
+                _ => (),
+            }
+        }
+        k += 1
+    }
+    .Some(end + 1)
+}
+
+// ---- C
+
+/// What `#if` and `#else` can do to brackets: both branches open one and only one is closed. `next` is the first `}` at column
+/// 0 from each token on, and `splits` counts the `#else` lines before each token.
+priv struct CMap { next: Vec<u64>, splits: Vec<u64> }
+
+priv fn c_map(code: Code) -> CMap {
+    let n = code.toks.len()
+    let next = Vec.filled<u64>(n + 1, n)
+    let splits = Vec.filled<u64>(n + 1, 0)
+    for i in 0..n { splits[i + 1] = splits[i] + if is_mark(code, i, '#') && code.toks[i].first && is_any(code, i + 1, ["else", "elif", "elifdef", "elifndef"]) { 1 } else { 0 } }
+    let i = n
+    while i > 0 {
+        i -= 1
+        next[i] = if is_mark(code, i, '}') && code.toks[i].first && code.toks[i].col == 0 { i } else { next[i + 1] }
+    }
+    CMap { next, splits }
+}
+
+/// The `}` that ends the body at `b`.
+priv fn c_close(code: Code, map: CMap, b: u64) -> u64 {
+    let n = code.toks.len()
+    let mate = code.toks[b].mate
+    let edge = map.next[b]
+    if edge < n && (mate >= n || (edge < mate && map.splits[edge] > map.splits[b])) { return edge }
+    std.num.min(mate, n - 1)
+}
+
+/// The last token of the directive that begins at `i`. A `\` at the end of a line goes on with it.
+priv fn c_line_end(code: Code, i: u64) -> u64 {
+    let k = i + 1
+    while k < code.toks.len() && !code.toks[k].first { k += 1 }
+    k - 1
+}
+
+priv fn read_c(mut c: Ctx, code: Code) {
+    let n = code.toks.len()
+    let map = c_map(code)
+    let header = std.text.ascii_lower_str(c.path).ends_with(".h")
+    let skip: u64 = 0
+    // Where the declaration around `i` begins.
+    let begin: u64 = 0
+    for i in 0..n {
+        close_scopes(mut c, i)
+        if i < skip { continue }
+        let t = code.toks[i]
+        let inside = !c.scopes.is_empty()
+        if t.kind == .Mark {
+            if t.ch == '#' && t.first {
+                let end = c_line_end(code, i)
+                skip = read_c_directive(mut c, code, i, end)
+                if !inside { begin = end + 1 }
+                continue
+            }
+            if inside { continue }
+            if t.ch == '=' { read_c_const(mut c, code, begin, i) }
+            if t.ch == ';' || t.ch == '{' || t.ch == '}' { begin = i + 1 }
+            continue
+        }
+        if t.kind == .Text { read_sql_text(mut c, code, i); continue }
+        if t.kind != .Word { continue }
+        if inside { read_native_call(mut c, code, i); continue }
+        if begin > i { begin = i }
+        if is_any(code, i, ["struct", "union", "enum", "class", "typedef"]) {
+            if read_c_type(mut c, code, map, begin, i) is .Some(next) { skip = next; begin = next }
+            continue
+        }
+        if !is_mark(code, i + 1, '(') || is_not_called(code, i, .C) { continue }
+        if read_c_function(mut c, code, map, begin, i, header) is .Some(next) {
+            skip = next
+            begin = if c.scopes.is_empty() { next } else { c.scopes[0].end + 1 }
+        } else { read_native_call(mut c, code, i) }
+    }
+}
+
+/// `#include`, and the names that `#define` makes. Returns where reading goes on: behind the name, so that the calls in a
+/// macro belong to it.
+priv fn read_c_directive(mut c: Ctx, code: Code, i: u64, end: u64) -> u64 {
+    if i + 2 > end { return end + 1 }
+    let line = code.toks[i].line
+    if is_any(code, i + 1, ["include", "include_next", "import"]) {
+        if is_kind(code, i + 2, .Text) { add_c_include(mut c, safe_name(text_of(code, i + 2)), line); return end + 1 }
+        if is_mark(code, i + 2, '<') {
+            let k = i + 3
+            while k <= end && !is_mark(code, k, '>') { k += 1 }
+            if k <= end { add_import(mut c, safe_name(code.src[code.toks[i + 2].end..code.toks[k].at]), "", line, false) }
+        }
+        return end + 1
+    }
+    if !is_word(code, i + 1, "define") || !is_kind(code, i + 2, .Word) { return end + 1 }
+    let name = i + 2
+    let takes = is_mark(code, name + 1, '(') && is_touching(code, name)
+    let past = if takes { over(code, name + 1) } else { name + 1 }
+    // A name without a value only guards the file or turns something on.
+    if past > end { return end + 1 }
+    let full = word_text(code, name)
+    add_symbol(mut c, full.clone(), full.clone(), if takes { .Fn } else { .Const }, line, line_at(code, end), signature(code, i, past), true)
+    open_scope(mut c, move full, false, name, end)
+    past
+}
+
+/// `"./x.h"` and `"../x.h"` are paths from the folder of the file. Any other name may stand in one of the folders that the
+/// build names, so it stays as written, and `find_importers` holds it against the end of a path.
+priv fn add_c_include(mut c: Ctx, move name: str, line: u64) {
+    if !name.starts_with("./") && !name.starts_with("../") { add_import(mut c, move name, "", line, true); return }
+    let parts: Vec<str> = [p.to_owned() for p in std.text.split_views(c.path, "/")]
+    parts.truncate(parts.len() - 1)
+    for p in std.text.split_views(name, "/") {
+        if p == "." || p.is_empty() { continue }
+        if p != ".." { parts.push(p.to_owned()); continue }
+        if parts.is_empty() { add_import(mut c, move name, "", line, true); return }
+        parts.truncate(parts.len() - 1)
+    }
+    add_import(mut c, std.text.join(parts, "/"), "", line, true)
+}
+
+priv fn has_word(code: Code, from: u64, to: u64, w: str) -> bool {
+    for k in from..std.num.min(to, from + 24) { if is_word(code, k, w) { return true } }
+    false
+}
+
+/// `static const int LIMITS[] = {`: `at` is the `=`.
+priv fn read_c_const(mut c: Ctx, code: Code, begin: u64, at: u64) {
+    if begin >= at || !has_word(code, begin, at, "const") { return }
+    let k = at - 1
+    while k > begin && is_mark(code, k, ']') && code.toks[k].mate > begin && code.toks[k].mate < k { k = code.toks[k].mate - 1 }
+    if !is_kind(code, k, .Word) { return }
+    let name = word_text(code, k)
+    add_symbol(mut c, name.clone(), move name, .Const, code.toks[begin].line, line_at(code, native_end(code, at)), signature(code, begin, at), !has_word(code, begin, at, "static"))
+}
+
+/// Past `__attribute__((packed))` and `alignas(8)`.
+priv fn over_attributes(code: Code, i: u64) -> u64 {
+    let k = i
+    while is_any(code, k, ["__attribute__", "__declspec", "alignas", "_Alignas"]) && is_mark(code, k + 1, '(') { k = over(code, k + 1) }
+    k
+}
+
+/// A `struct`, `union` or `enum` with a body, and every `typedef`. `.None` when the word only names a type.
+priv fn read_c_type(mut c: Ctx, code: Code, map: CMap, begin: u64, i: u64) -> Option<u64> {
+    let n = code.toks.len()
+    let named = has_word(code, begin, i + 1, "typedef")
+    let line = code.toks[begin].line
+    if is_word(code, i, "typedef") {
+        // One with a body is read at its `struct`.
+        let k = i + 1
+        while is_any(code, k, ["const", "volatile"]) { k += 1 }
+        if is_any(code, k, ["struct", "union", "enum"]) && c_type_body(code, k).is_some() { return .None }
+        let end = native_end(code, i)
+        let name = c_typedef_name(code, i + 1, end)
+        if name is .Some(at) { add_symbol(mut c, word_text(code, at), word_text(code, at), .Other, line, line_at(code, end), signature(code, i, end), true) }
+        return .Some(end + 1)
+    }
+    let .Some(body) = c_type_body(code, i) else { return .None }
+    let close = c_close(code, map, body)
+    let kind: SymbolKind = if is_word(code, i, "enum") { .Enum } else if is_word(code, i, "class") { .Class } else { .Struct }
+    let tag = over_attributes(code, if is_any(code, i + 1, ["class", "struct"]) { i + 2 } else { i + 1 })
+    let end = if named { native_end(code, close + 1) } else { close }
+    let tagged = is_kind(code, tag, .Word) && tag < body
+    if tagged { add_symbol(mut c, word_text(code, tag), word_text(code, tag), kind, line, line_at(code, close), signature(code, begin, body), true) }
+    if named && c_typedef_name(code, close + 1, end) is .Some(at) {
+        if !tagged || word_text(code, at) != word_text(code, tag) {
+            add_symbol(mut c, word_text(code, at), word_text(code, at), if tagged { .Other } else { kind }, line, line_at(code, end), signature(code, begin, body), true)
+        }
+    }
+    .Some(std.num.min(end, n - 1) + 1)
+}
+
+/// The `{` behind `struct name`, also with attributes and with `: public Base` from a C++ header.
+priv fn c_type_body(code: Code, i: u64) -> Option<u64> {
+    let k = i + 1
+    let limit = std.num.min(i + 24, code.toks.len())
+    while k < limit {
+        if is_mark(code, k, '{') { return .Some(k) }
+        k = over_attributes(code, k)
+        if is_mark(code, k, '{') { return .Some(k) }
+        if k >= limit || !(is_kind(code, k, .Word) || is_mark(code, k, ':') || (is_mark(code, k, ',') && k > i + 2)) { return .None }
+        k += 1
+    }
+    .None
+}
+
+/// The name that a `typedef` makes: `(*name)` of a function, or the last word before `;`, `[` or `(`.
+priv fn c_typedef_name(code: Code, from: u64, end: u64) -> Option<u64> {
+    let last: Option<u64> = .None
+    let k = from
+    while k < end {
+        k = over_attributes(code, k)
+        if is_mark(code, k, '(') {
+            if is_mark(code, k + 1, '*') || is_mark(code, k + 1, '^') {
+                let close = std.num.min(code.toks[k].mate, k + 8)
+                for at in k + 2..std.num.max(close, k + 2) { if is_kind(code, at, .Word) && !is_any(code, at, ["const", "volatile"]) { return .Some(at) } }
+            }
+            return last
+        }
+        if is_mark(code, k, '[') { return last }
+        if is_kind(code, k, .Word) && k < end { last = .Some(k) }
+        k = over(code, k)
+    }
+    last
+}
+
+/// A function with a body, and in a header also one without. `i` is its name. A line such as `MODULE_LICENSE("GPL");` has no
+/// type before the name and calls a macro.
+priv fn read_c_function(mut c: Ctx, code: Code, map: CMap, begin: u64, i: u64, header: bool) -> Option<u64> {
+    let n = code.toks.len()
+    let close = code.toks[i + 1].mate
+    if close >= n { return .None }
+    let after = close + 1
+    let start = native_start(code, i, .C)
+    // `void (*pick(int n))(void) {` gives back a pointer to a function: its body stands behind the second list.
+    if start >= 2 && is_mark(code, start - 1, '*') && is_mark(code, start - 2, '(') && is_mark(code, after, ')') && is_mark(code, after + 1, '(') { after = over(code, after + 1) }
+    let past = after
+    // Attributes, also those behind a macro: `__printf(1, 2)`.
+    for _ in 0..8u64 {
+        if !is_kind(code, after, .Word) { break }
+        if code.toks[after].first && !is_any(code, after, ["__attribute__", "const", "noexcept", "override"]) { break }
+        after = if is_mark(code, after + 1, '(') { over(code, after + 1) } else { after + 1 }
+    }
+    let typed = begin < start && (is_kind(code, start - 1, .Word) || is_mark(code, start - 1, '*') || is_mark(code, start - 1, '&')) && !is_word(code, start - 1, "return")
+    let has_body = is_mark(code, after, '{')
+    if !has_body && !(typed && is_mark(code, after, ';')) { return .None }
+    let end = if has_body { c_close(code, map, after) } else { after }
+    let full = dotted_words(code, start, i)
+    let is_pub = !has_word(code, begin, i, "static")
+    if has_body || header {
+        add_symbol(mut c, word_text(code, i), full.clone(), if start < i { .Method } else { .Fn }, code.toks[begin].line, line_at(code, end), signature(code, begin, past), is_pub)
+    }
+    if !has_body { return .Some(after) }
+    open_scope(mut c, move full, false, after, end)
+    .Some(after)
+}

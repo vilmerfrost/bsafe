@@ -4,10 +4,12 @@ namespace bsafe.index
 // differ from it. Every list is stored in the order in which it is searched, so a reader sorts nothing. Files are
 // replaced by rename and never locked: a reader has the old index or the new one, whole.
 
-/// The format that this version writes and reads.
-pub const INDEX_SCHEMA: u32 = 1
+/// The format that this version writes and reads. Schema 2 (BIDX2) knows C, Go and Rust. The records look as in schema 1, but
+/// an index of schema 1 holds no facts of those files, so it is refused and has to be built again.
+pub const INDEX_SCHEMA: u32 = 2
 /// Larger index files are refused before they are read.
 pub const MAX_INDEX_BYTES: u64 = 1_073_741_824
+/// The frame around the schema number. It stays as it is, so that an older reader can name the version it does not know.
 const MAGIC: str = "BIDX1\n"
 /// Magic, schema, part and the lengths of the two sections.
 const HEADER: u64 = 27
@@ -15,7 +17,7 @@ const SNAPSHOT_PART: u8 = 'S'
 const OVERLAY_PART: u8 = 'O'
 
 @derive(Copy, Eq, Show)
-pub enum IndexLang { Blood, Python, TypeScript, JavaScript, Vue, Sql, Shell, Markdown, Other }
+pub enum IndexLang { Blood, Python, TypeScript, JavaScript, Vue, Sql, Shell, Markdown, Other, C, Go, Rust }
 
 @derive(Copy, Eq, Show)
 pub enum SymbolKind { Fn, Method, Class, Struct, Enum, Trait, Const, Test, Route, Table, Heading, Other }
@@ -23,7 +25,7 @@ pub enum SymbolKind { Fn, Method, Class, Struct, Enum, Trait, Const, Test, Route
 @derive(Copy, Eq, Show)
 pub enum EdgeKind { Direct, Method, StringDispatch, Route, Sql, Queue }
 
-const LANGS: [IndexLang; 9] = [.Blood, .Python, .TypeScript, .JavaScript, .Vue, .Sql, .Shell, .Markdown, .Other]
+const LANGS: [IndexLang; 12] = [.Blood, .Python, .TypeScript, .JavaScript, .Vue, .Sql, .Shell, .Markdown, .Other, .C, .Go, .Rust]
 const SYMBOL_KINDS: [SymbolKind; 12] = [.Fn, .Method, .Class, .Struct, .Enum, .Trait, .Const, .Test, .Route, .Table, .Heading, .Other]
 const EDGE_KINDS: [EdgeKind; 6] = [.Direct, .Method, .StringDispatch, .Route, .Sql, .Queue]
 
@@ -90,7 +92,7 @@ pub fn IndexErr.message(e: IndexErr) -> str {
 // ---- Order
 
 /// The part of a callee that calls are sorted by: `check` in `fence.check`. Paths and prose keep their dots.
-priv fn last_name(name: str) -> [u8] from { name } {
+fn last_name(name: str) -> [u8] from { name } {
     let s: [u8] = name
     for b in s { if b == '/' || b == ' ' { return s } }
     match std.bytes.rfind_byte(s, '.') { .Some(dot) => s[dot + 1..], .None => s }
@@ -307,7 +309,7 @@ priv fn take_count(mut d: Dec) -> u64 fails { IndexErr } {
 }
 
 priv fn lang_code(x: IndexLang) -> u64 {
-    match x { .Blood => 0, .Python => 1, .TypeScript => 2, .JavaScript => 3, .Vue => 4, .Sql => 5, .Shell => 6, .Markdown => 7, .Other => 8 }
+    match x { .Blood => 0, .Python => 1, .TypeScript => 2, .JavaScript => 3, .Vue => 4, .Sql => 5, .Shell => 6, .Markdown => 7, .Other => 8, .C => 9, .Go => 10, .Rust => 11 }
 }
 
 priv fn symbol_code(x: SymbolKind) -> u64 {
@@ -610,6 +612,9 @@ pub struct MergedIndexView {
     priv files: Vec<FileEntry>, priv symbols: Vec<SymbolEntry>, priv imports: Vec<ImportEdge>, priv calls: Vec<CallEdge>,
     /// The symbols of file `i` are `symbols[by_file[from[i]..from[i + 1]]]`, by line.
     priv by_file: Vec<u64>, priv from: Vec<u64>,
+    /// The same symbols, each behind the one around it, and for each the place of the nearest one that reaches as far as its
+    /// beginning. A symbol without one names itself.
+    priv nested: Vec<u64>, priv around: Vec<u64>,
     priv changed_files: u64, priv deleted_files: u64,
 }
 
@@ -642,8 +647,9 @@ pub fn merge_snapshot_and_overlay(move snap: CodeSnapshot, move overlay: Worktre
     let files = merged(move files, merged(move added_files, move modified_files, order_files), order_files)
     let symbols = merged(move symbols, move new_symbols, order_symbols)
     let (by_file, from) = group_by_file(files, symbols)
+    let (nested, around) = nest(symbols, by_file, from)
     MergedIndexView {
-        commit_sha, tree_hash, worktree_hash, files, symbols, by_file, from, changed_files, deleted_files,
+        commit_sha, tree_hash, worktree_hash, files, symbols, by_file, from, nested, around, changed_files, deleted_files,
         imports: merged(move imports, move new_imports, order_imports), calls: merged(move calls, move new_calls, order_calls),
     }
 }
@@ -651,6 +657,47 @@ pub fn merge_snapshot_and_overlay(move snap: CodeSnapshot, move overlay: Worktre
 /// An overlay without changes.
 pub fn WorktreeOverlay.empty(worktree_hash: str, base_commit_sha: str) -> WorktreeOverlay {
     WorktreeOverlay { worktree_hash: worktree_hash.clone(), base_commit_sha: base_commit_sha.clone(), built_epoch_ms: 0 }
+}
+
+/// Puts the facts of one file as it is now into the overlay, in place of what the overlay held of it. An added file stays
+/// added. Any other counts as modified: the overlay cannot see whether the commit has it, and a merge treats both alike.
+/// The lists stay in order, so nothing is sorted again.
+pub fn WorktreeOverlay.upsert_file(mut o: WorktreeOverlay, move facts: FileFacts) {
+    let path = facts.file.rel_path.clone()
+    let was_added = forget(mut o, path)
+    let CodeSnapshot { files, symbols, imports, calls, .. } = CodeSnapshot.from_facts("", "", 0, [move facts])
+    if was_added { o.added_files = merged(std.mem.take(mut o.added_files), move files, order_files) }
+    else { o.modified_files = merged(std.mem.take(mut o.modified_files), move files, order_files) }
+    o.symbols = merged(std.mem.take(mut o.symbols), move symbols, order_symbols)
+    o.imports = merged(std.mem.take(mut o.imports), move imports, order_imports)
+    o.calls = merged(std.mem.take(mut o.calls), move calls, order_calls)
+}
+
+/// Takes a file out. One that the overlay had as added is in no commit, so nothing is left of it. Any other path is written
+/// down as deleted, once, and hides the facts of the commit.
+pub fn WorktreeOverlay.delete_file(mut o: WorktreeOverlay, rel_path: str) {
+    if forget(mut o, rel_path) { return }
+    let at = first_not(o.deleted_paths.len()) { i => std.text.cmp(o.deleted_paths[i], rel_path) == .Less }
+    let rest = o.deleted_paths.slice(at, o.deleted_paths.len())
+    o.deleted_paths.truncate(at)
+    o.deleted_paths.push(rel_path.clone())
+    for p in move rest { o.deleted_paths.push(move p) }
+}
+
+/// Removes every trace of a path. Whether it was an added file.
+priv fn forget(mut o: WorktreeOverlay, path: str) -> bool {
+    // A caller may have filled the lists by hand, and the code above relies on their order.
+    if !is_sorted(o.added_files, o.symbols, o.imports, o.calls) { o.added_files.sort_by(order_files); sort_facts(mut o.symbols, mut o.imports, mut o.calls) }
+    if !in_order(o.modified_files, order_files) { o.modified_files.sort_by(order_files) }
+    o.deleted_paths.sort()
+    let before = o.added_files.len()
+    o.added_files.retain { f => f.rel_path != path }
+    o.modified_files.retain { f => f.rel_path != path }
+    o.deleted_paths.retain { p => p != path }
+    o.symbols.retain { s => s.file_path != path }
+    o.imports.retain { m => m.file_path != path }
+    o.calls.retain { c => c.file_path != path }
+    o.added_files.len() < before
 }
 
 priv fn group_by_file(files: [FileEntry], symbols: [SymbolEntry]) -> (Vec<u64>, Vec<u64>) {
@@ -668,8 +715,39 @@ priv fn group_by_file(files: [FileEntry], symbols: [SymbolEntry]) -> (Vec<u64>, 
     (by_file, from)
 }
 
+/// Sorts the symbols of each file so that an outer one stands before those inside it, and finds the one around each.
+priv fn nest(symbols: [SymbolEntry], by_file: [u64], from: [u64]) -> (Vec<u64>, Vec<u64>) {
+    let nested = by_file.to_vec()
+    let around: Vec<u64> = Vec.with_capacity(nested.len())
+    let open: Vec<u64> = []
+    for f in 1..from.len() {
+        let row = nested.view_of()[from[f - 1]..from[f]].to_vec()
+        row.sort_by { a, b =>
+            let c = symbols[a].start_line.cmp(symbols[b].start_line)
+            if c != .Equal { return c }
+            let c = symbols[b].end_line.cmp(symbols[a].end_line)
+            if c != .Equal { return c }
+            // A route and its handler have the same lines. The code is in the handler.
+            let c = (if symbols[a].kind == .Route { 0u64 } else { 1 }).cmp(if symbols[b].kind == .Route { 0u64 } else { 1 })
+            if c != .Equal { return c }
+            // `a.b.c` stands inside `a.b` when both take one line.
+            let c = symbols[a].qualified_name.len().cmp(symbols[b].qualified_name.len())
+            if c != .Equal { c } else { a.cmp(b) }
+        }
+        open.clear()
+        for k in 0..row.len() {
+            let at = from[f - 1] + k
+            nested[at] = row[k]
+            while open.len() > 0 && symbols[nested[open[open.len() - 1]]].end_line < symbols[row[k]].start_line { open.truncate(open.len() - 1) }
+            around.push(if open.is_empty() { at } else { open[open.len() - 1] })
+            open.push(at)
+        }
+    }
+    (nested, around)
+}
+
 /// The first place in `0..n` where `before` stops being true.
-priv fn first_not(n: u64, before: |u64| -> bool) -> u64 {
+fn first_not(n: u64, before: |u64| -> bool) -> u64 {
     let lo: u64 = 0
     let hi = n
     while lo < hi {
@@ -715,6 +793,41 @@ pub fn MergedIndexView.file_symbols(v: MergedIndexView, rel_path: str) -> Vec<vi
     found
 }
 
+/// The innermost symbol that covers `line` of a file. Takes time with the logarithm of the symbols in the file and with how
+/// deep they stand in each other. `.None` outside every symbol, for line 0 and for an unknown file.
+pub fn MergedIndexView.enclosing_symbol(v: MergedIndexView, rel_path: str, line: u64) -> Option<view SymbolEntry> {
+    match enclosing_place(v, rel_path, line) { .Some(at) => .Some(v.symbols[v.nested[at]]), .None => .None }
+}
+
+/// The place in `symbols()` of the symbol that makes a call: the one that the edge names, or the innermost one around the
+/// line. So a call in the value of a constant belongs to the constant. `.None` for a call outside every symbol.
+fn MergedIndexView.caller_place(v: MergedIndexView, call: CallEdge) -> Option<u64> {
+    let .Some(inner) = enclosing_place(v, call.file_path, call.line) else { return .None }
+    let at = inner
+    while !call.caller_sym.is_empty() {
+        if v.symbols[v.nested[at]].qualified_name == call.caller_sym { return .Some(v.nested[at]) }
+        if v.around[at] == at { break }
+        at = v.around[at]
+    }
+    .Some(v.nested[inner])
+}
+
+/// The place in `nested` of the innermost symbol around a line.
+priv fn enclosing_place(v: MergedIndexView, rel_path: str, line: u64) -> Option<u64> {
+    let i = first_not(v.files.len()) { at => std.text.cmp(v.files[at].rel_path, rel_path) == .Less }
+    if i == v.files.len() || v.files[i].rel_path != rel_path { return .None }
+    let from = v.from[i]
+    let past = first_not(v.from[i + 1] - from) { k => v.symbols[v.nested[from + k]].start_line <= line }
+    if past == 0 { return .None }
+    // Every symbol that covers the line and begins before this one is around it.
+    let at = from + past - 1
+    while v.symbols[v.nested[at]].end_line < line {
+        if v.around[at] == at { return .None }
+        at = v.around[at]
+    }
+    .Some(at)
+}
+
 /// Symbols whose name begins with the text, exact names first. Text with a dot is also held against qualified names, from
 /// the start of any of their parts: `Fence.check` finds `app.fence.Fence.check_path`. Empty text finds nothing.
 pub fn MergedIndexView.find_symbols(v: MergedIndexView, name_or_prefix: str) -> Vec<view SymbolEntry> {
@@ -749,7 +862,9 @@ pub fn MergedIndexView.find_callers(v: MergedIndexView, callee_name: str) -> Vec
 }
 
 /// Every import of a module, by its name or by the path of its file: `src/util.ts` finds `./util`, `../src/util.js` and
-/// `@/util`, and `app/db.py` finds `app.db` and `from app.db import connect`.
+/// `@/util`, and `app/db.py` finds `app.db` and `from app.db import connect`. `net/src/http.rs` finds `crate::http::get`
+/// and, by the name of its folder, `net::http::get`. A Go file finds the imports of its folder, by the end of the import path.
+/// A C file finds the includes that are an end of its path, so `util.h` may also belong to another folder.
 pub fn MergedIndexView.find_importers(v: MergedIndexView, target: str) -> Vec<view ImportEdge> {
     let found: Vec<view ImportEdge> = []
     for name in import_names(target) {
@@ -760,8 +875,16 @@ pub fn MergedIndexView.find_importers(v: MergedIndexView, target: str) -> Vec<vi
         let inside = "$name."
         let i = first_not(v.imports.len()) { at => std.text.cmp(v.imports[at].target, inside) == .Less }
         while i < v.imports.len() && v.imports[i].target.starts_with(inside) {
-            if language_of(v.imports[i].file_path) == .Python && !std.text.contains(v.imports[i].target[inside.len()..], ".") { let one: view ImportEdge = v.imports[i]; found.push(move one) }
+            if (language_of(v.imports[i].file_path) is .Python | .Rust) && !std.text.contains(v.imports[i].target[inside.len()..], ".") { let one: view ImportEdge = v.imports[i]; found.push(move one) }
             i += 1
+        }
+    }
+    if language_of(target) == .Go {
+        let folder = std.path.parent(target) ?? ""
+        if folder.is_empty() || folder == "." { return found }
+        let inner = "/$folder"
+        for m in v.imports {
+            if language_of(m.file_path) == .Go && (m.target == folder || m.target.ends_with(inner)) { let one: view ImportEdge = m; found.push(move one) }
         }
     }
     found
@@ -777,6 +900,24 @@ priv fn import_names(target: str) -> Vec<str> {
     if language_of(target) == .Python {
         names.push(bare.replace("/", "."))
         if bare.starts_with("src/") { names.push(bare[4..].clone().replace("/", ".")) }
+    }
+    match language_of(target) {
+        .Rust => {
+            let inside = rust_module(target)
+            names.push(if inside.is_empty() { "crate" } else { "crate.$inside" })
+            // Another crate of the repository names the folder above `src`, where `-` is written `_`.
+            let parts = target.split("/")
+            for i in 1..parts.len() {
+                if parts[i] != "src" { continue }
+                let name = parts[i - 1].replace("-", "_")
+                names.push(if inside.is_empty() { name } else { "$name.$inside" })
+            }
+        },
+        .C => {
+            let s: [u8] = target
+            for i in 0..s.len() { if s[i] == '/' { names.push(target[i + 1..].clone()) } }
+        },
+        _ => (),
     }
     let once: Vec<str> = []
     for name in move names { if !once.contains(name) { once.push(move name) } }

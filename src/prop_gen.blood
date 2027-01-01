@@ -1,0 +1,546 @@
+namespace bsafe.prop
+
+// Values with a shape: JSON, shell commands, changes to a tree of files, links and home paths, and source files. Each comes
+// with its shrinker and with what is true of it, such as the arguments that a shell hands on or the functions that a file
+// declares. So a law can hold a parser against the truth and not against another parser. Everything follows from the seed.
+// `Rng` and `PIECES` stay as they are: a change to them would change what every seed means.
+
+// ---- JSON
+
+/// Any JSON value. Numbers keep their text, and an object keeps its members in order, also two with one name.
+@derive(Eq, Show)
+pub enum JsonNode {
+    Null,
+    Bool { value: bool },
+    Number { text: str },
+    Text { value: str },
+    List { items: Vec<JsonNode> },
+    Object { members: Vec<JsonMember> },
+}
+
+@derive(Eq, Show)
+pub struct JsonMember { name: str, value: JsonNode }
+
+const JSON_NUMBERS: [str; 10] = ["0", "-0", "1.50", "1e400", "-1E-9", "18446744073709551616", "9007199254740993", "0.1", "-9223372036854775808", "1e0"]
+const JSON_NAMES: [str; 12] = ["", "a", "id", "password", "token", "api_key", "name", "value", "count", "url", "nested", "a.b"]
+
+/// A value that is at most `depth` deep, with up to `max_items` items in each list and object.
+pub fn Rng.json(mut r: Rng, depth: u64, max_items: u64) -> JsonNode {
+    match r.range_u64(0, if depth == 0 { 5 } else { 9 }) {
+        0 => .Null,
+        1 => .Bool { value: r.bool() },
+        2 => .Number { text: if r.bool() { JSON_NUMBERS[r.range_u64(0, JSON_NUMBERS.len())].clone() } else { "${r.range_i64(-1000, 1000)}" } },
+        3 | 4 => .Text { value: r.utf8_string(24) },
+        5 | 6 => {
+            let items: Vec<JsonNode> = []
+            for _ in 0..r.length(max_items) { items.push(r.json(depth - 1, max_items)) }
+            .List { items }
+        },
+        _ => {
+            let members: Vec<JsonMember> = []
+            for _ in 0..r.length(max_items) {
+                let name = if r.range_u64(0, 4) == 0 { r.utf8_string(12) } else { JSON_NAMES[r.range_u64(0, JSON_NAMES.len())].clone() }
+                members.push(JsonMember { name, value: r.json(depth - 1, max_items) })
+            }
+            .Object { members }
+        },
+    }
+}
+
+/// The value as JSON, without spaces.
+pub fn JsonNode.text(j: JsonNode) -> str {
+    let out: str = ""
+    put_json(j, mut out)
+    out
+}
+
+priv fn put_json(j: JsonNode, mut out: str) {
+    match j {
+        .Null => out.push("null"),
+        .Bool { value } => out.push(if value { "true" } else { "false" }),
+        .Number { text } => out.push(text),
+        .Text { value } => out.push(std.json.encode(value)),
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() { if i > 0 { out.push(",") }; put_json(items[i], mut out) }
+            out.push("]")
+        },
+        .Object { members } => {
+            out.push("{")
+            for i in 0..members.len() {
+                if i > 0 { out.push(",") }
+                out.push(std.json.encode(members[i].name))
+                out.push(":")
+                put_json(members[i].value, mut out)
+            }
+            out.push("}")
+        },
+    }
+}
+
+/// `null` first, then each part in the place of the whole, then fewer parts, then smaller ones.
+pub fn shrink_json(j: JsonNode, k: u64) -> Option<JsonNode> {
+    if j is .Null { return .None }
+    if k == 0 { return .Some(.Null) }
+    let left = k - 1
+    match j {
+        .Null => .None,
+        .Bool { value } => if value && left == 0 { .Some(.Bool { value: false }) } else { .None },
+        .Number { text } => if text != "0" && left == 0 { .Some(.Number { text: "0" }) } else { .None },
+        .Text { value } => shrink_str(value, left).map { move s => JsonNode.Text { value: s } },
+        .List { items } => {
+            if left < items.len() { return .Some(items[left].clone()) }
+            shrink_vec(items, left - items.len(), shrink_json).map { move all => JsonNode.List { items: all } }
+        },
+        .Object { members } => {
+            if left < members.len() { return .Some(members[left].value.clone()) }
+            shrink_vec(members, left - members.len(), shrink_member).map { move all => JsonNode.Object { members: all } }
+        },
+    }
+}
+
+priv fn shrink_member(m: JsonMember, k: u64) -> Option<JsonMember> {
+    let values = count_steps(k + 1, { j => shrink_json(m.value, j) is .Some(_) })
+    if k < values { return shrink_json(m.value, k).map { move v => JsonMember { name: m.name.clone(), value: v } } }
+    shrink_str(m.name, k - values).map { move n => JsonMember { name: n, value: m.value.clone() } }
+}
+
+// ---- Shell
+
+/// One piece of a word. `text` is what the shell makes of it, except for `Glob`, which the shell would expand.
+@derive(Eq, Show)
+pub enum ShellPiece { Bare { text: str }, Single { text: str }, Double { text: str }, Escaped { text: str }, Glob { text: str } }
+
+/// Pieces without a space between them: `a'b c'"d"` is one word.
+@derive(Eq, Show)
+pub struct ShellWord { pieces: Vec<ShellPiece> = [] }
+
+/// What stands around a command. `Shell` is `sh -c '...'` with everything inside it in one word.
+@derive(Eq, Show)
+pub enum ShellWrap { Assign { name: str, value: ShellWord }, Env { name: str, value: ShellWord }, Sudo { user: str }, Timeout { seconds: u64 }, Nohup, Shell }
+
+/// A command and its wrappers, the outermost first.
+@derive(Eq, Show)
+pub struct ShellCommand { wraps: Vec<ShellWrap> = [], words: Vec<ShellWord> = [] }
+
+/// How a command goes on to the next.
+@derive(Copy, Eq, Show)
+pub enum ShellJoint { And, Or, Pipe, Then, Line }
+
+@derive(Eq, Show)
+pub struct ShellStep { command: ShellCommand, joint: ShellJoint }
+
+/// Commands in a row. The joint of the last one is not written.
+@derive(Eq, Show)
+pub struct ShellScript { steps: Vec<ShellStep> = [] }
+
+const SHELL_TOOLS: [str; 12] = ["git", "rm", "echo", "cat", "ls", "grep", "npm", "./run.sh", "/bin/cp", "find", "true", "a"]
+const SHELL_BARE: [str; 14] = ["status", "-rf", "--flag=1", "a", "src/main.ts", "..", "-", "--", "x=y", "@", "1", "a:b", "%", "/tmp/x"]
+/// What needs quotes: most of it would do something outside them.
+const SHELL_HARD: [str; 22] = [" ", "  ", "'", "\"", "\\", "$$HOME", "$$(rm)", "`rm`", "*", "?", "[a]", "#", ";", "&&", "|", ">", "<", "(", "}", "!", "\n", "\u{E9}"]
+const SHELL_GLOBS: [str; 6] = ["*", "*.ts", "a?c", "[a-c]*", "src/**", "?"]
+
+fn Rng.hard_text(mut r: Rng) -> str {
+    let out: str = ""
+    for _ in 0..r.range_u64(0, 5) { out.push(if r.bool() { SHELL_HARD[r.range_u64(0, SHELL_HARD.len())].clone() } else { r.word(r.range_u64(1, 5)) }) }
+    out
+}
+
+/// One word with every kind of quotes in it. `globs` allows patterns that stand outside quotes.
+pub fn Rng.shell_word(mut r: Rng, globs: bool) -> ShellWord {
+    let w = ShellWord {}
+    for _ in 0..(if r.range_u64(0, 3) == 0 { r.range_u64(2, 5) } else { 1 }) {
+        w.pieces.push(match r.range_u64(0, if globs { 9 } else { 8 }) {
+            0 | 1 | 2 => .Bare { text: SHELL_BARE[r.range_u64(0, SHELL_BARE.len())].clone() },
+            3 | 4 => .Single { text: r.hard_text() },
+            5 | 6 => .Double { text: r.hard_text() },
+            // A `\` in front of a line end takes the line end away, so that one stays in quotes.
+            7 => .Escaped { text: SHELL_HARD[r.range_u64(0, SHELL_HARD.len() - 2)].clone() },
+            _ => .Glob { text: SHELL_GLOBS[r.range_u64(0, SHELL_GLOBS.len())].clone() },
+        })
+    }
+    w
+}
+
+/// A program with up to `max_words` arguments, in up to three wrappers.
+pub fn Rng.shell_command(mut r: Rng, max_words: u64, globs: bool) -> ShellCommand {
+    let c = ShellCommand {}
+    for _ in 0..(if r.bool() { 0 } else { r.range_u64(1, 4) }) {
+        c.wraps.push(match r.range_u64(0, 6) {
+            0 => .Assign { name: "A_1", value: r.shell_word(false) },
+            1 => .Env { name: "LANG", value: r.shell_word(false) },
+            2 => .Sudo { user: if r.bool() { "" } else { "deploy" } },
+            3 => .Timeout { seconds: r.range_u64(1, 100) },
+            4 => .Nohup,
+            _ => .Shell,
+        })
+    }
+    c.words.push(ShellWord { pieces: [.Bare { text: SHELL_TOOLS[r.range_u64(0, SHELL_TOOLS.len())].clone() }] })
+    for _ in 0..r.length(max_words) { c.words.push(r.shell_word(globs)) }
+    c
+}
+
+/// One to `max_commands` commands with `&&`, `||`, `|`, `;` and line ends between them.
+pub fn Rng.shell_script(mut r: Rng, max_commands: u64, globs: bool) -> ShellScript {
+    let joints = [ShellJoint.And, .Or, .Pipe, .Then, .Line]
+    let s = ShellScript {}
+    for _ in 0..std.num.max(r.length(max_commands), 1) { s.steps.push(ShellStep { command: r.shell_command(5, globs), joint: joints[r.range_u64(0, 5)] }) }
+    s
+}
+
+/// `text` in single quotes, for a shell.
+pub fn shell_quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// The word as it is written in a script.
+pub fn ShellWord.text(w: ShellWord) -> str {
+    let out: str = ""
+    for p in w.pieces {
+        match p {
+            .Bare { text } | .Glob { text } => out.push(text),
+            .Single { text } => out.push(shell_quoted(text)),
+            .Double { text } => {
+                out.push("\"")
+                for c in text.chars() {
+                    if c == '"' || c == '\\' || c == '`' || c == '$' { out.push("\\") }
+                    out.push(std.text.from_scalar(c))
+                }
+                out.push("\"")
+            },
+            .Escaped { text } => for c in text.chars() { out.push("\\"); out.push(std.text.from_scalar(c)) },
+        }
+    }
+    // A word without any character is no word.
+    if out.is_empty() { "''" } else { out }
+}
+
+/// The word as the program gets it.
+pub fn ShellWord.value(w: ShellWord) -> str {
+    let out: str = ""
+    for p in w.pieces { match p { .Bare { text } | .Single { text } | .Double { text } | .Escaped { text } | .Glob { text } => out.push(text) } }
+    out
+}
+
+/// Whether a part of the word is a pattern, so that the shell may put the names of files in its place.
+pub fn ShellWord.has_glob(w: ShellWord) -> bool {
+    for p in w.pieces { if p is .Glob { .. } { return true } }
+    false
+}
+
+/// The command without its wrappers, as the program gets it.
+pub fn ShellCommand.argv(c: ShellCommand) -> Vec<str> { [w.value() for w in c.words] }
+
+/// What a shell hands to the outermost program: `sudo`, `-u`, `deploy`, `git`, `status`. Assignments before it are left out.
+pub fn ShellCommand.outer_argv(c: ShellCommand) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..c.wraps.len() {
+        match c.wraps[i] {
+            // Behind another program, `A=1` is an argument. `env` takes it as a variable, and the others as the name of a program.
+            .Assign { name, value } => if out.len() > 0 { out.push("$name=${value.value()}") },
+            .Env { name, value } => { out.push("env"); out.push("$name=${value.value()}") },
+            .Sudo { user } => { out.push("sudo"); if !user.is_empty() { out.push("-u"); out.push(user.clone()) } },
+            .Timeout { seconds } => { out.push("timeout"); out.push("$seconds") },
+            .Nohup => out.push("nohup"),
+            .Shell => { out.push("sh"); out.push("-c"); out.push(rest_text(c, i + 1)); return out },
+        }
+    }
+    for w in c.words { out.push(w.value()) }
+    out
+}
+
+/// The command from wrapper `from` on.
+priv fn rest_text(c: ShellCommand, from: u64) -> str {
+    let parts: Vec<str> = []
+    for i in from..c.wraps.len() {
+        match c.wraps[i] {
+            .Assign { name, value } => parts.push("$name=${value.text()}"),
+            .Env { name, value } => parts.push("env $name=${value.text()}"),
+            .Sudo { user } => parts.push(if user.is_empty() { "sudo" } else { "sudo -u $user" }),
+            .Timeout { seconds } => parts.push("timeout $seconds"),
+            .Nohup => parts.push("nohup"),
+            .Shell => { parts.push("sh -c ${shell_quoted(rest_text(c, i + 1))}"); return std.text.join(parts, " ") },
+        }
+    }
+    for w in c.words { parts.push(w.text()) }
+    std.text.join(parts, " ")
+}
+
+pub fn ShellCommand.text(c: ShellCommand) -> str { rest_text(c, 0) }
+
+pub fn ShellScript.text(s: ShellScript) -> str {
+    let out: str = ""
+    for i in 0..s.steps.len() {
+        out.push(s.steps[i].command.text())
+        if i + 1 < s.steps.len() { out.push(match s.steps[i].joint { .And => " && ", .Or => " || ", .Pipe => " | ", .Then => "; ", .Line => "\n" }) }
+    }
+    out
+}
+
+/// `a` without quotes, one after the other simpler text, then plain pieces in place of quoted ones.
+priv fn shrink_piece(p: ShellPiece, k: u64) -> Option<ShellPiece> {
+    if p is .Bare { text } && text == "a" { return .None }
+    if k == 0 { return .Some(.Bare { text: "a" }) }
+    match p {
+        .Single { text } => shrink_str(text, k - 1).map { move s => ShellPiece.Single { text: s } },
+        .Double { text } => shrink_str(text, k - 1).map { move s => ShellPiece.Double { text: s } },
+        _ => .None,
+    }
+}
+
+pub fn shrink_shell_word(w: ShellWord, k: u64) -> Option<ShellWord> { shrink_vec(w.pieces, k, shrink_piece).map { move pieces => ShellWord { pieces } } }
+
+priv fn shrink_wrap(w: ShellWrap, k: u64) -> Option<ShellWrap> {
+    match w {
+        .Assign { name, value } => shrink_shell_word(value, k).map { move v => ShellWrap.Assign { name: name.clone(), value: v } },
+        .Env { name, value } => shrink_shell_word(value, k).map { move v => ShellWrap.Env { name: name.clone(), value: v } },
+        .Sudo { user } => if k == 0 && !user.is_empty() { .Some(.Sudo { user: "" }) } else { .None },
+        .Timeout { seconds } => shrink_u64(seconds - 1, k).map { move n => ShellWrap.Timeout { seconds: n + 1 } },
+        .Nohup | .Shell => .None,
+    }
+}
+
+/// Fewer and smaller words and wrappers. The name of the program stays, so that there is a command in the end.
+pub fn shrink_shell_command(c: ShellCommand, k: u64) -> Option<ShellCommand> {
+    if c.words.is_empty() { return .None }
+    let args = c.words.slice(1, c.words.len())
+    let small = shrink_pair((c.wraps.clone(), args), k, { xs, j => shrink_vec(xs, j, shrink_wrap) }, { xs, j => shrink_vec(xs, j, shrink_shell_word) })
+    if small is .Some(both) {
+        let words: Vec<ShellWord> = [c.words[0].clone()]
+        for w in both.1 { words.push(w.clone()) }
+        return .Some(ShellCommand { wraps: both.0.clone(), words })
+    }
+    .None
+}
+
+pub fn shrink_shell_script(s: ShellScript, k: u64) -> Option<ShellScript> {
+    shrink_vec(s.steps, k, { step, j => shrink_shell_command(step.command, j).map { move command => ShellStep { command, joint: step.joint } } }).map { move steps => ShellScript { steps } }
+}
+
+// ---- Files
+
+/// One change to a tree of files.
+@derive(Eq, Show)
+pub enum TreeOp { Write { path: str, text: str }, Remove { path: str }, Rename { from: str, to: str } }
+
+/// The files of a tree, by path. Folders are there as long as they hold a file, as in Git.
+@derive(Eq, Show)
+pub struct FileTree { priv paths: Vec<str> = [], priv texts: Vec<str> = [] }
+
+const TREE_PATHS: [str; 12] = ["a.py", "b.py", "src/a.ts", "src/b.ts", "src/lib/c.rs", "src/lib/d.go", "src/e.c", "docs/f.md", "tests/test_a.py", "src", "src/lib", "db/g.sql"]
+
+/// Up to `max` changes to few paths, so that they meet: a file is written twice, removed when it is not there, moved over
+/// another one, or has the name of a folder. `text` gives the content for a path.
+pub fn Rng.tree_ops(mut r: Rng, max: u64, text: |mut Rng, str| -> str) -> Vec<TreeOp> {
+    let ops: Vec<TreeOp> = []
+    for _ in 0..r.length(max) {
+        let path = TREE_PATHS[r.range_u64(0, TREE_PATHS.len())].clone()
+        ops.push(match r.range_u64(0, 6) {
+            0 => .Remove { path },
+            1 => .Rename { from: path, to: TREE_PATHS[r.range_u64(0, TREE_PATHS.len())].clone() },
+            _ => { let content = text(mut r, path); TreeOp.Write { path, text: content } },
+        })
+    }
+    ops
+}
+
+/// Fewer changes, and then shorter texts.
+pub fn shrink_tree_ops(ops: Vec<TreeOp>, k: u64) -> Option<Vec<TreeOp>> {
+    shrink_vec(ops, k, { op, j => if op is .Write { path, text } { shrink_str(text, j).map { move t => TreeOp.Write { path: path.clone(), text: t } } } else { .None } })
+}
+
+pub fn FileTree.new() -> FileTree { FileTree {} }
+pub fn FileTree.paths(t: FileTree) -> [str] from { t } { t.paths }
+
+pub fn FileTree.text(t: FileTree, path: str) -> Option<view str> {
+    for i in 0..t.paths.len() { if t.paths[i] == path { return .Some(t.texts[i]) } }
+    .None
+}
+
+/// Whether a file can stand at `path`: no folder has that name, and no file has the name of one of its folders.
+priv fn has_place(t: FileTree, path: str) -> bool {
+    for p in t.paths { if p.starts_with("$path/") || path.starts_with("$p/") { return false } }
+    true
+}
+
+/// Makes the change, and says whether it could be made. One that cannot leaves the tree as it is, as on a real disk.
+pub fn FileTree.apply(mut t: FileTree, op: TreeOp) -> bool {
+    match op {
+        .Write { path, text } => {
+            if !has_place(t, path) { return false }
+            take_file(mut t, path)
+            let at: u64 = 0
+            while at < t.paths.len() && std.text.cmp(t.paths[at], path) == .Less { at += 1 }
+            let paths = t.paths.slice(0, at)
+            let texts = t.texts.slice(0, at)
+            paths.push(path.clone())
+            texts.push(text.clone())
+            for i in at..t.paths.len() { paths.push(t.paths[i].clone()); texts.push(t.texts[i].clone()) }
+            t.paths = paths
+            t.texts = texts
+            true
+        },
+        .Remove { path } => take_file(mut t, path) is .Some(_),
+        .Rename { from, to } => {
+            let text: str = match t.text(from) { .Some(s) => s.to_owned(), .None => return false }
+            if from == to { return true }
+            let before = t.clone()
+            take_file(mut t, from)
+            if t.apply(.Write { path: to.clone(), text }) { return true }
+            t = before
+            false
+        },
+    }
+}
+
+priv fn take_file(mut t: FileTree, path: str) -> Option<str> {
+    for i in 0..t.paths.len() {
+        if t.paths[i] != path { continue }
+        let text = t.texts[i].clone()
+        t.paths = [t.paths[k].clone() for k in 0..t.paths.len() if k != i]
+        t.texts = [t.texts[k].clone() for k in 0..t.texts.len() if k != i]
+        return .Some(text)
+    }
+    .None
+}
+
+// ---- Links and home paths
+
+/// A text with one path in it that is either somebody's home or only looks like it. `name` is the name of the person, which
+/// must not be left when `is_home`; otherwise nothing may change.
+@derive(Eq, Show)
+pub struct PathCase { head: str, name: str, folders: Vec<str> = [], tail: str = "", is_home: bool }
+
+/// Where a home folder may begin, with the name of its owner behind it.
+const HOME_HEADS: [str; 14] = [
+    "/Users/", "/home/", "file:///Users/", "file:///home/", "C:\\Users\\", "c:/Users/", "/mnt/c/Users/", "/var/home/", "-I/home/", "PATH=/bin:/Users/", "/private/var/home/", "sqlite:///home/", "/tmp/-Users-", "%2FUsers%2F",
+]
+/// The same words in a place that is nobody's home.
+const OTHER_HEADS: [str; 16] = [
+    "https://example.com/users/", "http://localhost:3000/Users/", "https://example.com/home/", "https://example.com/root/", "wss://example.com/home/", "ws://h/users/", "ftp://example.com/home/", "ssh://git@example.com/home/",
+    "postgres://db:5432/users/", "s3://bucket/home/", "/var/www/users/", "/srv/data/home/", "src/home/", "src/Users/", "https://example.com/a?next=/users/", "https://example.com/#/users/",
+]
+
+pub fn Rng.path_case(mut r: Rng) -> PathCase {
+    let is_home = r.bool()
+    let head = if is_home { HOME_HEADS[r.range_u64(0, HOME_HEADS.len())].clone() } else { OTHER_HEADS[r.range_u64(0, OTHER_HEADS.len())].clone() }
+    let folders: Vec<str> = []
+    for _ in 0..r.range_u64(0, 4) { folders.push(r.identifier()) }
+    PathCase { head, name: "ada${r.range_u64(100, 1000)}", folders, tail: ["", " done", "\"", ")", "\n", ", next"][r.range_u64(0, 6)].clone(), is_home }
+}
+
+pub fn PathCase.text(c: PathCase) -> str {
+    let out = "${c.head}${c.name}"
+    let mark = if c.head.ends_with("\\") { "\\" } else if c.head.ends_with("-") { "-" } else if c.head.ends_with("%2F") { "%2F" } else { "/" }
+    for f in c.folders { out.push(mark); out.push(f) }
+    out.push(c.tail)
+    out
+}
+
+/// Fewer folders behind the name, and nothing behind the path. What decides whether it is a home stays.
+pub fn shrink_path_case(c: PathCase, k: u64) -> Option<PathCase> {
+    let first: u64 = if c.tail.is_empty() { 0 } else { 1 }
+    if k < first { return .Some(PathCase { tail: "", ..c.clone() }) }
+    shrink_vec(c.folders, k - first, shrink_none).map { move folders => PathCase { folders, ..c.clone() } }
+}
+
+// ---- Source code
+
+const NAME_PARTS: [str; 20] = ["get", "user", "load", "item", "parse", "row", "token", "count", "http", "id", "test", "data", "path", "list", "init", "x", "fetch", "url", "state", "map2"]
+
+/// A name such as `get_user`, in lower case with up to three parts and a number, which no language here keeps for itself.
+pub fn Rng.identifier(mut r: Rng) -> str {
+    let out = NAME_PARTS[r.range_u64(0, NAME_PARTS.len())].clone()
+    for _ in 0..r.range_u64(0, 3) { out.push("_"); out.push(NAME_PARTS[r.range_u64(0, NAME_PARTS.len())]) }
+    "${out}_${r.range_u64(0, 100)}"
+}
+
+/// A function that calls the others by name, and the noise before it: comments and strings with text that looks like code.
+@derive(Eq, Show)
+pub struct CodeFunction { name: str, calls: Vec<str> = [], noise: str = "" }
+
+/// A source file and what is in it. Every name is there once.
+@derive(Eq, Show)
+pub struct CodeFile { lang: bsafe.index.IndexLang, functions: Vec<CodeFunction> = [] }
+
+/// A file in Blood, Python, TypeScript, JavaScript, Vue, Go, Rust, C or Shell. In any other language it is empty.
+pub fn Rng.code_file(mut r: Rng, lang: bsafe.index.IndexLang, max_functions: u64) -> CodeFile {
+    let f = CodeFile { lang }
+    let names: Vec<str> = []
+    for i in 0..r.length(max_functions) { names.push("${r.identifier()}_$i") }
+    for name in names {
+        let calls: Vec<str> = []
+        for _ in 0..r.range_u64(0, 4) { calls.push(if r.bool() { names[r.range_u64(0, names.len())].clone() } else { "other_${r.identifier()}" }) }
+        let noise = ["", "fn hidden_1() { hidden_2() }", "def hidden_1(): hidden_2()", "it's } not \" closed (", "hidden_2(hidden_1)", "function hidden_1() {"][r.range_u64(0, 6)].clone()
+        f.functions.push(CodeFunction { name: name.clone(), calls, noise })
+    }
+    f
+}
+
+/// A name for the file with the ending of its language.
+pub fn CodeFile.path(f: CodeFile) -> str {
+    match f.lang {
+        .Blood => "src/code.blood", .Python => "src/code.py", .TypeScript => "src/code.ts", .JavaScript => "src/code.js", .Vue => "src/Code.vue",
+        .Go => "src/code.go", .Rust => "src/code.rs", .C => "src/code.c", .Shell => "src/code.sh", _ => "src/code.txt",
+    }
+}
+
+pub fn CodeFile.text(f: CodeFile) -> str {
+    let out: str = match f.lang { .Go => "package code\n\n", .Vue => "<template>\n  <p>hidden_2()</p>\n</template>\n<!-- <script> hidden_2() </script> -->\n<script>\n", .Shell => "#!/bin/sh\n", _ => "" }
+    for one in f.functions {
+        let mark = match f.lang { .Python | .Shell => "#", _ => "//" }
+        if !one.noise.is_empty() { out.push("$mark ${one.noise}\n") }
+        let quoted_noise = std.json.encode(one.noise)
+        let name = one.name.clone()
+        match f.lang {
+            .Python => {
+                out.push("def $name(x):\n")
+                for c in one.calls { out.push("    $c(x)\n") }
+                out.push("    return $quoted_noise\n\n")
+            },
+            .Shell => {
+                out.push("$name() {\n")
+                for c in one.calls { out.push("  $c \"$$1\"\n") }
+                out.push("  echo ${shell_quoted(one.noise)}\n}\n")
+            },
+            .Blood | .Rust | .TypeScript | .JavaScript | .Vue | .Go | .C => {
+                out.push(match f.lang { .Blood => "pub fn $name(x: u64) -> str {\n", .Rust => "pub fn $name(x: u64) -> &'static str {\n", .Go => "func $name(x int) string {\n", .C => "const char *$name(int x)\n{\n", _ => "export function $name(x) {\n" })
+                for c in one.calls { out.push("    $c(x);\n") }
+                out.push(if f.lang == .Blood { "    $quoted_noise\n}\n\n" } else { "    return $quoted_noise;\n}\n\n" })
+            },
+            _ => (),
+        }
+    }
+    if f.lang == .Vue { out.push("</script>\n") }
+    out
+}
+
+/// The names that the file declares, in order.
+pub fn CodeFile.declared(f: CodeFile) -> Vec<str> { [one.name.clone() for one in f.functions] }
+
+/// Every call as the one who calls and the one who is called, in order.
+pub fn CodeFile.called(f: CodeFile) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for one in f.functions { for c in one.calls { out.push((one.name.clone(), c.clone())) } }
+    out
+}
+
+/// Fewer functions, then fewer calls and no noise.
+pub fn shrink_code_file(f: CodeFile, k: u64) -> Option<CodeFile> {
+    shrink_vec(f.functions, k, { one, j =>
+        let first: u64 = if one.noise.is_empty() { 0 } else { 1 }
+        if j < first { Option.Some(CodeFunction { name: one.name.clone(), calls: one.calls.clone(), noise: "" }) }
+        else { shrink_vec(one.calls, j - first, shrink_none).map { move calls => CodeFunction { name: one.name.clone(), calls, noise: one.noise.clone() } } }
+    }).map { move functions => CodeFile { lang: f.lang, functions } }
+}
+
+// ---- Two implementations
+
+/// Holds two implementations against each other for `runs` values, such as an old and a new one, or a fast and a plain one.
+/// The first value for which they differ is made as small as `shrink` can. `assert_prop` then shows that value, what each side
+/// made of it, and the seed.
+pub fn check_differential<T: std.Clone + std.Storable + std.Show, R: std.Eq + std.Show>(name: str, seed: u64, runs: u64, gen: |mut Rng| -> T, shrink: |T, u64| -> Option<T>, left: |T| -> R, right: |T| -> R) -> PropResult<T> {
+    prop_check(name, seed, runs, gen, shrink, { x =>
+        let a = left(x)
+        let b = right(x)
+        if a == b { PropOutcome.Pass } else { PropOutcome.Fail { reason: "the left side gives ${readable(std.text.show(a))}, and the right side ${readable(std.text.show(b))}" } }
+    })
+}

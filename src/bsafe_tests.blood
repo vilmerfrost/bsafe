@@ -66,6 +66,18 @@ test "fence: check both the requested path and the path after parent traversal" 
     assert !denied(std.text.repeat("a/../", 4000))
 }
 
+test "fence: a copy of a secret in a tool folder is a secret" {
+    let stores = [".kube/config", ".docker/config.json", ".config/gh/hosts.yml", ".config/gcloud/access_tokens.db", ".config/gcloud/credentials.db"]
+    for path in stores {
+        for p in [path.clone(), "$path.bak", "$path~", "$path.old", "$path.orig", "$path.save", "$path.copy", "$path.tmp", "$path.backup", "$path.swp", "$path.bak.old", "$path.bak~", "$path.", "$path ", "$path::$$DATA", "home/ada/$path.bak", std.text.upper("$path.bak"), "$path.bak."] {
+            if !denied(p) { std.test.assert_eq("let through", p, "denied") }
+        }
+    }
+    for p in [".kube/.config.swp", ".docker/.config.json.swp", ".config/gcloud/credentials.db-wal", ".config/gcloud/access_tokens.db-journal"] { assert denied(p) }
+    for p in [".kube/cache/x.json", ".kube/config.d/a", ".kube/configure", ".kube/bak", ".kube/.bak", ".docker/config.json.md", ".docker/daemon.json", ".docker/contexts/meta.json", ".config/gh/config.yml.bak", ".config/gcloud/configurations/config_default", ".config/gcloud/logs/a.log",
+              ".config/other/access_tokens.db", "gcloud/access_tokens.db", "kube/config.bak", "config.bak", "a/hosts.yml.bak"] { if denied(p) { std.test.assert_eq("refused", p, "allowed") } }
+}
+
 test "fence: distinguish credential data from source and documentation" {
     for p in ["credentials", ".aws/credentials", "credentials.json", "credentials.yaml", "app-credentials.SQLITE3",
               "credentials.properties.bak", "credentials.old"] { assert denied(p) }
@@ -214,6 +226,34 @@ test "pinned: hard links and special files" {
         std.sys.Process.run(std.sys.argv_command(["mkfifo", "$root/pipe"]))?
         assert refusal(.default(), root, "pipe", 100) == Option.Some(.NotRegular)
         assert refusal(.default(), "/dev", "null", 100) == Option.Some(.NotRegular)
+    }
+}
+
+test "pinned: a compiled fence opens and refuses what its policy does" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsafe")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/dir")?
+        for f in ["safe.md", ".env", "dir/data.sqlite", "dir/fake.pem", "one.txt", "$$x"] { std.sys.Fs.write("$root/$f", b"12345")? }
+        for link in [(".env", "notes.txt"), ("/etc/passwd", "out.txt"), ("dir/data.sqlite", "db.txt"), ("safe.md", "safe-link.md")] { std.sys.Fs.symlink(link.0, "$root/${link.1}")? }
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$root/one.txt"), std.path.OsPath.from_str("$root/two.txt"))?
+        for loose in [false, true] {
+            let policy = bsafe.fence.FencePolicy { extra_deny_globs: ["*.sqlite"], allow_exact_paths: ["dir/fake.pem"], reject_hardlinks: !loose }
+            let fence = bsafe.fence.CompiledFence.new(policy)
+            for path in ["safe.md", "safe-link.md", ".env", "notes.txt", "out.txt", "db.txt", "dir/data.sqlite", "dir/fake.pem", "dir/../safe.md", "one.txt", "two.txt", "none", "dir", "../x", "", "/etc/passwd", "$$x"] {
+                match (try bsafe.pinned.read_file_safe(policy, root, path, 5)) {
+                    .Ok(a) => { assert (try bsafe.pinned.read_file_safe_compiled(fence, root, path, 5)) is .Ok(b) && a.bytes == b.bytes && a.path == b.path && a.rel == b.rel && a.pin == b.pin },
+                    .Err(a) => { assert (try bsafe.pinned.read_file_safe_compiled(fence, root, path, 5)) is .Err(b) && a == b },
+                }
+                match (try bsafe.pinned.resolve_safe(policy, root, path)) {
+                    .Ok(a) => { assert (try bsafe.pinned.resolve_safe_compiled(fence, root, path)) is .Ok(b) && a.path == b.path && a.rel == b.rel },
+                    .Err(a) => { assert (try bsafe.pinned.resolve_safe_compiled(fence, root, path)) is .Err(b) && a == b },
+                }
+            }
+            assert (try bsafe.pinned.read_file_safe_compiled(fence, root, "one.txt", 5)).is_ok() == loose
+            assert (try bsafe.pinned.read_file_safe_compiled(fence, root, "safe.md", 4)) is .Err(.TooLarge { .. })
+        }
     }
 }
 
@@ -422,6 +462,60 @@ test "redact: known token shapes" {
     for text in ["Bearer token", "Bearer authentication is on", "WWW-Bearer realm=\"x\"", "sk-button-primary-large-wide", "task-force", "disk-usage-of-the-host", "AKIA", "ghp_", "npm_config_registry_url_and_more_words"] { same(text) }
 }
 
+test "redact: tokens of SendGrid, Vault, age and DigitalOcean" {
+    let tail = "aB3dE5gH7jK9mN1pQ3sT"
+    let hex = std.text.repeat("0a1b2c3d", 8)
+    let sendgrid = "${"SG"}.${tail}x_.$tail${tail}-_z"
+    for t in [sendgrid, "${"hvs"}.$tail${tail}", "${"hvs"}.CAESI$tail$tail-_$tail", "${"hvb"}.$tail$tail", "${"AGE-SECRET"}-KEY-1${std.text.upper(std.text.repeat("q3sT5gH7", 7))}QL", "${"AGE-SECRET"}-KEY-PQ-1${std.text.upper(std.text.repeat(tail, 3))}", "${"dop"}_v1_$hex", "${"doo"}_v1_$hex", "${"dor"}_v1_$hex"] {
+        expect("got $t, then", "got [REDACTED], then")
+        expect("\"$t\"", "\"[REDACTED]\"")
+        expect("x = f('$t')", "x = f('[REDACTED]')")
+        expect(t, "[REDACTED]")
+        expect_cut("a $t b\n", "a [REDACTED] b\n")
+    }
+    for text in ["SG.utils.format(x)", "SG.$tail", "SG.", "import SG.charts.axis", "MSG.${tail}xx.$tail$tail$tail", "hvs.getVaultSecretsManagerClientForTheRegion()", "hvs.read", "hvs.", "the hvs. token", "dop_v1_", "dop_v1_short", "AGE-SECRET-KEY-1", "AGE-SECRET-KEY-1...", "AGE-SECRET-KEY-",
+                 "adop_v1_$hex", "SG.1.2", "SG.${tail}xx.short"] { same(text) }
+}
+
+test "redact: personal access tokens and login headers by name" {
+    for key in ["GITHUB_PAT", "GH_PAT", "GITLAB_PAT", "AZURE_DEVOPS_PAT", "MY_GITHUB_PAT", "githubPat", "BASIC_AUTH", "HTTP_BASIC_AUTH", "basicAuth", "X-Auth", "x_auth"] {
+        assert bsafe.redact.is_secret_key(key)
+        expect("$key=s3cr3t", "$key=[REDACTED]")
+        expect("$key: s3cr3t", "$key: [REDACTED]")
+        expect("{\"$key\": \"s3cr3t\", \"x\": 1}", "{\"$key\": \"[REDACTED]\", \"x\": 1}")
+    }
+    expect("curl -H \"X-Auth: s3cr3t\" https://x.dev", "curl -H \"X-Auth: [REDACTED]\" https://x.dev")
+    for key in ["pat", "PAT", "glob_pat", "file_pat", "url_pat", "compat", "GITHUB_PATH", "github_path", "GITHUB_PATTERN", "oauth", "needs_auth", "no_auth", "enable_auth", "x_auth_mode", "basic_auth_enabled", "spat"] {
+        if bsafe.redact.is_secret_key(key) { std.test.assert_eq("secret", key, "plain") }
+        same("$key=some value")
+        same("$key: some value")
+    }
+}
+
+test "redact: a report says what was found and holds nothing of it" {
+    let token = "${"ghp"}_aB3dE5gH7jK9mN1pQ3sT"
+    let key = "-----BEGIN ${"PRIVATE"} KEY-----\nMIIEowIBAAKCAQEA0fakefakefakefakefakefakefake/+a\nZw==\n-----END ${"PRIVATE"} KEY-----\n"
+    let cases: Vec<(str, u64, Vec<bsafe.redact.RedactKind>)> = [
+        ("", 0, []), ("plain text\nx = 1\n", 0, []), ("a [REDACTED] mark of an earlier pass", 0, []), ("DB_PASSWORD=$${DB_PASSWORD}", 0, []),
+        ("DB_PASSWORD=hunter2", 1, [.Value]), ("password=hunter2 [REDACTED]\n", 1, [.Value]), ("got $token", 1, [.Token]), ("see ${"postgres"}://u:hunter2@h/x", 1, [.UrlPassword]), (key.clone(), 1, [.PrivateKey]),
+        ("$token and $token\nDB_PASSWORD=hunter2\n${"mysql"}://u:hunter2@h\n$key", 5, [.PrivateKey, .UrlPassword, .Token, .Value]),
+        ("{\"password\": \"hunter2\", \"token\": \"hunter2\"}", 2, [.Value]), ("SECRET=\"hunter2\nhunter2\nhunter2\"\nHOST=db\n", 1, [.Value]),
+        ("x = 1;\nMIIEowIBAAKCAQEA0fakefakefakefakefakefakefakefake/+a\nZw==\n-----END ${"PRIVATE"} KEY-----\ny\n", 1, [.PrivateKey]),
+    ]
+    for (text, redactions, kinds) in cases {
+        let got = bsafe.redact.redact_with_report(text)
+        std.test.assert_eq(text, got.text, bsafe.redact.redact(text))
+        std.test.assert_eq(text, got.redactions, redactions)
+        std.test.assert_eq(text, got.kinds, kinds)
+        assert got.changed == (got.text != text) && got.changed == (redactions > 0)
+        for part in ["hunter2", "aB3dE5gH", "MIIE"] { assert !"$got".contains(part) }
+        // A second pass finds nothing.
+        let again = bsafe.redact.redact_with_report(got.text)
+        assert !again.changed && again.redactions == 0 && again.kinds.is_empty()
+    }
+    for kind in [bsafe.redact.RedactKind.PrivateKey, .UrlPassword, .Token, .Value] { assert !kind.label().is_empty() && !kind.label().contains(" ") }
+}
+
 test "redact: private keys" {
     let body = "MIIEowIBAAKCAQEA0fakefakefakefakefakefakefakefakefakefakefake/+a"
     for kind in ["", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED "] {
@@ -502,7 +596,7 @@ test "redact: any input ends, and a planted secret never shows" (seed: u64, mut 
 
 test "redact: hostile lines take time in proportion to their length" {
     // At quadratic time, which some of these once took, this test would run for minutes.
-    for piece in ["1:", "a://b:c ", "a://b@c ", "x://a@", "http://a@b ", "?token=$${&", "\\", "password ", "[\\", "'key' ", "name: token ", "\"token:\", ", "PRIVATE KEY ", "a\u{1B}[1;", "eyJa.", "Bearer a "] {
+    for piece in ["1:", "a://b:c ", "a://b@c ", "x://a@", "http://a@b ", "?token=$${&", "\\", "password ", "[\\", "'key' ", "name: token ", "\"token:\", ", "PRIVATE KEY ", "a\u{1B}[1;", "eyJa.", "Bearer a ", "SG.", "SG.a.", "hvs.", "hvs.a", "dop_v1_", "AGE-SECRET-KEY-1", "github_pat=", "x-auth: "] {
         let text = std.text.repeat(piece, 200_000 / piece.len())
         assert bsafe.redact.redact(text).len() > 0
         assert bsafe.redact.redact("password: [$text").contains(bsafe.redact.MARK)
@@ -1215,6 +1309,24 @@ test "redact: oversized unquoted values match one-shot across 64KiB and 8MiB bou
     check_bare_stream_parity(pem_big.into_vec(), 65_536, "[REDACTED]\nafter = 1\n", [64u64, 4096])
 }
 
+/// A value of almost 8 MiB and a run of blanks over the edge of the `MAX_LINE` window.
+fn check_blanks_at_max_line(blanks: u64) fails { std.Malformed } {
+    let big = std.bytes.Bytes.with_capacity(8_387_591 + blanks)
+    big.push_str("TOKEN=")
+    push_repeat(mut big, 'q', 8_387_578)
+    push_repeat(mut big, ' ', blanks)
+    big.push_str("DEBUG=1")
+    let want = std.bytes.Bytes.with_capacity(23 + blanks)
+    want.push_str("TOKEN=[REDACTED]")
+    push_repeat(mut want, ' ', blanks)
+    want.push_str("DEBUG=1")
+    check_bare_stream_parity(big.into_vec(), bsafe.redact.MAX_LINE, want.to_str()?, [65_536u64, 10_000_000])
+}
+
+// Two tests, because each reads 8 MiB three times and a test may take 30 seconds on a slow machine.
+test "redact: 1018 blanks at the 8 MiB window preserve trailing text" { check_blanks_at_max_line(1018)? }
+test "redact: 5000 blanks at the 8 MiB window preserve trailing text" { check_blanks_at_max_line(5000)? }
+
 test "redact: oversized bare values with long whitespace runs preserve trailing text and bound memory" {
     // 1. Exact Stress Test #5 boundary repros (1017, 1018, 1024, 1025, 5000 spaces) at 64 KiB window.
     for (q_len, sp_len, chunks) in [
@@ -1237,7 +1349,7 @@ test "redact: oversized bare values with long whitespace runs preserve trailing 
     }
 
     // 2. Exact 32 KiB (32,768) whitespace boundary preserves DEBUG=1; 32,769 and 100,000 fail closed identically
-    //    in both one-shot and streaming, plus 8 MiB MAX_LINE window repros (1018 and 5000 spaces).
+    //    in both one-shot and streaming. The 8 MiB MAX_LINE window has the tests above.
     let max_ws = std.bytes.Bytes.with_capacity(100_000)
     max_ws.push_str("TOKEN=")
     push_repeat(mut max_ws, 'q', 64_506)
@@ -1256,19 +1368,6 @@ test "redact: oversized bare values with long whitespace runs preserve trailing 
         push_repeat(mut over_ws, ' ', sp_len)
         over_ws.push_str("DEBUG=1")
         check_bare_stream_parity(over_ws.into_vec(), 65_536, "TOKEN=[REDACTED]", [4093u64, 65_536, 200_000])
-    }
-
-    for (q_len, sp_len) in [(8_387_578u64, 1018u64), (8_387_578u64, 5000u64)] {
-        let big = std.bytes.Bytes.with_capacity(6 + q_len + sp_len + 7)
-        big.push_str("TOKEN=")
-        push_repeat(mut big, 'q', q_len)
-        push_repeat(mut big, ' ', sp_len)
-        big.push_str("DEBUG=1")
-        let big_want = std.bytes.Bytes.with_capacity(16 + sp_len + 7)
-        big_want.push_str("TOKEN=[REDACTED]")
-        push_repeat(mut big_want, ' ', sp_len)
-        big_want.push_str("DEBUG=1")
-        check_bare_stream_parity(big.into_vec(), bsafe.redact.MAX_LINE, big_want.to_str()?, [65_536u64, 10_000_000])
     }
 
     // 3. Second secret AFTER long whitespace run MUST be redacted while trailing DEBUG=1 is preserved.

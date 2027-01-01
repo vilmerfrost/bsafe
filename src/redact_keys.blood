@@ -23,6 +23,10 @@ const PASS_OWNERS: [str; 28] = [
     "db", "database", "sql", "mysql", "pg", "postgres", "mongo", "redis", "rabbitmq", "amqp", "ldap", "smtp", "imap", "mail",
     "email", "ftp", "sftp", "ssh", "http", "proxy", "user", "admin", "root", "auth", "login", "key", "keystore", "app",
 ]
+/// `<word>_pat` that is a personal access token. `glob_pat` and `file_pat` are patterns.
+const PAT_OWNERS: [str; 13] = ["github", "gh", "ghe", "ghcr", "gitlab", "gl", "git", "azure", "ado", "devops", "databricks", "snowflake", "airtable"]
+/// `<word>_auth` that holds a login and not a setting: `BASIC_AUTH`, `X-Auth`.
+const AUTH_OWNERS: [str; 2] = ["basic", "x"]
 const TOKENS_OWNERS: [str; 7] = ["auth", "access", "api", "refresh", "bearer", "session", "secret"]
 /// Last words that make a name harmless: it tells about a secret and does not hold one.
 const HARMLESS_ENDS: [str; 114] = [
@@ -92,6 +96,8 @@ priv fn classify_words(all: Vec<str>) -> KeyClass {
     if one_of(last, HARMLESS_ENDS) { return .Plain }
     if last == "pass" { return if n == 1 || one_of(before, PASS_OWNERS) { .Secret } else { .Plain } }
     if last == "pwd" || last == "pw" { return .Secret }
+    if last == "pat" && one_of(before, PAT_OWNERS) { return .Secret }
+    if last == "auth" && one_of(before, AUTH_OWNERS) { return .Secret }
     if last == "signature" && n > 1 && all[0] == "x" { return .Secret }
     for i in 0..n {
         let word = all[i].clone()

@@ -1,7 +1,10 @@
 # bsafe
 
-The Blood tools share `bsafe` 0.4.0. It uses pure Blood `0.0.30`, has no dependencies or program, and needs
-only the `.Fs` capability. Dependency grants for 0.2.0 and 0.3.0 still work, and no earlier function has changed.
+The Blood tools share `bsafe` 0.5.0. It uses pure Blood `0.0.30`, has no dependencies or program, and needs
+only the `.Fs` capability. Dependency grants for 0.2.0 to 0.4.0 still work, and every earlier function keeps its signature.
+
+Two things need care when you move from 0.4.0. Index files have schema 2, so an index of 0.4.0 fails `UnsupportedVersion` and
+has to be built again. `IndexLang` also names `C`, `Go` and `Rust`, so a `match` over it without `_` needs arms for them.
 
 | Module | Question |
 |---|---|
@@ -12,7 +15,8 @@ only the `.Fs` capability. Dependency grants for 0.2.0 and 0.3.0 still work, and
 | `bsafe.coverage` | Did the operation cover the requested scope and return all its results? |
 | `bsafe.handle` | How does one tool hand a result or a position to the next without a path or a secret in it? |
 | `bsafe.index` | Which files, symbols, imports and calls does this repository have, with the changes of this worktree? |
-| `bsafe.prop` | Does this law hold for random values, and what is the smallest one that breaks it? |
+| `bsafe.fabric` | What does this change reach, which tests should run, and which public names did it break? |
+| `bsafe.prop` | Does this law hold for random values, do two implementations agree, and what is the smallest value that says no? |
 
 ```blood
 namespace app
@@ -80,11 +84,13 @@ It applies the built-in rules and extra deny patterns both before and after reso
   `src/credentials.ts` and `docs/credentials.md` pass.
 - **Other secrets:** `secrets.{json,yaml,yml,toml}`, `*.secret`, `*.secrets`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`,
   `.my.cnf`, `kubeconfig`, `.kube/config`, `.docker/config.json`, `.dockercfg`, `.config/gh/hosts.yml`, `local.settings.json`,
-  service account JSON, and everything in `.ssh`, `.aws`, `.azure` and `.gnupg`. `*.pub` in `.ssh` passes, and `.ssh/config`
-  with `allow_ssh_config`.
+  service account JSON, the token stores of `gcloud` (`.config/gcloud/access_tokens.db` and `credentials.db`, with the files
+  that SQLite leaves beside them), and everything in `.ssh`, `.aws`, `.azure` and `.gnupg`. `*.pub` in `.ssh` passes, and
+  `.ssh/config` with `allow_ssh_config`.
 - **Terraform:** `terraform.tfstate`, `terraform.tfstate.*`, `*.tfvars` and `*.tfvars.json`, including auto-loaded files.
 - **Copies and other spellings:** `client.pem.bak`, `.env~`, `client.pem::$DATA`, `client.pem.`, and letters that macOS
-  takes for ASCII ones.
+  takes for ASCII ones. Names that count only in their folder have copies too: `.kube/config.bak`, `.docker/config.json~`,
+  `.config/gh/hosts.yml.old` and `.kube/.config.swp`. A copy of a whole folder, such as `.ssh.bak/`, is not seen.
 
 In `extra_deny_globs`, `*` and `?` stay in one segment and `**` crosses segments. A pattern without `/` is held against each
 segment, one with `/` against the path from the root. A pattern that matches a folder refuses what is below it.
@@ -104,7 +110,8 @@ for path in paths { if fence.is_allowed(path) { show(path) } }
 ```
 
 Both give the same verdict and the same reason for every path. `CompiledFence` keeps its own copy of the policy, so a later
-change to the policy does not reach it. `fence.policy()` lends that copy to the functions of `bsafe.pinned`.
+change to the policy does not reach it. `fence.policy()` lends that copy. To read many files, give the fence itself to
+`resolve_safe_compiled` and `read_file_safe_compiled`.
 
 Without extra patterns, a lower-case ASCII path without `\` and `..` is checked in place, without a heap allocation.
 `CompiledFence` holds to that with extra patterns too, as long as each has fewer than 64 steps (a character, `?`, `*` or `**`).
@@ -124,6 +131,8 @@ x86-64 the same rows give 5.0x, 10.4x and 12.3x.
 pub fn resolve_contained(root: str, rel_path: str) -> Contained needs { std.sys.Fs } fails { PinnedError }
 pub fn resolve_safe(policy: FencePolicy, root: str, rel_path: str) -> Contained needs { std.sys.Fs } fails { PinnedError }
 pub fn read_file_safe(policy: FencePolicy, root: str, rel_path: str, max_bytes: u64) -> SafeFile needs { std.sys.Fs } fails { PinnedError }
+pub fn resolve_safe_compiled(fence: CompiledFence, root: str, rel_path: str) -> Contained needs { std.sys.Fs } fails { PinnedError }
+pub fn read_file_safe_compiled(fence: CompiledFence, root: str, rel_path: str, max_bytes: u64) -> SafeFile needs { std.sys.Fs } fails { PinnedError }
 
 pub struct Contained { root: str, path: str, rel: str, stat: std.sys.Stat }
 pub struct SafeFile { bytes: Vec<u8>, path: str, rel: str, stat: std.sys.Stat, pin: PinKind }
@@ -138,7 +147,8 @@ pub fn PinnedError.message(e: PinnedError) -> str
 `resolve_contained` follows the path one segment at a time and refuses `..` and links that leave the root. Links that stay
 inside are followed. `resolve_safe` adds the fence, for the path as asked for and for the path it leads to, so
 `notes.txt -> .env` is refused. `read_file_safe` then opens the file and proves that it is the one that was checked. No
-error holds the path. A failure never comes with bytes.
+error holds the path. A failure never comes with bytes. The two functions that end in `_compiled` check the same and answer the
+same. They read the extra patterns once for all files and not again for each.
 
 ### What the proof is worth
 
@@ -171,7 +181,15 @@ pub fn Redactor.new() -> Redactor
 pub fn Redactor.with_max_line(bytes: u64) -> Redactor
 pub fn Redactor.feed(mut r: Redactor, chunk: [u8], mut out: std.bytes.Bytes)
 pub fn Redactor.finish(mut r: Redactor, mut out: std.bytes.Bytes)
+
+pub fn redact_with_report(s: str) -> RedactReport
+pub struct RedactReport { text: str, changed: bool, redactions: u64, kinds: Vec<RedactKind> }
+pub enum RedactKind { PrivateKey, UrlPassword, Token, Value }
+pub fn RedactKind.label(kind: RedactKind) -> str
 ```
+
+`redact_with_report` gives the text of `redact`, and says which rules found something and how many marks they left. Two secrets
+behind one mark count once, and a mark that was there before does not count. The report holds no part, length or place of a secret.
 
 For a stream, `feed` takes chunks cut anywhere and `finish` ends it. Output comes one line late or more, because a secret
 must be seen whole. Above its default 8 MiB limit (or any `with_max_line` of at least 64 KiB), `Redactor` flushes longer
@@ -184,7 +202,8 @@ Smaller explicit `with_max_line` limits (below 64 KiB) fail closed and replace a
 
 - **Private keys:** PEM and PGP blocks, also without their end, without their beginning, in a diff, or in one JSON string.
 - **URLs:** the password in `scheme://user:password@host`, up to the last `@`.
-- **Tokens:** AWS, GitHub, GitLab, OpenAI and Anthropic, Stripe, Google, npm, PyPI and Hugging Face shapes, JWTs,
+- **Tokens:** AWS, GitHub, GitLab, OpenAI and Anthropic, Stripe, Google, npm, PyPI, Hugging Face, DigitalOcean (`dop_v1_`,
+  `doo_v1_`, `dor_v1_`), SendGrid (`SG.`), HashiCorp Vault (`hvs.`, `hvb.`, `hvr.`) and age (`AGE-SECRET-KEY-`) shapes, JWTs,
   and `Bearer <token>`. Slack prefixes include `xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `xoxs-`, `xoxc-`, `xoxd-`, `xoxe-`,
   `xoxe.` and `xapp-` with at least eight token characters after the prefix.
 - **Values under a secret name:** `.env`, YAML with blocks, JSON (also escaped), XML, command-line flags, query strings,
@@ -193,7 +212,8 @@ Smaller explicit `with_max_line` limits (below 64 KiB) fail closed and replace a
   closing quote when quoted, as in `curl -H "Authorization: ..."` or JSON), including the scheme — so
   `Authorization: Bearer ...` becomes `Authorization: [REDACTED]`.
 
-Names are judged by their words, so `comment`, `author_id`, `public_key`, `token_count` and `max_tokens` stay.
+Names are judged by their words, so `comment`, `author_id`, `public_key`, `token_count` and `max_tokens` stay. `github_pat`,
+`GITLAB_PAT`, `BASIC_AUTH` and `X-Auth` are secret, and `glob_pat` is not.
 
 ### Limits
 
@@ -312,9 +332,11 @@ changed byte is refused. The limit is `MAX_ENVELOPE_BYTES`, 8 MiB.
   It also replaces absolute home paths with `[HOME]`, as `strip_home_paths` does. `decode_envelope` refuses an export.
 
 `strip_home_paths` knows `/Users/<name>`, `/home/<name>`, `/root`, `C:\Users\<name>` and `~name/`, also percent-encoded, with
-doubled separators, or as a folder name like `-Users-<name>-src`. The path goes to its end. A relative path such as
-`src/home/index.ts` stays. The [limits of `redact`](#limits) hold here too: a secret with no known shape and no telling name is
-not found.
+doubled separators, in a `file:` URL, or as a folder name like `-Users-<name>-src`. The path goes to its end. What only looks
+like a home folder stays: a relative path such as `src/home/index.ts`, a folder further inside such as `/var/www/users/alice`,
+and a URL with a host such as `https://example.com/users/alice`. In the query of such a URL, a value that is a home path goes
+all the same: `?file=/Users/<name>/x`. The [limits of `redact`](#limits) hold here too: a secret with no known shape and no
+telling name is not found.
 
 ### Cursors
 
@@ -397,8 +419,10 @@ comments, and never fails or panics on arbitrary bytes or broken syntax. It cove
 anywhere, triple-quoted strings, raw strings and Python 3.12 PEP 701 f-strings), JavaScript/TypeScript/JSX/TSX/Vue
 scripts (regex literals vs division and template literals), Blood (raw strings and nested block comments), Go (backtick
 raw strings, runes and `//`/`/* */` comments), Rust (raw/byte/C strings, nested block comments and char literals vs
-lifetimes) and Shell (quotes, `#` comments and heredocs). Each token carries precomputed `mate` (matching bracket index)
-and `up` (enclosing open-bracket index) links for `O(1)` bracket matching and scope popping.
+lifetimes) and Shell (quotes, escapes, `#` comments and heredocs). A byte order mark at the
+beginning is skipped. The extractor below reads C with rules of its own, which `LexLang` does not offer. Each token carries
+precomputed `mate` (matching bracket index) and `up` (enclosing open-bracket index) links for `O(1)` bracket matching and
+scope popping.
 
 `extract_file_facts` gives `.None` for a path that the default `bsafe.fence` refuses, and for one that is absolute or holds `..`,
 an empty segment, `\` or a control character. A binary file, a file over 4 MiB and an unknown language give an entry without
@@ -410,6 +434,9 @@ are redacted. In Python, `is_pub` is false for a function, class or constant who
 | Blood | functions, methods, structs, enums, traits, services, constants, types, tests | `Dep` in `package.blood` |
 | Python | functions, methods, classes, upper-case constants, `test_*`, routes from decorators | `import`, `from`, relative ones resolved |
 | TypeScript, JavaScript | functions, arrow functions, methods, classes, interfaces, enums, types, constants, tests, router calls | `import`, `export from`, `require`, relative ones resolved |
+| Go | functions, methods, structs, interfaces and their methods, types, constants, variables, `Test*` in `_test.go` | `import`, also in a list |
+| Rust | functions, methods of `impl` and `trait`, structs, enums, traits, constants, types, modules, macros, `#[test]` | `use` with one edge for each name, `mod x;`, `extern crate` |
+| C and its headers | functions, prototypes in a header, structs, enums, typedefs, constants, `#define` with a value | `#include`, `"../x.h"` resolved |
 | Vue | the component, and its scripts as TypeScript | as TypeScript |
 | SQL | tables, views, functions, triggers, types, indexes | none |
 | Shell | functions | `source` |
@@ -422,7 +449,20 @@ function that answers. `Sql` goes to a table, also from SQL in a string. `Queue`
 It matches shapes and does not resolve names or types, so treat the result as a map and not as proof. It does not see
 routes that are put together at run time, or component use in templates, and it may take text in JSX for a call.
 Two other parsers served as a check. Name and line range agree with Python's `ast` for all 64,392 functions and classes of one
-code base, and with the TypeScript compiler for 4,695 of 4,696 declarations in two others.
+code base, and with the TypeScript compiler for 4,695 of 4,696 declarations in two others. For Go, Rust and C it was
+tree-sitter on public packages:
+
+| | Files | Functions in tree-sitter | Same lines here | Only here |
+|---|---|---|---|---|
+| Go | 633 | 1,826 | 1,826 | 0 |
+| Rust | 588 | 7,732 | 7,732 | 262, in macros that tree-sitter does not read |
+| C | 691 | 1,692 | 1,645 | 21 |
+
+The differences in C that were looked at are C++ in a `.c` file, macros at the top of a declaration, and one body under two
+heads in `#if` and `#else`.
+
+Paths are written with dots in all languages: `net::http::get` is `net.http.get`, and `a->b` is `a.b`. In a Vue file, a
+`<script>` in a comment or a string is not taken for one.
 
 ### Files
 
@@ -434,15 +474,24 @@ pub fn read_overlay(dir: str, worktree_hash: str) -> WorktreeOverlay needs { std
 pub fn CodeSnapshot.from_facts(commit_sha: str, tree_hash: str, built_epoch_ms: u64, move facts: Vec<FileFacts>) -> CodeSnapshot
 pub fn WorktreeOverlay.from_facts(worktree_hash: str, base_commit_sha: str, built_epoch_ms: u64, move added: Vec<FileFacts>, move modified: Vec<FileFacts>, move deleted_paths: Vec<str>) -> WorktreeOverlay
 pub fn WorktreeOverlay.empty(worktree_hash: str, base_commit_sha: str) -> WorktreeOverlay
+pub fn WorktreeOverlay.upsert_file(mut o: WorktreeOverlay, move facts: FileFacts)
+pub fn WorktreeOverlay.delete_file(mut o: WorktreeOverlay, rel_path: str)
 pub fn worktree_hash(worktree_path: str) -> str
 pub fn snapshot_path(dir: str) -> str
 pub fn overlay_path(dir: str, worktree_hash: str) -> str fails { IndexErr }
 pub enum IndexErr { Missing, Corrupt, UnsupportedVersion { got: u64 }, StaleOverlay, BadWorktreeHash, Invalid { why: str }, Io { kind: std.sys.IoKind } }
 ```
 
+After one file changes, `upsert_file` puts its new facts into the overlay and `delete_file` takes a file out. The result is that
+of an overlay that is built again from all changed files.
+
 The files are `<dir>/snapshot.bidx` and `<dir>/wt-<worktree_hash>.overlay.bidx`. Each begins with `BIDX1`, a schema number, the
 kind of file and the lengths of two sections, and ends with an XXH64 of everything before it. One section holds numbers, the other
 each different text once. The same facts give the same bytes. The lists are stored in the order in which they are searched.
+
+This version writes and reads schema 2, also called BIDX2. An index of schema 1 knows nothing of C, Go and Rust, so it is refused
+with `UnsupportedVersion { got: 1 }`. The first five characters stay `BIDX1`, so that `bsafe` 0.4.0 answers `UnsupportedVersion`
+to a new file and not `Corrupt`.
 
 A writer renames a finished file into place, so there is no lock to wait for: a reader gets the old index or the new one, whole.
 When two writers finish at once, the last one wins. There is no `fsync`, because the index can always be built again.
@@ -459,6 +508,7 @@ pub fn MergedIndexView.find_symbols(v: MergedIndexView, name_or_prefix: str) -> 
 pub fn MergedIndexView.find_callers(v: MergedIndexView, callee_name: str) -> Vec<view CallEdge>
 pub fn MergedIndexView.find_importers(v: MergedIndexView, target: str) -> Vec<view ImportEdge>
 pub fn MergedIndexView.file_symbols(v: MergedIndexView, rel_path: str) -> Vec<view SymbolEntry>
+pub fn MergedIndexView.enclosing_symbol(v: MergedIndexView, rel_path: str, line: u64) -> Option<view SymbolEntry>
 pub fn MergedIndexView.file(v: MergedIndexView, rel_path: str) -> Option<view FileEntry>
 pub fn MergedIndexView.stats(v: MergedIndexView) -> IndexStats
 ```
@@ -471,6 +521,9 @@ another commit fails with `StaleOverlay`.
 - `find_symbols` takes a name or its beginning, exact names first. `Fence.check` also finds `app.fence.Fence.check_path`.
 - `find_callers("check_path")` finds `fence.check_path()` too. With a dot, only calls written with at least that much count.
 - `find_importers` takes a module or a file: `src/util.ts` finds `./util` and `@/util`, and `app/db.py` finds `from app.db import x`.
+  `net/src/http.rs` finds `crate::http::get` and `net::http::get`. A Go file finds the imports of its folder. A C file finds each
+  `#include` that is an end of its path, so `util.h` may also belong to another folder.
+- `enclosing_symbol` gives the innermost symbol around a line, such as the one of a compiler message or a diff.
 
 ### Time
 
@@ -481,6 +534,56 @@ another commit fails with `StaleOverlay`.
 | Measured, 3,082 files with 1,005,304 lines, 19 MB index | 0.9 s, files already in memory | 90 ms, index already in memory, no queries |
 
 Measured with `blood test --release` on an Apple silicon Mac.
+
+## `bsafe.fabric`
+
+What a change reaches. It reads the calls of an index backwards, also from one language to another: from a table to the SQL that
+names it, from a handler to its route, and from a route to the `fetch` of a screen.
+
+```blood
+let q = bsafe.fabric.FabricQuery.from_overlay(overlay)
+let broken = bsafe.fabric.contract_diff(snap, overlay)?
+let view = bsafe.index.merge_snapshot_and_overlay(move snap, move overlay)?
+for t in bsafe.fabric.affected_tests(view, q).tests { run(t.file_path, t.qualified_name) }
+// Who still uses what is gone or different?
+let users = bsafe.fabric.affected_symbols(view, bsafe.fabric.FabricQuery { symbols: broken.broken_names(), max_depth: 1 })
+```
+
+```blood
+pub struct FabricQuery { symbols: Vec<str> = [], files: Vec<str> = [], max_depth: u64 = 16, max_results: u64 = 1000 }
+pub fn FabricQuery.from_overlay(overlay: WorktreeOverlay) -> FabricQuery
+pub fn affected_symbols(v: MergedIndexView, q: FabricQuery) -> Affected
+pub fn affected_tests(v: MergedIndexView, q: FabricQuery) -> AffectedTests
+pub fn contract_diff(base: CodeSnapshot, overlay: WorktreeOverlay) -> ContractDiff fails { IndexErr }
+
+pub struct Affected { symbols: Vec<AffectedSymbol>, is_cut: bool }
+pub struct AffectedSymbol { qualified_name, kind, file_path, start_line, end_line, is_test, depth, cause, edge, by_name_only }
+pub struct AffectedTests { tests: Vec<AffectedSymbol>, files: Vec<str>, importing_files: Vec<str>, is_cut: bool }
+pub enum ContractChange { Added, Removed, Changed, Moved }
+pub struct ContractItem { change, kind, qualified_name, file_path, line, before, after, old_path }
+pub struct ContractDiff { items: Vec<ContractItem> }
+pub fn ContractDiff.is_breaking(d: ContractDiff) -> bool
+pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str>
+```
+
+- **A query** names symbols as the index does (`save`, `Store.save`), routes (`/users/{id}`, `GET /users/{id}`) and files. The
+  name of a removed function still finds the calls that are left.
+- **`affected_symbols`** lists the nearest first. `depth` 0 is what the query named. `cause` and `edge` say which call led there.
+- **`affected_tests`** keeps two lists apart: tests that reach the change through calls, and test files that only import it.
+- **`contract_diff`** compares public symbols, routes and tables of the changed files. An overlay for another commit fails
+  `StaleOverlay`.
+- **`is_cut`** says that `max_depth` or `max_results` left something out. Then the list is no proof that nothing else is reached.
+
+No file is read again. In an index of 1,200 files each question takes less than 1 ms on an Apple silicon Mac, and a test holds it
+to 2 ms.
+
+### What it does not see
+
+- Calls are matched by name and not resolved. `by_name_only` marks a result for which only the last name fits, so it may be wrong.
+- A test that uses a fixture by its parameter, or that starts a program, is not found. Run all tests before a release.
+- A route whose path is put together from parts in other places is not matched.
+- Signatures hide the text of strings and end after 240 bytes, and a table has only its name. So a new default text, a change far
+  behind in a long signature, or a new column is no change of contract.
 
 ## `bsafe.prop`
 
@@ -497,7 +600,7 @@ That is seed 1, 200 runs and texts of up to 100 bytes. A failure names all it ta
 
 ```text
 property "no SECRET" failed: SECRET is there
-  seed=1 run=0 shrink_steps=5 shrink_tries=42
+  seed=1 run=0 shrink_steps=6 shrink_tries=64
   minimal:  "SECRET"
   original: "...200 bytes..."
 ```
@@ -535,6 +638,38 @@ pub fn Rng.for_run(seed: u64, run: u64) -> Rng
   no smaller value and no seed in the output.
 - No runs prove nothing: `assert_prop` fails for `runs: 0`.
 
+### Two implementations
+
+```blood
+pub fn check_differential<T, R>(name: str, seed: u64, runs: u64, gen: |mut Rng| -> T, shrink: |T, u64| -> Option<T>, left: |T| -> R, right: |T| -> R) -> PropResult<T>
+```
+
+`check_differential` holds a fast version against a plain one, or a new one against the old. A failure shows the smallest value for
+which they differ and what each side made of it.
+
+```blood
+test "the new parser reads what the old one reads" {
+    bsafe.prop.assert_prop(bsafe.prop.check_differential("argv", 1, 500, { mut r => r.shell_command(6, false) }, bsafe.prop.shrink_shell_command,
+        { c => old_argv(c.text()) }, { c => new_argv(c.text()) }))
+}
+```
+
+### Values with a shape
+
+Each of these also knows what is true of it, so a law can hold a parser against the truth.
+
+| On a `mut` Rng | Value | What it knows | Shrinker |
+|---|---|---|---|
+| `json(depth, max_items)` | `JsonNode` | `text()` | `shrink_json` |
+| `shell_word(globs)` | `ShellWord` | `text()`, `value()`, `has_glob()` | `shrink_shell_word` |
+| `shell_command(max_words, globs)` | `ShellCommand` in wrappers such as `sudo`, `env`, `timeout` and `sh -c` | `text()`, `argv()`, `outer_argv()` | `shrink_shell_command` |
+| `shell_script(max_commands, globs)` | `ShellScript` with `&&`, `\|\|`, `\|`, `;` and line ends | `text()` | `shrink_shell_script` |
+| `tree_ops(max, text)` | `Vec<TreeOp>`: write, remove and rename files | `FileTree.apply(op)`, `paths()`, `text(path)` | `shrink_tree_ops` |
+| `path_case()` | `PathCase`: a home path, or a link that only looks like one | `text()`, `is_home`, `name` | `shrink_path_case` |
+| `code_file(lang, max_functions)` | `CodeFile` in Blood, Python, TypeScript, JavaScript, Vue, Go, Rust, C or Shell | `path()`, `text()`, `declared()`, `called()` | `shrink_code_file` |
+
+`identifier()` gives a plain name, and `shell_quoted(text)` puts a text in single quotes for a shell.
+
 ## Develop
 
 ```sh
@@ -543,6 +678,7 @@ blood test --seeds 3000 -k "redact: no part"   # random passwords and keys cut a
 blood test --seeds 1000 -k "fence parity"      # random paths and patterns against the fence of 0.1.0
 BLOOD_NO_VERDICT_CACHE=1 blood test -k "fixture: 2000" --show-output
 BLOOD_NO_VERDICT_CACHE=1 blood test -k "time: 200" --release --show-output   # the time of the index
+BLOOD_NO_VERDICT_CACHE=1 blood test -k "time: a change" --show-output   # the time of the questions about a change
 blood bench -k fence
 bsynth scan --repo . --json
 ```

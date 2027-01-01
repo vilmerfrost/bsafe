@@ -23,6 +23,9 @@ pub fn language_of(rel_path: str) -> IndexLang {
         "sql" => .Sql,
         "sh" | "bash" | "zsh" => .Shell,
         "md" | "mdx" | "markdown" => .Markdown,
+        "c" | "h" => .C,
+        "go" => .Go,
+        "rs" => .Rust,
         _ => .Other,
     }
 }
@@ -62,7 +65,8 @@ priv fn module_path(path: str) -> str {
 // ---- One file
 
 /// A symbol that is still open. `rows` are the symbols that end where it ends.
-priv struct Scope { name: str, holder: bool, body: u64, end: u64, col: u64, row: u64, rows: u64 }
+/// `module` marks a Rust `mod`.
+priv struct Scope { name: str, holder: bool, body: u64, end: u64, col: u64, row: u64, rows: u64, module: bool = false }
 
 priv struct Ctx {
     path: str, lang: IndexLang, is_test: bool, module: str,
@@ -91,6 +95,9 @@ pub fn extract_file_facts(rel_path: str, content: [u8], size_bytes: u64, mtime_n
         .Sql => read_sql(mut c, lex(content, .Sql, 1)),
         .Shell => read_shell(mut c, lex(content, .Shell, 1)),
         .Markdown => read_markdown(mut c, content, lines),
+        .C => read_c(mut c, lex(content, .C, 1)),
+        .Go => read_go(mut c, lex(content, .Go, 1)),
+        .Rust => read_rust(mut c, lex(content, .Rust, 1)),
         .Other => (),
     }
     let Ctx { symbols, imports, calls, .. } = move c
@@ -220,10 +227,14 @@ priv fn close_scopes(mut c: Ctx, i: u64) {
 
 priv fn line_at(code: Code, i: u64) -> u64 { code.toks[std.num.min(i, code.toks.len() - 1)].last_line }
 
+/// How far a declaration is read ahead for its body or its end. A bracket counts as one step, whatever is in it.
+const MAX_AHEAD: u64 = 2000
+
 /// The last token of a declaration without a body: before `;`, or before a line that does not go on with it.
 priv fn statement_end(code: Code, from: u64) -> u64 {
     let k = from
-    while k < code.toks.len() {
+    for _ in 0..MAX_AHEAD {
+        if k >= code.toks.len() { break }
         let t = code.toks[k]
         if t.kind == .Mark && t.ch == ';' { return k }
         if t.kind == .Mark && t.mate < k { return k - 1 }
@@ -236,7 +247,7 @@ priv fn statement_end(code: Code, from: u64) -> u64 {
         }
         k = over(code, k)
     }
-    code.toks.len() - 1
+    k - 1
 }
 
 // ---- Calls
@@ -516,7 +527,8 @@ priv fn read_blood_symbol(mut c: Ctx, code: Code, i: u64) -> bool {
 /// The `{` of a body, past the braces of `needs`, `fails`, `from` and `ensures`. `.None` for a declaration without one.
 priv fn blood_body(code: Code, from: u64) -> Option<u64> {
     let k = from
-    while k < code.toks.len() {
+    for _ in 0..MAX_AHEAD {
+        if k >= code.toks.len() { break }
         let t = code.toks[k]
         if t.kind == .Mark {
             if t.ch == '{' { return .Some(k) }
@@ -867,16 +879,82 @@ priv fn js_body(code: Code, from: u64) -> Option<u64> {
     .None
 }
 
+/// Whether the tag at `at` is `word` and not one with a longer name.
+priv fn is_script_tag(s: [u8], at: u64, word: str) -> bool {
+    let end = at + word.len()
+    end <= s.len() && std.bytes.eq_ignore_ascii_case(s, at, end, word) && (end == s.len() || s[end] <= ' ' || s[end] == '>' || s[end] == '/')
+}
+
+/// Past the `>` of the tag at `at`. One in a quoted attribute does not count: `generic="T extends Map<K, V>"`.
+priv fn tag_end(s: [u8], at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s[i] != '>' {
+        if s[i] == '"' || s[i] == '\'' {
+            let close = std.bytes.find_byte(s, i + 1, s.len(), s[i])
+            // A quote that never closes is a slip: the first `>` has to do.
+            if close == s.len() { return std.num.min(std.bytes.find_byte(s, at, s.len(), '>') + 1, s.len()) }
+            i = close
+        }
+        i += 1
+    }
+    std.num.min(i + 1, s.len())
+}
+
+/// Where `</script` ends the script that begins at `from`. One in a string does not. One in a comment does, as it does for a
+/// browser. When only strings hold one, a quote was not what it seemed, and the first counts.
+priv fn script_end(s: [u8], from: u64) -> u64 {
+    let n = s.len()
+    let first = n
+    let no_tick = false
+    let i = from
+    while i < n {
+        let b = s[i]
+        if b == '<' {
+            if is_script_tag(s, i, "</script") { return i }
+            i += 1
+        } else if b == '/' && (starts_at(s, i, "//") || starts_at(s, i, "/*")) {
+            let end = if s[i + 1] == '/' { std.bytes.find_byte(s, i, n, '\n') } else { std.num.min(std.bytes.find(s, i + 2, n, "*/") + 2, n) }
+            let close = script_tag_in(s, i, end)
+            if close < end { return close }
+            i = end
+        } else if b == '"' || b == '\'' || (b == '`' && !no_tick) {
+            let close = i + 1
+            while close < n && s[close] != b && (b == '`' || s[close] != '\n') { close += if s[close] == '\\' { 2 } else { 1 } }
+            if close >= n || s[close] != b { if b == '`' { no_tick = true }; i += 1; continue }
+            if first == n { first = script_tag_in(s, i, close); if first == close { first = n } }
+            i = close + 1
+        } else {
+            i += if b == '\\' { 2 } else { 1 }
+        }
+    }
+    first
+}
+
+/// The first `</script` in `s[from..to]`, or `to`.
+priv fn script_tag_in(s: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to {
+        i = std.bytes.find(s, i, to, "</")
+        if i == to || is_script_tag(s, i, "</script") { return i }
+        i += 2
+    }
+    to
+}
+
 /// The component itself, and the facts of its scripts with the lines of the file.
 priv fn read_vue(mut c: Ctx, content: [u8], lines: u64) {
     let stem = std.path.file_name(module_path(c.path)) ?? c.path.clone()
     add_symbol(mut c, stem.clone(), stem.clone(), .Class, 1, lines, "", true)
     let at: u64 = 0
     while at < content.len() {
-        let open = std.bytes.find(content, at, content.len(), "<script")
+        let open = std.bytes.find_byte(content, at, content.len(), '<')
         if open == content.len() { return }
-        let from = std.num.min(std.bytes.find_byte(content, open, content.len(), '>') + 1, content.len())
-        let to = std.bytes.find(content, from, content.len(), "</script")
+        if starts_at(content, open, "<!--") { at = std.num.min(std.bytes.find(content, open + 4, content.len(), "-->") + 3, content.len()); continue }
+        if !is_script_tag(content, open, "<script") { at = open + 1; continue }
+        let from = tag_end(content, open)
+        // `<script src="./x.ts" />` has no content.
+        if from >= 2 && content[from - 1] == '>' && content[from - 2] == '/' { at = from; continue }
+        let to = script_end(content, from)
         c.scopes.clear()
         c.module = stem.clone()
         let line = 1 + std.bytes.count_byte(content[0..from], '\n')
@@ -1014,7 +1092,7 @@ priv fn read_markdown(mut c: Ctx, content: [u8], lines: u64) {
     // The open headings: level and place in the list.
     let open: Vec<(u64, u64)> = []
     let fence: u8 = 0
-    let at: u64 = 0
+    let at = bom_end(content)
     let line: u64 = 0
     while at < content.len() {
         let end = std.bytes.find_byte(content, at, content.len(), '\n')

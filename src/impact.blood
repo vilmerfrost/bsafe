@@ -1,0 +1,519 @@
+namespace bsafe.fabric
+
+// What a change reaches: the calls of an index read backwards, over the borders between languages. A table leads to the SQL
+// that names it, a handler to its route, and a route to the `fetch` of a screen. Everything comes from the lists that the
+// index keeps in order, so no file is read again and nothing is lexed. Pure: no services.
+
+/// Where to begin and how far to go. A symbol is named as in the index (`save`, `Store.save`, `app.db.Store.save`), a route as
+/// `/users/{id}` or `GET /users/{id}`. A name that is in no file any more, such as that of a removed function, still finds the
+/// calls that are left. A file stands for everything in it.
+@derive(Eq, Show)
+pub struct FabricQuery { symbols: Vec<str> = [], files: Vec<str> = [], max_depth: u64 = 16, max_results: u64 = 1000 }
+
+/// The files that an overlay brings or takes away.
+pub fn FabricQuery.from_overlay(overlay: bsafe.index.WorktreeOverlay) -> FabricQuery {
+    let q = FabricQuery {}
+    for f in overlay.added_files { q.files.push(f.rel_path.clone()) }
+    for f in overlay.modified_files { q.files.push(f.rel_path.clone()) }
+    for p in overlay.deleted_paths { q.files.push(p.clone()) }
+    q
+}
+
+/// One thing that a change reaches. `depth` 0 is what the query named, and 1 is what calls that.
+@derive(Eq, Show)
+pub struct AffectedSymbol {
+    /// Empty for a call that stands in no symbol. `start_line` is then the line of the call.
+    qualified_name: str, kind: bsafe.index.SymbolKind, file_path: str, start_line: u64, end_line: u64, is_test: bool, depth: u64,
+    /// The name of what it calls, one step nearer to the change, and how. Both are empty at depth 0.
+    cause: str, edge: Option<bsafe.index.EdgeKind>,
+    /// Somewhere on the way only the last name tied a call to its target: other symbols have that name too, or the call names
+    /// an owner that is not the one of the symbol. Such a result may be wrong.
+    by_name_only: bool,
+}
+
+/// `is_cut` says that `max_depth` or `max_results` left something out.
+@derive(Eq, Show)
+pub struct Affected { symbols: Vec<AffectedSymbol> = [], is_cut: bool = false }
+
+/// `tests` are test functions and blocks that reach the change through calls, and `files` the files of those and of other test
+/// code that does. `importing_files` are more test files, which only import a changed file, directly or through others.
+@derive(Eq, Show)
+pub struct AffectedTests { tests: Vec<AffectedSymbol> = [], files: Vec<str> = [], importing_files: Vec<str> = [], is_cut: bool = false }
+
+// ---- Names
+
+/// TypeScript, JavaScript and Vue call each other by name. Every other language keeps to itself.
+priv fn family(lang: bsafe.index.IndexLang) -> bsafe.index.IndexLang { match lang { .JavaScript | .Vue => .TypeScript, _ => lang } }
+
+/// The path in `/users`, `GET /users` and `/users?page=2`, or nothing. A view, because a walk asks this for every call of a route.
+priv fn route_path(name: str) -> [u8] from { name } {
+    let s: [u8] = name
+    let from: u64 = 0
+    while from < s.len() && std.text.is_ascii_upper(s[from]) { from += 1 }
+    if from > 0 && from < s.len() && s[from] == ' ' { from += 1 } else { from = 0 }
+    if from >= s.len() || s[from] != '/' { return s[0..0] }
+    let end = from
+    while end < s.len() && s[end] != '?' && s[end] != '#' { end += 1 }
+    s[from..end]
+}
+
+/// Whether a segment stands for any value: `{id}`, `:id`, `<int:id>`, `[id]`, `*` and `$id`.
+priv fn is_open(part: [u8]) -> bool { part.len() > 0 && (part[0] == '{' || part[0] == ':' || part[0] == '<' || part[0] == '[' || part[0] == '*' || part[0] == '$') }
+
+/// Whether `a` and `b` can be the same path, segment by segment. A `/` at the end does not count.
+priv fn is_same_route(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0
+    let k: u64 = 0
+    loop {
+        while i < a.len() && a[i] == '/' { i += 1 }
+        while k < b.len() && b[k] == '/' { k += 1 }
+        if i == a.len() || k == b.len() { return i == a.len() && k == b.len() }
+        let i_end = i
+        let k_end = k
+        while i_end < a.len() && a[i_end] != '/' { i_end += 1 }
+        while k_end < b.len() && b[k_end] != '/' { k_end += 1 }
+        if !is_open(a[i..i_end]) && !is_open(b[k..k_end]) && !std.bytes.eq(a[i..i_end], b[k..k_end]) { return false }
+        i = i_end
+        k = k_end
+    }
+}
+
+/// How many segments a route has, and a hash of each of the first four. An open one is 0. Two routes that can be the same path
+/// have keys that fit, so a walk looks at the texts of few pairs only.
+@derive(Copy)
+priv struct RouteKey { parts: u64, sums: [u64; 4] }
+
+priv fn route_key(path: [u8]) -> RouteKey {
+    let key = RouteKey { parts: 0, sums: [0, 0, 0, 0] }
+    let i: u64 = 0
+    loop {
+        while i < path.len() && path[i] == '/' { i += 1 }
+        if i == path.len() { return key }
+        let from = i
+        while i < path.len() && path[i] != '/' { i += 1 }
+        if key.parts < 4 && !is_open(path[from..i]) { key.sums[key.parts] = std.hash.xxh64(path[from..i], 0) | 1 }
+        key.parts += 1
+    }
+}
+
+priv fn fits(a: RouteKey, b: RouteKey) -> bool {
+    if a.parts != b.parts { return false }
+    for i in 0..4u64 { if a.sums[i] != b.sums[i] && a.sums[i] != 0 && b.sums[i] != 0 { return false } }
+    true
+}
+
+/// Whether `full` is `written`, or ends with it behind a dot.
+priv fn ends_as(full: str, written: [u8]) -> bool {
+    let s: [u8] = full
+    if s.len() == written.len() { return std.bytes.eq(s, written) }
+    s.len() > written.len() && s[s.len() - written.len() - 1] == '.' && std.bytes.eq(s[s.len() - written.len()..], written)
+}
+
+/// The name of a call without the words that only say where to begin: `crate.net.get` is `net.get`.
+priv fn bare_call(name: str) -> [u8] from { name } {
+    let s: [u8] = name
+    for head in ["crate.", "super."] { if std.bytes.starts_with(s, head) { return s[head.len()..] } }
+    s
+}
+
+/// Whether a call names the object or the type that it stands in.
+priv fn is_own_call(name: str) -> bool {
+    for head in ["self.", "this.", "Self.", "cls."] { if name.starts_with(head) { return std.text.count(name, ".") == 1 } }
+    false
+}
+
+/// Whether an edge of this kind can lead to a symbol of that kind.
+priv fn can_reach(edge: bsafe.index.EdgeKind, kind: bsafe.index.SymbolKind) -> bool {
+    match kind {
+        .Table => edge == .Sql,
+        .Heading | .Test | .Route => false,
+        _ => edge != .Sql,
+    }
+}
+
+// ---- The walk
+
+/// What one call leads to, as far as its text and its place tell.
+@derive(Copy, Eq)
+priv enum Aim {
+    Nothing,
+    /// Any symbol with this name. `loose`: there are several, or the call names an owner that none of them has.
+    Any { loose: bool },
+    /// The symbols whose qualified name ends as the call is written.
+    Written,
+    /// Those in the file of the call, without methods: `save()` does not mean `Store.save`.
+    Here,
+    /// The symbol at this place.
+    One { place: u64 },
+}
+
+/// All calls with one last name: `calls()[from..from + aims.len()]`, and where each of them leads.
+priv struct Row { from: u64, aims: Vec<Aim> }
+
+priv struct Walk {
+    found: Vec<AffectedSymbol>,
+    /// The place in `symbols()` of each, or `NOWHERE`.
+    places: Vec<u64>,
+    seen: Set<u64>, seen_files: Set<str>, rows: Map<str, u64>, row_list: Vec<Row>,
+    /// Every call of a route, by its place in `calls()`. Filled when the walk meets its first route.
+    routes: Option<Vec<(u64, RouteKey)>>,
+    max_depth: u64, max_results: u64, is_cut: bool,
+}
+
+priv const NOWHERE: u64 = std.u64.MAX
+/// With more pairs of calls and symbols than this, a name such as `get` leads from every call to every symbol.
+const MAX_PAIRS: u64 = 50_000
+
+priv fn first_call(v: bsafe.index.MergedIndexView, last: [u8]) -> u64 {
+    let calls = v.calls()
+    bsafe.index.first_not(calls.len()) { at => std.bytes.cmp(bsafe.index.last_name(calls[at].callee_name), last) == .Less }
+}
+
+priv fn first_symbol(v: bsafe.index.MergedIndexView, name: str) -> u64 {
+    let symbols = v.symbols()
+    bsafe.index.first_not(symbols.len()) { at => std.text.cmp(symbols[at].name, name) == .Less }
+}
+
+/// Finds out once for each name where its calls lead.
+priv fn row_of(mut w: Walk, v: bsafe.index.MergedIndexView, name: str) -> u64 {
+    if w.rows.get_view_str(name) is .Some(i) { return i }
+    let symbols = v.symbols()
+    let same: Vec<u64> = []
+    let langs: Vec<bsafe.index.IndexLang> = []
+    let k = first_symbol(v, name)
+    while k < symbols.len() && symbols[k].name == name {
+        if !(symbols[k].kind is .Heading | .Test | .Route) { same.push(k); langs.push(family(bsafe.index.language_of(symbols[k].file_path))) }
+        k += 1
+    }
+    let calls = v.calls()
+    let from = first_call(v, name)
+    let row = Row { from, aims: [] }
+    let i = from
+    while i < calls.len() && std.bytes.eq(bsafe.index.last_name(calls[i].callee_name), name) {
+        row.aims.push(if row.aims.len() * same.len() > MAX_PAIRS { .Any { loose: true } } else { aim_of(calls[i], symbols, same, langs) })
+        i += 1
+    }
+    w.row_list.push(move row)
+    w.rows.insert(name.clone(), w.row_list.len() - 1)
+    w.row_list.len() - 1
+}
+
+priv fn aim_of(call: bsafe.index.CallEdge, symbols: [bsafe.index.SymbolEntry], same: [u64], langs: [bsafe.index.IndexLang]) -> Aim {
+    let lang = family(bsafe.index.language_of(call.file_path))
+    let written = bare_call(call.callee_name)
+    let has_owner = std.bytes.rfind_byte(written, '.') is .Some(_)
+    let count: u64 = 0
+    let here = false
+    let exact = false
+    for i in 0..same.len() {
+        let s = symbols[same[i]]
+        if !can_reach(call.edge_kind, s.kind) || !(langs[i] == lang || call.edge_kind is .Sql | .Queue) { continue }
+        count += 1
+        if has_owner && ends_as(s.qualified_name, written) { exact = true }
+        if !has_owner && call.edge_kind == .Direct && s.kind != .Method && s.file_path == call.file_path { here = true }
+    }
+    if exact { return .Written }
+    if here { return .Here }
+    if is_own_call(call.callee_name) {
+        // The type around the call, also from a function inside a method.
+        let holder: [u8] = call.caller_sym
+        let name = bsafe.index.last_name(call.callee_name)
+        while std.bytes.rfind_byte(holder, '.') is .Some(dot) {
+            holder = holder[0..dot]
+            for k in same {
+                let full: [u8] = symbols[k].qualified_name
+                if full.len() == dot + 1 + name.len() && full[dot] == '.' && std.bytes.starts_with(full, holder) && can_reach(call.edge_kind, symbols[k].kind) && symbols[k].file_path == call.file_path { return .One { place: k } }
+            }
+        }
+    }
+    // No symbol at all: a name that was removed, or one from a library.
+    if count == 0 && same.len() > 0 { return .Nothing }
+    .Any { loose: count != 1 || has_owner }
+}
+
+/// What the walk looks for next.
+priv struct Target { name: str, qualified_name: str, kind: Option<bsafe.index.SymbolKind>, file_path: str, place: u64, depth: u64, by_name_only: bool }
+
+priv fn route_calls(v: bsafe.index.MergedIndexView) -> Vec<(u64, RouteKey)> {
+    let calls = v.calls()
+    let out: Vec<(u64, RouteKey)> = []
+    let i = first_call(v, "/")
+    while i < calls.len() && calls[i].callee_name.starts_with("/") {
+        if calls[i].edge_kind == .Route { out.push((i, route_key(route_path(calls[i].callee_name)))) }
+        i += 1
+    }
+    out
+}
+
+/// Adds everything that calls the target.
+priv fn spread(mut w: Walk, v: bsafe.index.MergedIndexView, t: Target) {
+    if t.kind is .Some(.Heading | .Test) || w.is_cut && w.found.len() >= w.max_results { return }
+    let calls = v.calls()
+    if t.kind is .Some(.Route) {
+        if w.routes.is_none() { w.routes = .Some(route_calls(v)) }
+        let key = route_key(t.name)
+        let near: Vec<u64> = match w.routes { .Some(all) => [one.0 for one in all if fits(one.1, key)], .None => [] }
+        for i in near { if is_same_route(t.name, route_path(calls[i].callee_name)) { arrive(mut w, v, i, t, t.by_name_only) } }
+        return
+    }
+    let lang: Option<bsafe.index.IndexLang> = if t.kind is .Some(_) { .Some(family(bsafe.index.language_of(t.file_path))) } else { .None }
+    let row = row_of(mut w, v, t.name)
+    let from = w.row_list[row].from
+    for k in 0..w.row_list[row].aims.len() {
+        let call = calls[from + k]
+        let by_name = t.by_name_only
+        let hits = match w.row_list[row].aims[k] {
+            .Nothing => t.kind.is_none(),
+            .One { place } => place == t.place,
+            .Written => ends_as(t.qualified_name, bare_call(call.callee_name)),
+            .Here => t.file_path == call.file_path && !(t.kind is .Some(.Method)),
+            .Any { loose } => { if loose { by_name = true }; true },
+        }
+        if !hits { continue }
+        if t.kind is .Some(kind) && !can_reach(call.edge_kind, kind) { continue }
+        if lang is .Some(own) && !(call.edge_kind is .Sql | .Queue) && family(bsafe.index.language_of(call.file_path)) != own { continue }
+        arrive(mut w, v, from + k, t, by_name)
+    }
+}
+
+/// Adds the symbol that makes the call `i`, once.
+priv fn arrive(mut w: Walk, v: bsafe.index.MergedIndexView, i: u64, t: Target, by_name_only: bool) {
+    let call = v.calls()[i]
+    match v.caller_place(call) {
+        .Some(place) => {
+            if w.seen.contains(place) { return }
+            add(mut w, v, place, t.depth, t.qualified_name, .Some(call.edge_kind), by_name_only)
+        },
+        .None => {
+            if w.seen_files.contains(call.file_path) || !has_room(mut w, t.depth) || !bsafe.index.is_indexable(call.file_path) { return }
+            w.seen_files.insert(call.file_path.clone())
+            w.found.push(AffectedSymbol {
+                qualified_name: "", kind: .Other, file_path: call.file_path.clone(), start_line: call.line, end_line: call.line,
+                is_test: bsafe.index.is_test_path(call.file_path), depth: t.depth, cause: t.qualified_name.clone(), edge: .Some(call.edge_kind), by_name_only,
+            })
+            w.places.push(NOWHERE)
+        },
+    }
+}
+
+priv fn has_room(mut w: Walk, depth: u64) -> bool {
+    let room = depth <= w.max_depth && w.found.len() < w.max_results
+    if !room { w.is_cut = true }
+    room
+}
+
+/// Adds the symbol at `place`. An index that somebody filled by hand may hold a path that the fence refuses: it stays out.
+priv fn add(mut w: Walk, v: bsafe.index.MergedIndexView, place: u64, depth: u64, cause: str, edge: Option<bsafe.index.EdgeKind>, by_name_only: bool) {
+    let s = v.symbols()[place]
+    if w.seen.contains(place) || !has_room(mut w, depth) || !bsafe.index.is_indexable(s.file_path) { return }
+    w.seen.insert(place)
+    w.found.push(AffectedSymbol {
+        qualified_name: s.qualified_name.clone(), kind: s.kind, file_path: s.file_path.clone(), start_line: s.start_line, end_line: s.end_line,
+        is_test: s.is_test, depth, cause: cause.clone(), edge, by_name_only,
+    })
+    w.places.push(place)
+}
+
+/// Adds what the query names, and what calls the names that no symbol has.
+priv fn begin(mut w: Walk, v: bsafe.index.MergedIndexView, q: FabricQuery) {
+    let symbols = v.symbols()
+    for path in q.files {
+        // The list of a file holds views, and the walk wants places: they are where the name stands.
+        for s in v.file_symbols(path) { if s.kind != .Heading { add_entry(mut w, v, s) } }
+    }
+    for name in q.symbols {
+        if name.is_empty() { continue }
+        let route: str = std.text.from_utf8_lossy(route_path(name))
+        let key: str = if route.is_empty() { std.text.from_utf8_lossy(bsafe.index.last_name(name)) } else { route.clone() }
+        let before = w.found.len()
+        let known = false
+        let k = first_symbol(v, key)
+        while k < symbols.len() && symbols[k].name == key {
+            let s = symbols[k]
+            let fits = if route.is_empty() { s.kind != .Route && s.kind != .Heading && ends_as(s.qualified_name, name) || s.name == name } else { s.kind == .Route && (name == route || s.qualified_name == name) }
+            if fits {
+                known = true
+                add(mut w, v, k, 0, "", .None, false)
+                // A type stands for what is in it.
+                let inside = "${s.qualified_name}."
+                for m in v.file_symbols(s.file_path) { if m.qualified_name.starts_with(inside) { add_entry(mut w, v, m) } }
+            }
+            k += 1
+        }
+        if known || w.found.len() > before { continue }
+        let kind: Option<bsafe.index.SymbolKind> = if route.is_empty() { .None } else { .Some(.Route) }
+        spread(mut w, v, Target { name: key, qualified_name: name.clone(), kind, file_path: "", place: NOWHERE, depth: 1, by_name_only: false })
+    }
+}
+
+/// `add` at depth 0 for a symbol that is known by its entry.
+priv fn add_entry(mut w: Walk, v: bsafe.index.MergedIndexView, s: bsafe.index.SymbolEntry) {
+    let symbols = v.symbols()
+    let k = first_symbol(v, s.name)
+    while k < symbols.len() && symbols[k].name == s.name {
+        if symbols[k].start_line == s.start_line && symbols[k].file_path == s.file_path && symbols[k].qualified_name == s.qualified_name { add(mut w, v, k, 0, "", .None, false) }
+        k += 1
+    }
+}
+
+priv fn walk(v: bsafe.index.MergedIndexView, q: FabricQuery) -> Walk {
+    let w = Walk { found: [], places: [], seen: Set.new(), seen_files: Set.new(), rows: Map.new(), row_list: [], routes: .None, max_depth: q.max_depth, max_results: q.max_results, is_cut: false }
+    begin(mut w, v, q)
+    // The list grows while it is read, nearest first.
+    let at: u64 = 0
+    while at < w.found.len() {
+        let place = w.places[at]
+        if place != NOWHERE {
+            let s = v.symbols()[place]
+            let t = Target { name: s.name.clone(), qualified_name: s.qualified_name.clone(), kind: .Some(s.kind), file_path: s.file_path.clone(), place, depth: w.found[at].depth + 1, by_name_only: w.found[at].by_name_only }
+            spread(mut w, v, t)
+        }
+        at += 1
+    }
+    w
+}
+
+// ---- Questions
+
+/// Everything that a change to the symbols or files of the query can reach, nearest first. Names are matched as text and not
+/// resolved: see `by_name_only`.
+pub fn affected_symbols(v: bsafe.index.MergedIndexView, q: FabricQuery) -> Affected {
+    let w = walk(v, q)
+    let Walk { found, is_cut, .. } = move w
+    Affected { symbols: found, is_cut }
+}
+
+/// The tests to run after a change. A test that reaches the code in a way that no call shows, such as a fixture or a program
+/// that it starts, is not in the list. Run all tests before a release.
+pub fn affected_tests(v: bsafe.index.MergedIndexView, q: FabricQuery) -> AffectedTests {
+    let w = walk(v, q)
+    let files: Set<str> = Set.new()
+    let out = AffectedTests {}
+    for s in w.found {
+        if !s.is_test { continue }
+        if files.insert(s.file_path.clone()) { out.files.push(s.file_path.clone()) }
+        if s.kind == .Test { out.tests.push(s.clone()) }
+    }
+    // Imports, file by file.
+    let seen: Set<str> = Set.new()
+    let next: Vec<(str, u64)> = []
+    for path in q.files { if seen.insert(path.clone()) { next.push((path.clone(), 0)) } }
+    let at: u64 = 0
+    while at < next.len() {
+        let (path, depth) = next[at].clone()
+        at += 1
+        if bsafe.index.is_test_path(path) && bsafe.index.is_indexable(path) && v.file(path) is .Some(_) && files.insert(path.clone()) { out.importing_files.push(path.clone()) }
+        for m in v.find_importers(path) {
+            if seen.contains(m.file_path) { continue }
+            if depth >= q.max_depth || next.len() >= q.max_results { w.is_cut = true; break }
+            seen.insert(m.file_path.clone())
+            next.push((m.file_path.clone(), depth + 1))
+        }
+    }
+    out.files.sort()
+    out.importing_files.sort()
+    out.is_cut = w.is_cut
+    out
+}
+
+// ---- Contracts
+
+@derive(Copy, Eq, Show)
+pub enum ContractChange { Added, Removed, Changed, Moved }
+
+/// One public symbol, route or table that is not as it was. `file_path` and `line` say where it is, or where it was when it is
+/// gone. `before` and `after` are signatures, and `old_path` is there when the file is another one.
+@derive(Eq, Show)
+pub struct ContractItem {
+    change: ContractChange, kind: bsafe.index.SymbolKind, qualified_name: str, file_path: str, line: u64, before: str = "", after: str = "", old_path: str = "",
+}
+
+@derive(Eq, Show)
+pub struct ContractDiff { items: Vec<ContractItem> = [] }
+
+/// Whether something that others may use is gone or looks different.
+pub fn ContractDiff.is_breaking(d: ContractDiff) -> bool {
+    for i in d.items { if i.change != .Added { return true } }
+    false
+}
+
+/// The names to give to `affected_symbols` to find who used what is gone or different.
+pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str> { [i.qualified_name.clone() for i in d.items if i.change != .Added] }
+
+priv fn is_contract(s: bsafe.index.SymbolEntry) -> bool { s.is_pub && !s.is_test && !(s.kind is .Test | .Heading) }
+
+/// The same key means the same name for a caller.
+priv fn contract_key(s: bsafe.index.SymbolEntry) -> str { "${family(bsafe.index.language_of(s.file_path))} ${s.qualified_name}" }
+
+/// Whether others name this symbol by the path of its file.
+priv fn is_path_bound(path: str) -> bool { family(bsafe.index.language_of(path)) is .TypeScript | .C }
+
+/// Compares the public symbols of the changed files before and after. Signatures show strings as `"…"` and end after 240 bytes,
+/// and a table has only its name, so a new default text or column is not seen. Fails `StaleOverlay` when the overlay was made
+/// for another commit.
+pub fn contract_diff(base: bsafe.index.CodeSnapshot, overlay: bsafe.index.WorktreeOverlay) -> ContractDiff fails { bsafe.index.IndexErr } {
+    if base.commit_sha != overlay.base_commit_sha { fail .StaleOverlay }
+    let changed: Set<str> = Set.new()
+    for path in FabricQuery.from_overlay(overlay).files { changed.insert(path.clone()) }
+    let old: Map<str, Vec<u64>> = Map.new()
+    let left: Set<u64> = Set.new()
+    for i in 0..base.symbols.len() {
+        let s = base.symbols[i]
+        if !is_contract(s) || !changed.contains(s.file_path) { continue }
+        left.insert(i)
+        let key = contract_key(s)
+        let places: Vec<u64> = old.get(key) ?? []
+        places.push(i)
+        old.insert(key, places)
+    }
+    let out = ContractDiff {}
+    let rest: Vec<u64> = []
+    // First what is the same, so that one of two functions with one name is not held against the other.
+    for same_file in [true, false] {
+        let todo = if same_file { [i for i in 0..overlay.symbols.len() if is_contract(overlay.symbols[i])] } else { rest.clone() }
+        rest.clear()
+        for i in todo {
+            let s = overlay.symbols[i]
+            let twin: Option<u64> = .None
+            for k in old.get(contract_key(s)) ?? [] {
+                let b = base.symbols[k]
+                if twin is .None && left.contains(k) && b.kind == s.kind && b.signature == s.signature && (b.file_path == s.file_path) == same_file { twin = .Some(k) }
+            }
+            match twin {
+                .Some(k) => {
+                    left.remove(k)
+                    if !same_file && is_path_bound(s.file_path) { out.items.push(item(.Moved, s, base.symbols[k].signature, s.signature, base.symbols[k].file_path)) }
+                },
+                .None => rest.push(i),
+            }
+        }
+    }
+    for i in rest {
+        let s = overlay.symbols[i]
+        let twin: Option<u64> = .None
+        for k in old.get(contract_key(s)) ?? [] {
+            if left.contains(k) && (twin is .None || base.symbols[k].file_path == s.file_path) { twin = .Some(k) }
+        }
+        match twin {
+            .Some(k) => {
+                left.remove(k)
+                let b = base.symbols[k]
+                out.items.push(item(.Changed, s, b.signature, s.signature, if b.file_path == s.file_path { "" } else { b.file_path }))
+            },
+            .None => out.items.push(item(.Added, s, "", s.signature, "")),
+        }
+    }
+    for i in 0..base.symbols.len() { if left.contains(i) { out.items.push(item(.Removed, base.symbols[i], base.symbols[i].signature, "", "")) } }
+    out.items.retain { i => bsafe.index.is_indexable(i.file_path) }
+    out.items.sort_by { a, b =>
+        let c = std.text.cmp(a.file_path, b.file_path)
+        if c != .Equal { return c }
+        let c = a.line.cmp(b.line)
+        if c != .Equal { c } else { std.text.cmp(a.qualified_name, b.qualified_name) }
+    }
+    out
+}
+
+priv fn item(change: ContractChange, s: bsafe.index.SymbolEntry, before: str, after: str, old_path: str) -> ContractItem {
+    ContractItem { change, kind: s.kind, qualified_name: s.qualified_name.clone(), file_path: s.file_path.clone(), line: s.start_line, before: before.clone(), after: after.clone(), old_path: old_path.clone() }
+}

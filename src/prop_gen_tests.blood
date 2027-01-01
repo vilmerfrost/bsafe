@@ -1,0 +1,389 @@
+namespace bsafe.prop
+
+// The shaped values of `src/prop_gen.blood`: that they are what they say, that their shrinkers end, and then the laws of this
+// package over them. Every name and path is made up.
+
+/// Runs through all steps of a shrinker: each is another value, none comes twice, and the list ends.
+fn steps_end<T: std.Show>(x: T, step: |u64| -> Option<T>) -> PropOutcome {
+    let whole = std.text.show(x)
+    let seen: Set<str> = Set.new()
+    for k in 0..20_000u64 {
+        match step(k) {
+            .Some(y) => {
+                let text = std.text.show(y)
+                if text == whole { return holds(false, "step $k changes nothing") }
+                if !seen.insert(text.clone()) { return holds(false, "step $k comes twice: $text") }
+            },
+            .None => return holds(step(k + 1) is .None && step(k + 7) is .None, "a step behind the end"),
+        }
+    }
+    holds(false, "the list does not end")
+}
+
+fn json_size(j: JsonNode) -> u64 {
+    match j {
+        .List { items } => { let n: u64 = 1; for i in items { n += json_size(i) }; n },
+        .Object { members } => { let n: u64 = 1; for m in members { n += json_size(m.value) }; n },
+        _ => 1,
+    }
+}
+
+test "gen: lists and pairs shrink without a value that comes twice" {
+    for run in 0u64..60 {
+        let r = Rng.for_run(21, run)
+        // Items that differ, so that two steps with one result would be two equal steps.
+        let xs: Vec<u64> = [1000 * i + 500 + r.range_u64(0, 40) for i in 0..r.range_u64(0, 9)]
+        for i in 0..xs.len() { if r.range_u64(0, 3) == 0 { xs[i] = 0 } }
+        let plain = [x for x in xs if x > 0]
+        assert steps_end(plain, { k => shrink_vec(plain, k, shrink_none) }) == .Pass
+        let small = [x for x in plain if x < 3000]
+        let outcome = steps_end(small, { k => shrink_vec(small, k, shrink_u64) })
+        if outcome != .Pass { std.test.fail_msg("$small: $outcome") }
+        let pair = (r.range_u64(0, 50), r.range_u64(0, 50))
+        let outcome = steps_end(pair, { k => shrink_pair(pair, k, shrink_u64, shrink_u64) })
+        if outcome != .Pass { std.test.fail_msg("$pair: $outcome") }
+    }
+    // Every step of both sides is there.
+    let all: Vec<(u64, u64)> = []
+    for k in 0..100u64 { if shrink_pair((2u64, 3u64), k, shrink_u64, shrink_u64) is .Some(p) { all.push(p) } }
+    let want: u64 = 0
+    for k in 0..100u64 { if shrink_u64(2, k) is .Some(_) { want += 1 }; if shrink_u64(3, k) is .Some(_) { want += 1 } }
+    assert all.len() == want
+}
+
+test "gen: JSON reads back, and shrinks to what matters" {
+    let kinds: Set<str> = Set.new()
+    assert_prop(prop_check("the text is JSON", 1, 400, { mut r => r.json(4, 5) }, shrink_json, { j =>
+        match j { .Null => { kinds.insert("null") }, .Bool { .. } => { kinds.insert("bool") }, .Number { .. } => { kinds.insert("number") }, .Text { .. } => { kinds.insert("text") }, .List { .. } => { kinds.insert("list") }, .Object { .. } => { kinds.insert("object") } }
+        match (try std.json.Value.parse(j.text())) { .Ok(v) => equal(std.json.encode(v), j.text()), .Err(_) => holds(false, "not JSON") }
+    }))
+    assert kinds.len() == 6
+    for run in 0u64..40 {
+        let r = Rng.for_run(4, run)
+        let j = r.json(2, 3)
+        if j.text().len() > 60 { continue }
+        for k in 0..2000u64 { if shrink_json(j, k) is .Some(s) { assert s != j && json_size(s) <= json_size(j) } else { assert shrink_json(j, k + 1) is .None; break } }
+    }
+    let bad = prop_check("no list in an object", 2, 200, { mut r => r.json(4, 4) }, shrink_json, { j => holds(!has_list_in_object(j), "there is one") })
+    assert bad.failure is .Some(c) && c.is_minimal && c.minimal.text() == "{\"\":[]}"
+}
+
+fn has_list_in_object(j: JsonNode) -> bool {
+    match j {
+        .Object { members } => { for m in members { if m.value is .List { .. } || has_list_in_object(m.value) { return true } }; false },
+        .List { items } => { for i in items { if has_list_in_object(i) { return true } }; false },
+        _ => false,
+    }
+}
+
+/// A plain reading of the shell grammar as far as the generator goes: what one command line hands to its program, or
+/// `.None` when a quote stays open. It takes text in and knows nothing of `ShellWord`.
+fn split_shell(s: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let inside = false
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == ' ' { if inside { out.push(std.text.from_utf8_lossy(word)); word.clear(); inside = false }; i += 1; continue }
+        inside = true
+        if b[i] == '\'' {
+            i += 1
+            while i < b.len() && b[i] != '\'' { word.push_byte(b[i]); i += 1 }
+            if i == b.len() { return .None }
+        } else if b[i] == '"' {
+            i += 1
+            while i < b.len() && b[i] != '"' {
+                if b[i] == '\\' && i + 1 < b.len() && (b[i + 1] == '"' || b[i + 1] == '\\' || b[i + 1] == '$' || b[i + 1] == '`') { i += 1 }
+                word.push_byte(b[i])
+                i += 1
+            }
+            if i == b.len() { return .None }
+        } else if b[i] == '\\' {
+            i += 1
+            if i == b.len() { return .None }
+            word.push_byte(b[i])
+        } else { word.push_byte(b[i]) }
+        i += 1
+    }
+    if inside { out.push(std.text.from_utf8_lossy(word)) }
+    .Some(out)
+}
+
+test "gen: a shell word is written so that the shell reads the same" {
+    let quoted_words: u64 = 0
+    assert_prop(prop_check("one word", 1, 1500, { mut r => r.shell_word(true) }, shrink_shell_word, { w =>
+        if w.text().contains("'") || w.text().contains("\"") { quoted_words += 1 }
+        if split_shell(w.text()) is .Some(got) { equal(got.clone(), [w.value()]) } else { holds(false, "a quote stays open") }
+    }))
+    assert quoted_words > 500
+    let wrapped: u64 = 0
+    assert_prop(prop_check("a whole command", 2, 800, { mut r => r.shell_command(4, false) }, shrink_shell_command, { c =>
+        if c.wraps.len() > 0 { wrapped += 1 }
+        let .Some(got) = split_shell(c.text()) else { return holds(false, "a quote stays open") }
+        // Assignments stand before the first program.
+        let skip: u64 = 0
+        for w in c.wraps { if w is .Assign { .. } { skip += 1 } else { break } }
+        if equal(got.slice(skip, got.len()), c.outer_argv()) is .Fail { reason } { return .Fail { reason: reason.clone() } }
+        // `sh -c` holds the rest of the command in one word, which reads back as well.
+        for i in 0..c.wraps.len() {
+            if c.wraps[i] is .Shell {
+                let inner = ShellCommand { wraps: c.wraps.slice(i + 1, c.wraps.len()), words: c.words.clone() }
+                return equal(got[got.len() - 1].clone(), inner.text())
+            }
+        }
+        holds(got.len() >= c.argv().len() && got.slice(got.len() - c.argv().len(), got.len()) == c.argv(), "the arguments are not at the end")
+    }))
+    assert wrapped > 200
+    for run in 0u64..25 {
+        let r = Rng.for_run(6, run)
+        let c = r.shell_command(2, true)
+        let outcome = shell_steps_end(c)
+        if outcome != .Pass { std.test.fail_msg("$c: $outcome") }
+    }
+    let bad = prop_check("no rm", 3, 300, { mut r => r.shell_script(4, true) }, shrink_shell_script, { s => holds(!s.text().contains("`rm`"), "rm") })
+    assert bad.failure is .Some(c) && c.is_minimal && c.minimal.steps.len() == 1 && c.minimal.steps[0].command.wraps.len() <= 1 && c.minimal.text().len() < 40
+}
+
+/// Equal pieces may give equal steps, so only the end and a change in each step are looked at.
+fn shell_steps_end(c: ShellCommand) -> PropOutcome {
+    for k in 0..50_000u64 {
+        match shrink_shell_command(c, k) { .Some(s) => if s == c { return holds(false, "step $k changes nothing") }, .None => return .Pass }
+    }
+    holds(false, "the list does not end")
+}
+
+test "gen: a tree of files does what a disk does" {
+    let counts = [0u64, 0]
+    // Two rounds on the real disk. The others stay in memory: they would slow the time check of `bsafe.fixture` down.
+    provide { std.sys.Host } {
+        for run in 0u64..2 {
+            let tmp = std.r#test.TempDir.with_prefix("bsafe-tree")?
+            defer std.r#test.TempDir.close(move tmp)?
+            play_tree(tmp.path(), run, mut counts)?
+        }
+    }
+    for run in 2u64..40 { provide { std.sys.MemFs } { std.sys.Fs.make_dir_all("/tree")?; play_tree("/tree", run, mut counts)? } }
+    assert counts[0] > 100 && counts[1] > 20
+}
+
+/// Makes the changes of one run in a `FileTree` and below `root`, and compares the two after each. Counts what could be done
+/// and what could not.
+fn play_tree(root: str, run: u64, mut counts: [u64; 2]) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let r = Rng.for_run(8, run)
+    let ops = r.tree_ops(12, { mut g, path => "$path ${g.word(3)}" })
+    let t = FileTree.new()
+    for op in ops {
+        let could = t.apply(op)
+        counts[if could { 0 } else { 1 }] += 1
+        if !could { continue }
+        // Folders without files go, as Git has it.
+        match op {
+            .Write { path, text } => {
+                std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? "."}")?
+                std.sys.Fs.write("$root/$path", std.bytes.of_str(text))?
+            },
+            .Remove { path } => std.sys.Fs.remove("$root/$path")?,
+            .Rename { from, to } => {
+                std.sys.Fs.make_dir_all("$root/${std.path.parent(to) ?? "."}")?
+                std.sys.Fs.rename("$root/$from", "$root/$to")?
+            },
+        }
+        for p in t.paths() { assert std.sys.Fs.read_text("$root/$p")? == (match t.text(p) { .Some(s) => s.to_owned(), .None => "none" }) }
+        drop_empty(root)?
+    }
+    let paths = t.paths()
+    for i in 1..std.num.max(paths.len(), 1) { assert std.text.cmp(paths[i - 1], paths[i]) == .Less }
+    std.test.assert_eq("run $run", files_on_disk(root, "")?, paths.to_vec())
+}
+
+fn files_on_disk(root: str, inner: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("$root/$inner")? {
+        let path = if inner.is_empty() { e.name.clone() } else { "$inner/${e.name}" }
+        if std.sys.Fs.stat("$root/$path")?.kind == .Dir { for p in files_on_disk(root, path)? { out.push(p.clone()) } } else { out.push(path) }
+    }
+    out.sort()
+    out
+}
+
+/// Removes folders without files, from the inside out.
+fn drop_empty(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let empty = true
+    for e in std.sys.Fs.list(path)? {
+        let inner = "$path/${e.name}"
+        if std.sys.Fs.stat(inner)?.kind == .Dir && drop_empty(inner)? { std.sys.Fs.remove(inner)? } else { empty = false }
+    }
+    empty
+}
+
+test "gen: two implementations, and the smallest value for which they differ" {
+    let same = check_differential("sum", 1, 100, { mut r => r.range_u64(0, 1000) }, shrink_u64, { n => n * 2 }, { n => n + n })
+    assert same.is_ok() && same.runs == 100
+    let off = check_differential("half", 7, 100, { mut r => r.range_u64(0, 1000) }, shrink_u64, { n => n / 2 }, { n => if n > 41 { n / 2 + 1 } else { n / 2 } })
+    let .Some(c) = off.failure else { std.test.fail_msg("not found"); return }
+    assert c.minimal == 42 && c.is_minimal
+    std.test.assert_eq("message", off.message(), "property \"half\" failed: the left side gives 21, and the right side 22\n  seed=7 run=${c.run_index} shrink_steps=${c.shrink_steps} shrink_tries=${c.shrink_tries}\n  minimal:  42\n  original: ${c.original}")
+    // The seed in the message brings the same value back.
+    let again = check_differential("half", off.seed, 100, { mut r => r.range_u64(0, 1000) }, shrink_u64, { n => n / 2 }, { n => if n > 41 { n / 2 + 1 } else { n / 2 } })
+    assert again.message() == off.message()
+}
+
+// ---- Laws of `bsafe`
+
+/// A program's output with a secret in it somewhere, in the shapes in which tools print them.
+fn leaky_line(mut r: Rng) -> str {
+    let token = "${["ghp_", "hvs.", "dop_v1_", "npm_"][r.range_u64(0, 4)]}${r.word(40)}"
+    match r.range_u64(0, 6) {
+        0 => "GITHUB_PAT=$token\n",
+        1 => "{\"env\": ${r.json(2, 3).text()}, \"api_key\": ${std.json.encode(r.hard_text())}}\n",
+        2 => "+ ${r.shell_command(3, true).text()} --token $token\n",
+        3 => "postgres://app:${r.word(8)}@db/x ${r.path_case().text()}\n",
+        4 => "X-Auth: $token\r\n",
+        _ => r.utf8_string(60),
+    }
+}
+
+test "law: redacting JSON, commands and logs twice changes nothing, and a stream gives the same" {
+    for seed in 0u64..12 {
+        let fresh: u64 = 0
+        assert_prop(prop_check("redact", seed, 150, { mut r => [leaky_line(mut r) for _ in 0..r.range_u64(1, 5)] }, { xs, k => shrink_vec(xs, k, shrink_str) }, { lines =>
+            let text = std.text.join(lines, "")
+            let once = bsafe.redact.redact(text)
+            if once != text { fresh += 1 }
+            if bsafe.redact.redact(once) != once { return equal(bsafe.redact.redact(once), once) }
+            let report = bsafe.redact.redact_with_report(text)
+            if report.text != once || report.changed != (once != text) || report.changed != (report.redactions > 0) || report.changed != (report.kinds.len() > 0) { return holds(false, "the report says $report") }
+            let cuts = Rng.new(text.len())
+            equal(std.text.from_utf8_lossy(redact_stream(text, cuts.cuts(text.len()))), once)
+        }))
+        assert fresh > 75
+    }
+}
+
+test "law: a JSON payload stays JSON, and its secrets do not come through" {
+    assert_prop(prop_check("payload", 3, 300, { mut r => r.json(3, 4) }, shrink_json, { j =>
+        let env = bsafe.handle.HandleEnvelope { kind: .Search, handle_id: "a", repo_hash: "b", tree_hash: "c", created_epoch_ms: 1, ok: true, payload_json: j.text() }
+        let back = try { bsafe.handle.decode_envelope(bsafe.handle.encode_envelope(env)?)? } catch { e => return holds(false, e.message()) }
+        if (try std.json.Value.parse(back.payload_json)).is_err() { return holds(false, "not JSON any more") }
+        let twice = try { bsafe.handle.encode_envelope(back)? } catch { e => return holds(false, e.message()) }
+        equal(twice, try { bsafe.handle.encode_envelope(env)? } catch { e => return holds(false, e.message()) })
+    }))
+}
+
+test "law: a home path goes, and a link to another machine stays" {
+    let homes: u64 = 0
+    assert_prop(prop_check("home or not", 5, 3000, { mut r => r.path_case() }, shrink_path_case, { c =>
+        let text = c.text()
+        let got = bsafe.handle.strip_home_paths(text)
+        if c.is_home { homes += 1 }
+        if bsafe.handle.strip_home_paths(got) != got { return holds(false, "a second pass changes it") }
+        if !c.is_home { return equal(got, text) }
+        holds(!got.contains(c.name) && got.contains("[HOME]"), "left: $got")
+    }))
+    assert homes > 1000
+    // Two in one text do not get into each other's way. They stand on two lines, because a name behind `C:\Users\` may hold a space.
+    assert_prop(prop_check_pair("two paths", 6, 1500, { mut r => r.path_case() }, { mut r => r.path_case() }, shrink_path_case, shrink_path_case, { a, b =>
+        let got = bsafe.handle.strip_home_paths("${a.text()}\n${b.text()}")
+        equal(got, "${bsafe.handle.strip_home_paths(a.text())}\n${bsafe.handle.strip_home_paths(b.text())}")
+    }))
+}
+
+test "law: a copy of a refused file is refused" {
+    let policy = bsafe.fence.FencePolicy.default()
+    let fence = bsafe.fence.CompiledFence.new(policy)
+    let copies = ["~", ".bak", ".backup", ".old", ".orig", ".save", ".copy", ".tmp", ".swp"]
+    let secrets = [".env", "a.pem", "id_rsa", ".kube/config", ".docker/config.json", ".config/gh/hosts.yml", ".config/gcloud/access_tokens.db", ".config/gcloud/credentials.db", ".aws/credentials", ".ssh/work", "credentials.json", "prod.tfvars", ".netrc", "terraform.tfstate", "kubeconfig", "service-account.json"]
+    let refused: u64 = 0
+    assert_prop(prop_check_pair("copies", 9, 4000,
+        { mut r => if r.bool() { "${if r.bool() { "home/" } else { "" }}${secrets[r.range_u64(0, secrets.len())]}" } else { any_path(mut r) } }, { mut r => [r.range_u64(0, copies.len()) for _ in 0..r.range_u64(1, 4)] },
+        shrink_str, { xs, k => shrink_vec(xs, k, shrink_u64) }, { path, ends =>
+            // A name that ends with a separator, or is none, has no copy.
+            if path.is_empty() || path.ends_with("/") || path.ends_with("\\") || path.ends_with(".") || bsafe.fence.check_path(policy, path).is_allowed() { return .Pass }
+            // The rule is about files. The name of a folder such as `.ssh` alone is refused, and `.ssh~` is another folder.
+            for folder in [".ssh", ".aws", ".gnupg", ".azure"] { if path.ends_with(folder) { return .Pass } }
+            refused += 1
+            let copy = path.clone()
+            for e in ends { copy.push(copies[e]) }
+            holds(!bsafe.fence.check_path(policy, copy).is_allowed() && !fence.is_allowed(copy), "$copy is let through")
+        }))
+    assert refused > 1500
+}
+
+namespace bsafe.index
+
+const LAW_LANGS: [IndexLang; 9] = [.Blood, .Python, .TypeScript, .JavaScript, .Vue, .Go, .Rust, .C, .Shell]
+
+test "law: the extractor finds what a file declares and calls, in nine languages" {
+    for i in 0..LAW_LANGS.len() {
+        let lang = LAW_LANGS[i]
+        let total: u64 = 0
+        let r = bsafe.prop.prop_check("facts in $lang", 31 + i, 150, { mut r => r.code_file(lang, 5) }, bsafe.prop.shrink_code_file, { f =>
+            let text = f.text()
+            let .Some(got) = extract_file_facts(f.path(), text, text.len(), 0) else { return bsafe.prop.holds(false, "no entry") }
+            total += f.declared().len()
+            let names: Vec<str> = []
+            for s in got.symbols { if s.kind is .Fn | .Method | .Test { names.push(s.name.clone()) } }
+            if names != f.declared() { return bsafe.prop.equal(names, f.declared()) }
+            let calls: Vec<(str, str)> = []
+            for c in got.calls { calls.push((std.text.from_utf8_lossy(last_name(c.caller_sym)), c.callee_name.clone())) }
+            // In a shell script any word may be a program, so only calls of functions in the same file count.
+            let want = if lang == .Shell { [c.clone() for c in f.called() if names.contains(c.1)] } else { f.called() }
+            bsafe.prop.equal(calls, want)
+        })
+        bsafe.prop.assert_prop(r)
+        assert total > 200
+    }
+}
+
+/// The facts of every file of a tree that an index may hold.
+fn tree_facts(t: bsafe.prop.FileTree) -> Vec<FileFacts> {
+    let out: Vec<FileFacts> = []
+    for p in t.paths() { if t.text(p) is .Some(text) { if extract_file_facts(p, text, text.len(), 0) is .Some(f) { out.push(f.clone()) } } }
+    out
+}
+
+test "law: a commit and an overlay give what a new index of the files gives" {
+    let changed: u64 = 0
+    let r = bsafe.prop.prop_check_pair("commit + overlay == index", 17, 300, { mut r => r.tree_ops(10, tree_text) }, { mut r => r.tree_ops(8, tree_text) }, bsafe.prop.shrink_tree_ops, bsafe.prop.shrink_tree_ops, { before, after =>
+        let t = bsafe.prop.FileTree.new()
+        for op in before { t.apply(op); () }
+        let base = CodeSnapshot.from_facts("c", "t", 0, tree_facts(t))
+        let old = t.clone()
+        // The changes one by one, as a watcher sees them.
+        let o = WorktreeOverlay.empty("w", "c")
+        for op in after {
+            if !t.apply(op) { continue }
+            match op {
+                .Write { path, text } => if extract_file_facts(path, text, text.len(), 0) is .Some(f) { o.upsert_file(f.clone()) },
+                .Remove { path } => o.delete_file(path),
+                .Rename { from, to } => {
+                    if from == to { continue }
+                    o.delete_file(from)
+                    if t.text(to) is .Some(text) { if extract_file_facts(to, text, text.len(), 0) is .Some(f) { o.upsert_file(f.clone()) } }
+                },
+            }
+        }
+        if t != old { changed += 1 }
+        let fresh = CodeSnapshot.from_facts("c", "t", 0, tree_facts(t))
+        let one = try { merge_snapshot_and_overlay(base.clone(), o.clone())? } catch { e => return bsafe.prop.holds(false, e.message()) }
+        if one.files() != fresh.files || one.symbols() != fresh.symbols || one.imports() != fresh.imports || one.calls() != fresh.calls { return bsafe.prop.holds(false, "the overlay made step by step differs") }
+        // The same through the files, byte by byte.
+        let read = try { decode_overlay(encode_overlay(o)?)? } catch { e => return bsafe.prop.holds(false, e.message()) }
+        if read != o { return bsafe.prop.holds(false, "the overlay does not come back") }
+        let all = WorktreeOverlay.from_facts("w", "c", 0, [], [f for f in move tree_facts(t) if old.text(f.file.rel_path) is .None || !(old.text(f.file.rel_path) is .Some(x) && t.text(f.file.rel_path) is .Some(y) && x == y)],
+            [p.clone() for p in old.paths() if t.text(p) is .None])
+        let two = try { merge_snapshot_and_overlay(decode_snapshot(encode_snapshot(base)?)?, move all)? } catch { e => return bsafe.prop.holds(false, e.message()) }
+        bsafe.prop.holds(two.files() == fresh.files && two.symbols() == fresh.symbols && two.imports() == fresh.imports && two.calls() == fresh.calls, "the overlay of the differences differs")
+    })
+    bsafe.prop.assert_prop(r)
+    assert changed > 150
+}
+
+/// Code for a path by its ending, and plain text for any other.
+fn tree_text(mut r: bsafe.prop.Rng, path: str) -> str {
+    let lang = language_of(path)
+    let known = false
+    for l in LAW_LANGS { if l == lang { known = true } }
+    if known { r.code_file(lang, 3).text() } else if lang == .Sql { "CREATE TABLE t_${r.range_u64(0, 5)} (id int);\n" } else { "# ${r.identifier()}\n" }
+}

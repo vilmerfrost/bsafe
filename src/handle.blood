@@ -292,42 +292,141 @@ priv fn home_name_end(s: [u8], at: u64) -> u64 {
     to
 }
 
+/// Top folders that hold whole file systems, so that a home folder may stand deeper below them.
+const MOUNTS: [str; 14] = [
+    "mnt", "media", "volumes", "system", "net", "nfs", "cygdrive", "proc", "run", "host", "hostfs", "rootfs", "backup", "backups",
+]
+
+/// The word around a path: where it begins, whether it began with a separator, a drive or a dash, and whether it stands
+/// behind `file:`. `first` is where its first folder begins, and `passed` counts the folders behind it so far.
+@derive(Copy)
+priv struct PathWord { start: u64, absolute: bool, file_url: bool, first: u64, passed: u64 }
+
+priv fn word_from(at: u64, file_url: bool) -> PathWord { PathWord { start: at, absolute: true, file_url, first: at, passed: 0 } }
+
+/// Whether the whole name of the folder at `at` is `name`.
+priv fn folder_at(s: [u8], at: u64, name: str) -> bool { word_at(s, at, name) && separator(s, at + name.len()) > 0 }
+
+/// Whether a home folder may begin at the separators `at..next`: at the start of a path, in a `file:` URL, behind a mount
+/// point or a drive, in `/var/home` and the like, and wherever the folder is spelled `Users` or stands behind `\`. Any other
+/// folder with such a name belongs to a program, as in `/var/www/users/alice`.
+priv fn may_hold_home(s: [u8], at: u64, next: u64, w: PathWord) -> bool {
+    if w.passed == 0 || w.file_url { return true }
+    if next + 5 <= s.len() && std.bytes.eq(s[next..next + 5], "Users") { return true }
+    let back = false
+    let slash = false
+    for b in s[at..next] { if b == '\\' { back = true }; if b == '/' { slash = true } }
+    if back && !slash { return true }
+    if w.passed == 1 && !word_at(s, next, "users") {
+        for name in ["var", "usr", "export"] { if folder_at(s, w.first, name) { return true } }
+    }
+    // `/c/Users/<name>`, as some shells on Windows write a drive.
+    if w.first < s.len() && std.text.is_ascii_alpha(s[w.first]) && separator(s, w.first + 1) > 0 { return true }
+    for name in MOUNTS { if folder_at(s, w.first, name) { return true } }
+    false
+}
+
+/// What the `:` at some place, also written `%3A`, makes of the text around it.
+@derive(Copy)
+priv enum UrlHead {
+    None,
+    /// `file:`, whose path is a local one and begins at `from`.
+    Local { from: u64 },
+    /// `https://host`, with the host at `from`.
+    Remote { from: u64 },
+}
+
+priv fn url_head(s: [u8], at: u64) -> UrlHead {
+    let wide = s[at] == '%'
+    if wide && !(at + 2 < s.len() && s[at + 1] == '3' && std.text.ascii_lower(s[at + 2]) == 'a') { return .None }
+    let name = at
+    // The limit keeps a long word from being read again for each `:` in it. No scheme in use is longer.
+    while name > 0 && at - name < 32 && (std.text.is_ascii_alnum(s[name - 1]) || s[name - 1] == '+' || s[name - 1] == '.' || s[name - 1] == '-') { name -= 1 }
+    while name < at && !std.text.is_ascii_alpha(s[name]) { name += 1 }
+    if name == at { return .None }
+    let from = at + if wide { 3 } else { 1 }
+    if at - name == 4 && word_at(s, name, "file") { return .Local { from } }
+    let slashes: u64 = 0
+    while separator(s, from) > 0 {
+        if s[from] != '\\' { slashes += 1 }
+        // A third slash leaves no room for a host: `sqlite:///home/<name>/x.db` is a local file.
+        if slashes > 2 { return .None }
+        from += separator(s, from)
+    }
+    // Editors open local files with `vscode://file/home/<name>/x`.
+    if slashes == 2 && folder_at(s, from, "file") { return .Local { from: from + 4 } }
+    if slashes != 2 || from >= s.len() || ends_path(s[from]) { return .None }
+    .Remote { from }
+}
+
+/// The end of a URL, or of its part before `?` when `query` counts as an end.
+priv fn url_end(s: [u8], from: u64, query: bool) -> u64 {
+    let i = from
+    let stops = query
+    while i < s.len() && !ends_path(s[i]) && !(stops && s[i] == '?') {
+        // A `?` behind `#` opens no query.
+        if s[i] == '#' { stops = false }
+        i += 1
+    }
+    i
+}
+
 /// Replaces every absolute path under `/Users/<name>`, `/home/<name>`, `/root` or `C:\Users\<name>` with `[HOME]`, to
-/// the end of the path. Also takes `~name/`, percent-encoded and doubled separators, and folder names such as
-/// `-Users-<name>-src`. A relative path like `src/home/index.ts` stays.
+/// the end of the path. Also takes `~name/`, percent-encoded and doubled separators, `file:` URLs, and folder names such as
+/// `-Users-<name>-src`. What only looks like a home folder stays: a relative path like `src/home/index.ts`, a folder further
+/// inside like `/var/www/users/alice`, and a URL with a host like `https://example.com/users/alice`. In the query of such a
+/// URL, a value that is a home path itself goes all the same: `?file=/Users/<name>/x`.
 pub fn strip_home_paths(text: str) -> str {
     let s: [u8] = text
     let out = std.bytes.Bytes.with_capacity(s.len())
     let shown: u64 = 0
-    // Where the word around `i` begins, and whether it began with a separator, a drive or a dash.
-    let start: u64 = 0
-    let absolute = true
+    let w = word_from(0, false)
+    let in_query = false
     let i: u64 = 0
     while i < s.len() {
-        if i == start {
+        if i == w.start {
             let drive = i + 2 < s.len() && std.text.is_ascii_alpha(s[i]) && s[i + 1] == ':' && separator(s, i + 2) > 0
-            absolute = drive || s[i] == '-' || separator(s, i) > 0
+            w.absolute = drive || s[i] == '-' || separator(s, i) > 0
             let to = if s[i] == '~' { tilde_end(s, i) } else if s[i] == '-' { dashed_end(s, i) } else { i }
-            if to > i { hide_path(s, i, to, mut shown, mut out); i = shown; start = i; continue }
+            if to > i { hide_path(s, i, to, mut shown, mut out); i = shown; w = word_from(i, false); in_query = false; continue }
             if drive { i += 2 }
         }
-        let step = separator(s, i)
-        if step > 0 {
-            let to = if absolute { home_name_end(s, i) } else { i }
+        if s[i] == ':' || s[i] == '%' {
+            match url_head(s, i) {
+                .Remote { from } => {
+                    i = url_end(s, from, true)
+                    in_query = i < s.len() && s[i] == '?'
+                    if in_query { i += 1 }
+                    w = word_from(i, false)
+                    continue
+                },
+                .Local { from } => { i = from; w = word_from(i, true); continue },
+                .None => (),
+            }
+        }
+        if in_query && s[i] == '#' { i = url_end(s, i, false); w = word_from(i, false); in_query = false; continue }
+        if separator(s, i) > 0 {
             let next = separators(s, i)
+            // In a query, `/users/alice` is a page of the site. A home folder on disk is spelled `Users`.
+            let page = in_query && word_at(s, next, "users") && s[next] == 'u'
+            let to = if w.absolute && !page && may_hold_home(s, i, next, w) { home_name_end(s, i) } else { i }
             let folder = if to == i { dashed_end(s, next) } else { to }
-            if folder > next || to > i { hide_path(s, start, folder, mut shown, mut out); i = shown; start = i; continue }
+            if folder > next || to > i { hide_path(s, w.start, folder, mut shown, mut out); i = shown; w = word_from(i, false); in_query = false; continue }
+            // macOS keeps `/var` in `/private`, so what stands there counts as the start.
+            if w.passed == 0 && folder_at(s, next, "private") { i = next + 7; continue }
+            if w.passed == 0 { w.first = next }
+            w.passed += 1
             i = next
             continue
         }
         // Any other percent escape may stand for a quote, a space or `=`.
         if s[i] == '%' && i + 2 < s.len() && std.text.is_ascii_hexdigit(s[i + 1]) && std.text.is_ascii_hexdigit(s[i + 2]) {
             i += 3
-            start = i
+            w = word_from(i, false)
             continue
         }
         i += 1
-        if opens_path(s[i - 1]) { start = i }
+        if opens_path(s[i - 1]) { w = word_from(i, false); if ends_path(s[i - 1]) { in_query = false } }
     }
     if shown == 0 { return text.clone() }
     out.push_bytes(s[shown..])

@@ -143,18 +143,27 @@ pub fn resolve_contained(root: str, rel_path: str) -> Contained needs { std.sys.
     Contained { root: top, path: cur, rel, stat: st }
 }
 
-priv fn check(policy: bsafe.fence.FencePolicy, rel: str) fails { PinnedError } {
-    if bsafe.fence.check_path(policy, rel) is .Deny { reason } { fail .Fenced { reason: reason.clone() } }
+priv fn check(gate: |str| -> bsafe.fence.FenceVerdict, rel: str) fails { PinnedError } {
+    if gate(rel) is .Deny { reason } { fail .Fenced { reason: reason.clone() } }
 }
 
 /// `resolve_contained`, with the fence held against the path as asked for and against the path it leads to:
 /// `notes.txt -> .env` is refused. For a caller that lists or describes a path without reading it.
 pub fn resolve_safe(policy: bsafe.fence.FencePolicy, root: str, rel_path: str) -> Contained needs { std.sys.Fs } fails { PinnedError } {
+    resolve_gated({ p => bsafe.fence.check_path(policy, p) }, root, rel_path)?
+}
+
+/// `resolve_safe` with a fence that is compiled already, for code that looks at many paths. The answer is the same.
+pub fn resolve_safe_compiled(fence: bsafe.fence.CompiledFence, root: str, rel_path: str) -> Contained needs { std.sys.Fs } fails { PinnedError } {
+    resolve_gated({ p => fence.check_path(p) }, root, rel_path)?
+}
+
+priv fn resolve_gated(gate: |str| -> bsafe.fence.FenceVerdict, root: str, rel_path: str) -> Contained needs { std.sys.Fs } fails { PinnedError } {
     // The shape first, so that `../.env` says that it leaves the root.
     let _ = safe_parts(rel_path)?
-    check(policy, rel_path)?
+    check(gate, rel_path)?
     let at = resolve_contained(root, rel_path)?
-    if at.rel.len() > 0 { check(policy, at.rel)? }
+    if at.rel.len() > 0 { check(gate, at.rel)? }
     at
 }
 
@@ -206,8 +215,8 @@ priv fn read_all(fd: std.os.Fd, len: u64) -> std.bytes.Bytes needs { std.sys.Fs 
     out
 }
 
-priv fn read_once(policy: bsafe.fence.FencePolicy, root: str, rel_path: str, max_bytes: u64) -> SafeFile needs { std.sys.Fs } fails { PinnedError } {
-    let at = resolve_safe(policy, root, rel_path)?
+priv fn read_once(gate: |str| -> bsafe.fence.FenceVerdict, reject_hardlinks: bool, root: str, rel_path: str, max_bytes: u64) -> SafeFile needs { std.sys.Fs } fails { PinnedError } {
+    let at = resolve_gated(gate, root, rel_path)?
     // Before the open, because opening a device can already do something.
     if !(at.stat.kind is .File) { fail .NotRegular }
     let volume = volume_way(at.path)?
@@ -226,7 +235,7 @@ priv fn read_once(policy: bsafe.fence.FencePolicy, root: str, rel_path: str, max
     if !(st.kind is .File) { fail .NotRegular }
     let proc: Option<str> = if volume is .Some(_) { .None } else { proc_path(fd) }
     if proc is .Some(p) && p != at.path { fail .Changed }
-    if policy.reject_hardlinks && st.nlink != 1 { fail .HardLinked { links: st.nlink } }
+    if reject_hardlinks && st.nlink != 1 { fail .HardLinked { links: st.nlink } }
     if st.len > max_bytes { fail .TooLarge { size: st.len, limit: max_bytes } }
     let bytes = read_all(fd, st.len)?
     let after = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { path: _, kind } => fail failure(kind) }
@@ -244,9 +253,19 @@ priv fn read_once(policy: bsafe.fence.FencePolicy, root: str, rel_path: str, max
 /// be the file that was checked, unchanged from the first look to the last byte. A file that is replaced
 /// meanwhile is tried again, three times in all. `SafeFile.pin` says how strong the proof is.
 pub fn read_file_safe(policy: bsafe.fence.FencePolicy, root: str, rel_path: str, max_bytes: u64) -> SafeFile needs { std.sys.Fs } fails { PinnedError } {
+    read_gated({ p => bsafe.fence.check_path(policy, p) }, policy.reject_hardlinks, root, rel_path, max_bytes)?
+}
+
+/// `read_file_safe` with a fence that is compiled already, so that `extra_deny_globs` are not read again for each file. The
+/// checks and the answer are the same.
+pub fn read_file_safe_compiled(fence: bsafe.fence.CompiledFence, root: str, rel_path: str, max_bytes: u64) -> SafeFile needs { std.sys.Fs } fails { PinnedError } {
+    read_gated({ p => fence.check_path(p) }, fence.policy().reject_hardlinks, root, rel_path, max_bytes)?
+}
+
+priv fn read_gated(gate: |str| -> bsafe.fence.FenceVerdict, reject_hardlinks: bool, root: str, rel_path: str, max_bytes: u64) -> SafeFile needs { std.sys.Fs } fails { PinnedError } {
     for _ in 1..ATTEMPTS {
-        let got = try { Option.Some(read_once(policy, root, rel_path, max_bytes)?) } catch { PinnedError.Changed => .None, _ => ? }
+        let got = try { Option.Some(read_once(gate, reject_hardlinks, root, rel_path, max_bytes)?) } catch { PinnedError.Changed => .None, _ => ? }
         if got is .Some(_) { let .Some(file) = move got else { fail .Changed }; return file }
     }
-    read_once(policy, root, rel_path, max_bytes)?
+    read_once(gate, reject_hardlinks, root, rel_path, max_bytes)?
 }

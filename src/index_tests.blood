@@ -236,6 +236,8 @@ test "extract: shell and Markdown" {
         "Fn build_all 4-10 pub", "Fn run-one 11-13 pub", "import ./lib.sh 2 relative", "import $$DIR/env.sh 3 relative",
         "Direct build_all > run-one 9", "Direct build_all > run-one 9", "Direct - > build_all 14",
     ])
+    // A quote behind `\` opens nothing, and one inside `$'..'` closes nothing.
+    expect("bin/q.sh", "a() {\n  echo 'it'\\''s } not (' \\{ \\\"\n}\nb() { a; echo $$'don\\'t { a' ; \\a; }\n", ["Fn a 1-3 pub", "Fn b 4-4 pub", "Direct b > a 4"])
     let text = "# Guide\nintro\n## Set up\n```sh\n# not a heading\n```\n#hashtag\n### Deep `x` ##\n## Use\nend\n# Next\n"
     expect("docs/guide.md", text, ["Heading Guide 1-10", "Heading Guide > Set up 3-8", "Heading Guide > Set up > Deep `x` ## 8-8", "Heading Guide > Use 9-10", "Heading Next 11-11"])
 }
@@ -291,10 +293,13 @@ test "extract: broken and hostile text ends, in time" {
         "function f(", "import a from ", "from a import (", "\\", "\u{E5}", "# ", "/*", "'''", "with a as (", "from a, ", "create table a ", "<script>", "a:", "test \"", " \n", "=>", "a => ", "it(\"a\", ", "-", "$$", "a?.", "xoxb-", "&&",
         "{\nexport { a as b } }", "{ let a: b }", "{ class A }", "class A { f<T }", "{ const a = (b): c }", "(create table a)",
         "(\nimport.meta.env.DEV\n)", "/\"/", "/\\//", "/[\"\']/", "{} /\"/; f()", "const x = +{}\n/ foo() / 2", "if (true) /\"/", "a++ / b / 2", "++ /\"/",
-        "f\"{", "f\"{x:", "f\"\"\"{", "r#\"", "/* /*", "'a, 'b", "`a\"b`"]
+        "f\"{", "f\"{x:", "f\"\"\"{", "r#\"", "/* /*", "'a, 'b", "`a\"b`",
+        "func (", "func f(", "type A struct{", "type (\n", "import (\n", "var a, ", "a[b](", "use a::{", "use a::{b, ", "a::", "a::<", "impl<", "impl a for ", "fn f<", "mod a { ", "#[cfg(test)]\n", "#[test]\nfn f()", "pub(", "macro_rules! a {",
+        "#define A(", "#define A \\\n", "#if a\n{\n#else\n{\n", "#include <", "#\n", "typedef struct ", "typedef int (*", "struct a { ", "int f(", "int f() {\n", "a->", "__attribute__((", "const a = ", "}\n", "\u{FEFF}",
+        "<!-- ", "<script></script>", "<script>`", "<script x=\"", "</script>"]
     for piece in pieces {
         let text = std.text.repeat(piece, 24_000 / piece.len())
-        for path in ["a.blood", "a.py", "a.ts", "a.vue", "a.sql", "a.sh", "a.md"] {
+        for path in ["a.blood", "a.py", "a.ts", "a.vue", "a.sql", "a.sh", "a.md", "a.c", "a.h", "a.go", "a.rs"] {
             let from = std.perf.now_ns()
             let f = facts(path, text)?
             for s in f.symbols { assert s.start_line >= 1 && s.end_line >= s.start_line && s.end_line <= f.file.line_count + 1 }
@@ -746,11 +751,16 @@ test "extract: 5000 malformed JS/TS template-delimiter fuzz inputs never panic o
 test "extract: any order of pieces ends, and every step goes forward" (seed: u64, mut t: std.Tape) {
     let pieces = ["(", ")", "[", "]", "{", "}", "<", ">", "=>", "=", ":", ";", ",", ".", "\n", "\n", "$$$$", "$$b$$", "`", "$${", "\"", "'", "\\", "/", "#", "*", "@", "a", "b", "1",
         "import", "export", "default", "from", "as", "type", "class", "interface", "enum", "namespace", "function", "const", "let", "async", "static", "def", "fn", "pub", "impl", "for", "needs", "test", "struct",
-        "create", "table", "select", "join", "with", "r#", "r\"", "r#\"", "br#\"", "f\"", "f\"{", "f'''", "'a", "'a'", "'''", "/*", "*/", "<<A", "<script>", "</script>", "```", "##"]
+        "create", "table", "select", "join", "with", "r#", "r\"", "r#\"", "br#\"", "f\"", "f\"{", "f'''", "'a", "'a'", "'''", "/*", "*/", "<<A", "<script>", "</script>", "```", "##",
+        "package", "func", "var", "range", "go", "use", "mod", "trait", "enum", "crate", "self", "super", "where", "macro_rules", "!", "#[", "cfg(test)", "::", "->", "-", "&",
+        "#include", "#define", "#else", "#if", "typedef", "union", "int", "static", "\\\n", "<!--", "-->", "\u{FEFF}"]
     let text = ""
     for _ in 0..t.pick(40) { text.push(pieces[t.pick(pieces.len())]); if t.pick(3) > 0 { text.push(" ") } }
-    for path in ["a.blood", "a.py", "a.ts", "a.test.ts", "a.vue", "a.sql", "a.sh", "a.md"] { facts(path, text)? }
-    for d in [Dialect.Blood, .Js, .Jsx, .Python, .Go, .Rust, .Sql, .Shell] {
+    for path in ["a.blood", "a.py", "a.ts", "a.test.ts", "a.vue", "a.sql", "a.sh", "a.md", "a.c", "a.h", "a.go", "a.rs"] {
+        let f = facts(path, text)?
+        for s in f.symbols { assert s.start_line >= 1 && s.end_line >= s.start_line && s.end_line <= f.file.line_count + 1 }
+    }
+    for d in [Dialect.Blood, .Js, .Jsx, .Python, .Go, .Rust, .Sql, .Shell, .C] {
         let code = lex(text, d, 1)
         let past: u64 = 0
         for i in 0..code.toks.len() {
@@ -884,9 +894,12 @@ test "files: every damaged byte is noticed" {
         assert (try decode_snapshot(whole.view_range(0, i))) == .Err(.Corrupt)
     }
     let later = whole.clone()
-    later.put_u32_le(6, 2)
-    later.put_u64_le(later.len() - 8, std.hash.xxh64(later.view_range(0, later.len() - 8), 0))
-    assert (try decode_snapshot(later)) == .Err(.UnsupportedVersion { got: 2 })
+    // An index of schema 1 knows no Go, Rust and C, so it has to be built again.
+    for other in [1u32, INDEX_SCHEMA + 1] {
+        later.put_u32_le(6, other)
+        later.put_u64_le(later.len() - 8, std.hash.xxh64(later.view_range(0, later.len() - 8), 0))
+        assert (try decode_snapshot(later)) == .Err(.UnsupportedVersion { got: other.to_u64() })
+    }
 }
 
 test "files: lists in the wrong order are refused, because the searches rely on it" {

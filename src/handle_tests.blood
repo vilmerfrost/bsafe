@@ -142,9 +142,37 @@ test "audit export: no secret, no home path, and never an error" {
     assert refused(audit_export_envelope(sample())) == .Some(.Malformed)
 }
 
+test "home paths: a URL of another machine is not a home path" {
+    for url in [
+        "https://api.example.com/users/alice/posts", "http://localhost:3000/Users/alice", "https://example.com/home/alice/x", "https://example.com/root/x", "wss://example.com/users/alice", "ws://h/home/a",
+        "ftp://example.com/home/alice/f.txt", "ssh://git@example.com/home/git/repo.git", "postgres://db:5432/users/alice", "HTTPS://EXAMPLE.COM/Users/Alice", "https://example.com/a?next=/users/alice",
+        "https://example.com/#/users/alice", "https://[::1]:80/users/alice", "s3://bucket/home/alice", "https://example.com//users//alice", "git+ssh://h/home/a/b", "https://x.dev/~alice/notes",
+    ] {
+        for text in [url.clone(), "see $url now", "($url)", "\"$url\", next", "a\n$url\nb", "<$url>"] { std.test.assert_eq("changed to ${strip_home_paths(text)}", strip_home_paths(text), text) }
+        // A real one behind it still goes.
+        std.test.assert_eq("behind $url: ${strip_home_paths("$url /Users/ada/x")}", strip_home_paths("$url /Users/ada/x"), "$url [HOME]")
+    }
+    for path in ["/var/www/users/alice", "/srv/data/home/alice", "/opt/app/users/alice/x.ts", "/var/www/root/x", "/api/users/alice", "GET /api/users/alice", "src/root/a", "/data/~x"] {
+        std.test.assert_eq("changed to ${strip_home_paths(path)}", strip_home_paths(path), path)
+        std.test.assert_eq("changed", strip_home_paths("opened $path today"), "opened $path today")
+    }
+}
+
+test "home paths: what names a file of this machine is one" {
+    for (text, want) in [
+        ("file:///Users/ada/src", "file:[HOME]"), ("file://localhost/home/ada/x", "file:[HOME]"), ("/USERS/ada", "[HOME]"), ("/users/ada", "[HOME]"), ("file:/Users/ada", "file:[HOME]"), ("/Users/ada", "[HOME]"), ("/home/ada/a b", "[HOME] b"), ("/root", "[HOME]"), ("/root/x", "[HOME]"),
+        ("C:\\Users\\ada\\x", "[HOME]"), ("~ada/x", "[HOME]"),
+    ] { std.test.assert_eq("$text gives ${strip_home_paths(text)}", strip_home_paths(text), want) }
+    for text in ["/tmp/-Users-ada-src-app/x.jsonl", "/private/var/home/ada", "/mnt/c/Users/ada", "sqlite:///home/ada/x.db", "vscode://file/home/ada/x", "https://example.com/open?file=/Users/ada/x", "https://h/x?a=1&cwd=%2Fhome%2Fada"] {
+        let got = strip_home_paths(text)
+        if got.contains("ada") || !got.contains("[HOME]") { std.test.assert_eq("left in: $text", got, "[HOME]") }
+        std.test.assert_eq("twice: $text", strip_home_paths(got), got)
+    }
+}
+
 test "audit export: long hostile text takes time in proportion to its length" {
     let start = std.perf.now_ns()
-    for piece in ["/", "%2F", "~a", "/Users", "-Users-", "\\", "C:", "a/home/", "/home/a ", "%2"] {
+    for piece in ["/", "%2F", "~a", "/Users", "-Users-", "\\", "C:", "a/home/", "/home/a ", "%2", "a://", "http://a/users/b?", "http://a?b=/", "file:", "x:", "/mnt/", "http://a/users/b"] {
         let _ = strip_home_paths(std.text.repeat(piece, 200_000 / piece.len()))
     }
     assert std.perf.now_ns() - start < 5_000_000_000

@@ -50,7 +50,7 @@ pub fn Rng.range_i64(mut r: Rng, lo: i64, hi: i64) -> i64 {
 pub fn Rng.bool(mut r: Rng) -> bool { r.next_u64() >> 63 == 1 }
 
 /// A length up to `max`. Nothing, one and the full length come more often than chance would have it.
-priv fn Rng.length(mut r: Rng, max: u64) -> u64 {
+fn Rng.length(mut r: Rng, max: u64) -> u64 {
     match r.range_u64(0, 16) { 0 => 0, 1 => std.num.min(1, max), 2 | 3 => max, _ => r.range_u64(0, max + 1) }
 }
 
@@ -76,7 +76,7 @@ const PIECES: [str; 65] = [
 
 const TOKEN_HEADS: [str; 6] = ["ghp_", "sk-", "AKIA", "xoxb-1-", "eyJ", "npm_"]
 
-priv fn Rng.word(mut r: Rng, len: u64) -> str {
+fn Rng.word(mut r: Rng, len: u64) -> str {
     let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     let out: str = ""
     for _ in 0..len {
@@ -118,12 +118,19 @@ pub fn Rng.cuts(mut r: Rng, len: u64) -> Vec<u64> {
 // has to be simpler than the one it came from, so that no chain of them comes back to where it began.
 
 /// Nearer to 0 by halves: 0, then half, three quarters and so on up to `n - 1`, each with the number below it. So a law
-/// about odd numbers does not get stuck where every half is even.
+/// about odd numbers does not get stuck where every half is even. No number comes twice.
 pub fn shrink_u64(n: u64, k: u64) -> Option<u64> {
-    let halvings = (k + 1) / 2
-    if halvings > 63 || n >> halvings == 0 { return if k == 0 && n > 0 { .Some(0) } else { .None } }
+    if n == 0 { return .None }
     if k == 0 { return .Some(0) }
-    .Some(n - (n >> halvings) - (k + 1) % 2)
+    if n == 2 { return if k == 1 { .Some(1) } else { .None } }
+    let at = k - 1
+    // `n - 2` is the last step of all. It would also be the first number of the halving that leaves 2.
+    let top: u64 = 0
+    while top < 63 && n >> (top + 1) > 0 { top += 1 }
+    if top > 1 && n >> (top - 1) == 2 && at >= 2 * (top - 2) { at += 1 }
+    let halvings = at / 2 + 1
+    if halvings > top { return .None }
+    .Some(n - (n >> halvings) - at % 2)
 }
 
 /// The positive number first, then nearer to 0 as `shrink_u64`.
@@ -143,14 +150,21 @@ pub fn shrink_none<T>(_: T, _: u64) -> Option<T> { .None }
 @derive(Copy)
 priv enum Cut { Drop { from: u64, to: u64 }, Past { k: u64 } }
 
-/// All items, then each half, each quarter, and so on down to each item alone.
+priv fn pieces_of(n: u64, size: u64) -> u64 { (n + size - 1) / size }
+
+/// All items, then each half, each quarter, and so on down to each item alone, and no part twice.
 priv fn cut(n: u64, k: u64) -> Cut {
     let left = k
     let size = n
     while size > 0 {
-        let parts = (n + size - 1) / size
-        if left < parts { return .Drop { from: left * size, to: std.num.min(n, (left + 1) * size) } }
-        left -= parts
+        let parts = pieces_of(n, size)
+        // The rest at the end may be one that a larger size has left out already.
+        let again = false
+        let larger = n
+        while larger > size { if (pieces_of(n, larger) - 1) * larger == (parts - 1) * size { again = true }; larger /= 2 }
+        let fresh = if again { parts - 1 } else { parts }
+        if left < fresh { return .Drop { from: left * size, to: std.num.min(n, (left + 1) * size) } }
+        left -= fresh
         size /= 2
     }
     .Past { k: left }
@@ -208,7 +222,8 @@ pub fn shrink_str(s: str, k: u64) -> Option<str> {
         lines.push(bytes.len())
         match cut(count, left) {
             .Drop { from, to } => return .Some(spliced(s, lines[from], lines[to], "")),
-            .Past { k: rest } => { left = rest },
+            // All characters are all lines, which the first step has left out.
+            .Past { k: rest } => { left = rest + 1 },
         }
     }
     match cut(n, left) {
@@ -223,33 +238,71 @@ pub fn shrink_str(s: str, k: u64) -> Option<str> {
     .None
 }
 
-/// Leaves out runs of items, then single items, then makes the items smaller with `item`, all of them in turn.
+/// How many steps a shrinker has, or `limit` when it has that many or more. It asks for the `k`th step only, and relies on
+/// `.None` standing behind the last one.
+priv fn count_steps(limit: u64, has: |u64| -> bool) -> u64 {
+    if limit == 0 || has(limit - 1) { return limit }
+    let lo: u64 = 0
+    let hi = limit - 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if has(mid) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn steps_of<T: std.Clone + std.Storable>(xs: Vec<T>, limit: u64, item: |T, u64| -> Option<T>) -> Vec<u64> {
+    let counts: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { counts.push(count_steps(limit, { j => item(xs[i], j) is .Some(_) })) }
+    counts
+}
+
+/// Leaves out runs of items, then single items, then makes the items smaller with `item`, all of them in turn. An item that
+/// has no step left drops out, so that no value comes twice.
 pub fn shrink_vec<T: std.Clone + std.Storable>(xs: Vec<T>, k: u64, item: |T, u64| -> Option<T>) -> Option<Vec<T>> {
     let n = xs.len()
     match cut(n, k) {
         .Drop { from, to } => .Some([xs[i].clone() for i in 0..n if i < from || i >= to]),
         .Past { k: rest } => {
-            // An item without a step `rest / n` passes its turn on, so `.None` means that no item has one.
-            for turn in 0..n {
-                let at = (rest + turn) % n
-                if item(xs[at], rest / n) is .Some(small) {
-                    return .Some([if i == at { small.clone() } else { xs[i].clone() } for i in 0..n])
-                }
+            // Nobody has more than `rest` steps before this one, so a longer list does not need its full count.
+            let counts = steps_of(xs, rest + 1, item)
+            let left = rest
+            let round: u64 = 0
+            loop {
+                // The items still in the game all take part until the shortest of them has no step left.
+                let live: u64 = 0
+                let shortest = std.u64.MAX
+                for c in counts { if c > round { live += 1; shortest = std.num.min(shortest, c) } }
+                if live == 0 { return .None }
+                let rounds = shortest - round
+                if left / live >= rounds { left -= rounds * live; round = shortest; continue }
+                round += left / live
+                left %= live
+                break
             }
-            .None
+            let at: u64 = 0
+            while counts[at] <= round || left > 0 { if counts[at] > round { left -= 1 }; at += 1 }
+            if item(xs[at], round) is .Some(small) { .Some([if i == at { small.clone() } else { xs[i].clone() } for i in 0..n]) } else { .None }
         },
     }
 }
 
-/// Makes the two sides smaller in turn. A side without a step passes its turn on.
+/// Makes the two sides smaller in turn. When one side has no step left, the other goes on alone, so that no value comes
+/// twice.
 pub fn shrink_pair<A: std.Clone + std.Storable, B: std.Clone + std.Storable>(pair: (A, B), k: u64, first: |A, u64| -> Option<A>, second: |B, u64| -> Option<B>) -> Option<(A, B)> {
-    for turn in 0u64..2 {
-        if (k + turn) % 2 == 0 {
-            if first(pair.0, k / 2) is .Some(a) { return .Some((a.clone(), pair.1.clone())) }
-        } else {
-            if second(pair.1, k / 2) is .Some(b) { return .Some((pair.0.clone(), b.clone())) }
-        }
+    // Steps 0, 2, 4 .. belong to the first side and 1, 3, 5 .. to the second. From where one side ends, all belong to the other.
+    let a_turns = (k + 1) / 2
+    let a_steps = count_steps(a_turns, { j => first(pair.0, j) is .Some(_) })
+    let b_turns = k / 2
+    let b_steps = if a_steps < a_turns { b_turns } else { count_steps(b_turns, { j => second(pair.1, j) is .Some(_) }) }
+    let for_first = a_steps == a_turns && (b_steps < b_turns || k % 2 == 0)
+    if for_first {
+        if first(pair.0, k - b_steps) is .Some(a) { return .Some((a.clone(), pair.1.clone())) }
+        if b_steps < b_turns { return .None }
     }
+    if second(pair.1, k - a_steps) is .Some(b) { return .Some((pair.0.clone(), b.clone())) }
+    if for_first || a_steps < a_turns { return .None }
+    if first(pair.0, k - b_steps) is .Some(a) { return .Some((a.clone(), pair.1.clone())) }
     .None
 }
 

@@ -1,6 +1,7 @@
 namespace bsafe.fence_tests
 
-// Holds the fence of today against the fence of 0.1.0, which stands at the end of this file as it was released.
+// Holds the fence of today against the fence of 0.1.0, which stands at the end of this file. One rule has changed since, on
+// purpose and in both: copies of the files in `.kube`, `.docker` and `.config/gh`, and the stores of `gcloud` (0.5.0).
 // Every path is made up.
 
 fn denying(move globs: Vec<str>) -> bsafe.fence.FencePolicy { bsafe.fence.FencePolicy { extra_deny_globs: globs } }
@@ -14,7 +15,7 @@ fn agree(policy: bsafe.fence.FencePolicy, fence: bsafe.fence.CompiledFence, path
 }
 
 /// Names on both sides of every rule. `names()` joins them to paths.
-const NAMES: [str; 119] = [
+const NAMES: [str; 136] = [
     ".env", ".envrc", ".env.local", ".env-prod", ".env_x", ".environment", "prod.env", ".env.example", ".env.sample", ".env.template",
     "env", "a.pem", "a.key", "a.p12", "a.pfx", "a.pkcs12", "a.p8", "a.pk8", "a.jks", "a.jceks", "a.bks", "a.keystore", "a.keytab",
     "a.kdbx", "a.ppk", "a.gpg", "a.asc", "a.pgp", "a.agekey", ".pem", "pem", "a.pem.txt", "id_rsa", "id_rsa.pub", "id_ed25519", "id_ecdsa_sk", "id_dsa-old",
@@ -26,6 +27,8 @@ const NAMES: [str; 119] = [
     "client.pem.bak", ".env~", "~", "a~", ".bak", "client.pem.swp.tmp", "client.pem.", "client.pem ", " client.pem", " .env", " ",
     "client.pem::$$DATA", ":", "a:b", ".env:x", "client.pem. . ", "README.md", "main.blood", "src", "a..b", "...", "a", "b", "abc", "logs", "x.log",
     "x.sqlite", "private", "build", "out", ".git", "hooks", ".gitignore", "node_modules", "\x01", "a?c",
+    "gcloud", "access_tokens.db", "credentials.db", "credentials.db-wal", "access_tokens.db.bak", "access_tokens.db-journal~", "config.bak", "config~", "config.", ".config.swp", "config.json.bak", "hosts.yml.bak", "hosts.yml.old~",
+    "config::$$DATA", " config .bak", "config.bakery", ".config\u{200B}",
 ]
 /// Pieces outside the plain form: other separators, dots, NUL, and letters that fold.
 const ODD: [str; 16] = [
@@ -82,7 +85,7 @@ test "fence parity: every name under every option, alone, above and below anothe
         let fence = bsafe.fence.CompiledFence.new(policy)
         for list in [NAMES[0..NAMES.len()], ODD[0..ODD.len()]] {
             for name in list {
-                for path in [name.clone(), "a/$name", "$name/a", "./$name//", ".ssh/$name", ".kube/$name", ".docker/$name", ".config/gh/$name",
+                for path in [name.clone(), "a/$name", "$name/a", "./$name//", ".ssh/$name", ".kube/$name", ".docker/$name", ".config/gh/$name", ".config/gcloud/$name", "$name/gcloud/credentials.db",
                              "$name/config", "x/../$name", "$name/../x", "a\\$name", std.text.upper(name)] { agree(policy, fence, path) }
             }
         }
@@ -211,7 +214,7 @@ pub fn bench_fence_globs_compiled(mut b: std.perf.Bencher) -> u64 {
     n
 }
 
-// ---- The fence of 0.1.0. Do not edit: it is what the tests above compare with.
+// ---- The fence of 0.1.0. It is what the tests above compare with, so edit it only when a rule changes on purpose: see AGENTS.md.
 
 priv const KEY_SUFFIXES: [str; 18] = [
     ".pem", ".key", ".p12", ".pfx", ".pkcs12", ".p8", ".pk8", ".jks", ".jceks", ".bks", ".keystore", ".keytab",
@@ -314,13 +317,35 @@ priv fn secret_spelling(name: str, leaf: bool) -> Option<str> {
     }
 }
 
+/// Every name that `name` may be a copy of, itself included. Added in 0.5.0.
+priv fn originals(name: str) -> Vec<str> {
+    let out: Vec<str> = [name.clone()]
+    let rest = name[0..name.find(":") ?? name.len()].clone()
+    let swap = false
+    loop {
+        let before = rest.len()
+        rest = std.text.trim_matches(rest, " ")
+        while rest.ends_with(".") || rest.ends_with(" ") { rest = rest[0..rest.len() - 1].clone() }
+        for end in COPY_SUFFIXES { if rest.ends_with(end) { rest = rest[0..rest.len() - end.len()].clone(); if end == ".swp" { swap = true } } }
+        out.push(rest.clone())
+        // An editor keeps `.config.swp` beside `config`.
+        if swap && rest.starts_with(".") { out.push(rest[1..].clone()) }
+        if rest.len() == before || rest.is_empty() { return out }
+    }
+}
+
 /// Whether the folder at `at` holds credentials whatever the names below it are.
 priv fn in_secret_folder(policy: bsafe.fence.FencePolicy, names: Vec<str>, at: u64) -> bool {
     let name = names[at].clone()
     let last = names.len() - 1
-    if at + 1 == last && name == ".kube" && names[last] == "config" { return true }
-    if at + 1 == last && name == ".docker" && names[last] == "config.json" { return true }
-    if at + 2 == last && name == ".config" && names[at + 1] == "gh" && names[last] == "hosts.yml" { return true }
+    if at + 1 == last && name == ".kube" && originals(names[last]).contains("config") { return true }
+    if at + 1 == last && name == ".docker" && originals(names[last]).contains("config.json") { return true }
+    if at + 2 == last && name == ".config" && names[at + 1] == "gh" && originals(names[last]).contains("hosts.yml") { return true }
+    if at + 2 == last && name == ".config" && names[at + 1] == "gcloud" {
+        for store in ["access_tokens.db", "credentials.db"] {
+            for end in ["", "-wal", "-journal", "-shm"] { if originals(names[last]).contains("$store$end") { return true } }
+        }
+    }
     let known = false
     for folder in SECRET_FOLDERS { if name == folder { known = true } }
     if !known { return false }

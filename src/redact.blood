@@ -143,6 +143,8 @@ pub struct Redactor {
     priv bare_blanks: std.bytes.Bytes,
     /// Bounded lookahead buffer (`<= MAX_BARE_PENDING`) for non-blank boundary bytes split across chunks during `mid_bare`.
     priv bare_pending: std.bytes.Bytes,
+    /// What was found, for `redact_with_report`. Streams leave it off.
+    priv tally: Tally,
 }
 
 pub fn Redactor.new() -> Redactor { Redactor.with_max_line(MAX_LINE) }
@@ -157,6 +159,7 @@ pub fn Redactor.with_max_line(bytes: u64) -> Redactor {
         mid_quote: 0, mid_slashes: 0, mid_parens: 0, mid_braces: 0, mid_in_block: false,
         mid_swallow: .None, mid_bare: .None, mid_before_blanks: 0,
         bare_blanks: std.bytes.Bytes.new(), bare_pending: std.bytes.Bytes.new(),
+        tally: Tally { on: false, key: false, url: false, token: false, value: false, marks: 0 },
     }
 }
 
@@ -1230,6 +1233,88 @@ pub fn redact_bytes(text: [u8]) -> Vec<u8> {
     out.into_vec()
 }
 
+// ---- Report
+
+/// Which rule found a secret.
+@derive(Copy, Eq, Show)
+pub enum RedactKind {
+    /// A PEM or PGP private key.
+    PrivateKey,
+    /// The password in `scheme://user:password@host`.
+    UrlPassword,
+    /// Text with the shape of a known token.
+    Token,
+    /// The value under a secret name.
+    Value,
+}
+
+pub fn RedactKind.label(kind: RedactKind) -> str {
+    match kind { .PrivateKey => "private_key", .UrlPassword => "url_password", .Token => "token", .Value => "value" }
+}
+
+/// What `redact_with_report` did. No field holds a part of a secret, its length or its place.
+@derive(Eq, Show)
+pub struct RedactReport {
+    /// Exactly what `redact` gives.
+    text: str,
+    changed: bool,
+    /// How many marks were put in, which is at least 1 for a changed text. Two secrets behind one mark count once, and so
+    /// does a secret of several lines. A mark that stood in the text before does not count.
+    redactions: u64,
+    /// Each rule that found something, once, in the order of `RedactKind`.
+    kinds: Vec<RedactKind>,
+}
+
+/// Which rules changed the text so far, and how many marks they left.
+@derive(Copy)
+priv struct Tally { on: bool, key: bool, url: bool, token: bool, value: bool, marks: u64 }
+
+priv fn count_marks(s: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(s, at, s.len(), MARK)
+        if at == s.len() { return n }
+        n += 1
+        at += MARK.len()
+    }
+}
+
+/// Compares a line with what each of the four steps made of it.
+priv fn tally_line(mut t: Tally, line: [u8], a: [u8], b: [u8], c: [u8], shown: [u8]) {
+    let key = !std.bytes.eq(line, a)
+    let url = !std.bytes.eq(a, b)
+    let token = !std.bytes.eq(b, c)
+    let value = !std.bytes.eq(c, shown)
+    if !(key || url || token || value) { return }
+    t.key = t.key || key
+    t.url = t.url || url
+    t.token = t.token || token
+    t.value = t.value || value
+    let before = count_marks(line)
+    t.marks += std.num.max(count_marks(shown), before + 1) - before
+}
+
+/// `redact`, and what it found. Use it where a tool has to say that it took something out, and how much.
+pub fn redact_with_report(s: str) -> RedactReport {
+    let r = Redactor.with_max_line(std.u64.MAX)
+    r.tally.on = true
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    r.feed(s, mut out)
+    r.finish(mut out)
+    let text = std.bytes.Bytes.into_str_lossy(move out)
+    let t = r.tally
+    let changed = text != s
+    let kinds: Vec<RedactKind> = []
+    if changed {
+        if t.key { kinds.push(.PrivateKey) }
+        if t.url { kinds.push(.UrlPassword) }
+        if t.token { kinds.push(.Token) }
+        if t.value { kinds.push(.Value) }
+    }
+    RedactReport { text, changed, redactions: if changed { std.num.max(t.marks, 1) } else { 0 }, kinds }
+}
+
 // ---- Bytes
 
 priv fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
@@ -1317,6 +1402,8 @@ priv fn take_line(mut r: Redactor, whole: [u8], ended: bool, mut out: std.bytes.
             // The end of a key whose beginning is not in this text.
             r.held.clear()
             out.push_str(MARK)
+            r.tally.key = true
+            r.tally.marks += 1
             show_line(mut r, whole[edge.to..], ended, false, mut out)
             return
         }
@@ -1382,7 +1469,9 @@ priv fn show_line(mut r: Redactor, line: [u8], ended: bool, flushing_mid: bool, 
     let a = hide_pem(mut r, line[0..end])
     let b = hide_urls(a)
     let c = hide_tokens(mut r, b, r.mid_line && r.mid_alnum, flushing_mid)
+    let from = out.len()
     hide_values(mut r, c, flushing_mid, mut out)
+    if r.tally.on { tally_line(mut r.tally, line[0..end], a, b, c, out.view_range(from, out.len())) }
     out.push_bytes(line[end..])
     if ended { out.push_byte('\n') }
 }
@@ -1597,7 +1686,10 @@ priv fn url_password(s: [u8], start: u64, end: u64, at: u64, line_at: u64, web: 
 /// A known beginning, the least number of characters behind it, and whether they must look random.
 priv struct Shape { head: str, least: u64, random: bool }
 
-const SHAPES: [Shape; 28] = [
+const SHAPES: [Shape; 33] = [
+    Shape { head: "dop_v1_", least: 32, random: false }, Shape { head: "doo_v1_", least: 32, random: false },
+    Shape { head: "dor_v1_", least: 32, random: false }, Shape { head: "AGE-SECRET-KEY-1", least: 32, random: false },
+    Shape { head: "AGE-SECRET-KEY-PQ-1", least: 32, random: false },
     Shape { head: "ghp_", least: 8, random: false }, Shape { head: "gho_", least: 8, random: false },
     Shape { head: "ghu_", least: 8, random: false }, Shape { head: "ghs_", least: 8, random: false },
     Shape { head: "ghr_", least: 8, random: false }, Shape { head: "github_pat_", least: 8, random: false },
@@ -1639,6 +1731,34 @@ priv fn looks_random(s: [u8]) -> bool {
     joined
 }
 
+/// Past the word at `from`, without dots.
+priv fn word_run(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_word(s[i]) { i += 1 }
+    i
+}
+
+/// `SG.`, 22 characters, a dot and 43 characters: a SendGrid key. Names such as `SG.utils.format` have other lengths.
+priv fn is_sendgrid(s: [u8], i: u64) -> bool {
+    if !has_at(s, i, "SG.") { return false }
+    let dot = word_run(s, i + 3)
+    dot == i + 25 && dot < s.len() && s[dot] == '.' && word_run(s, dot + 1) >= dot + 44
+}
+
+/// `hvs.`, `hvb.` or `hvr.` and the random text of a HashiCorp Vault token. Code such as `hvs.getVaultSecretsManagerClient`
+/// has no digit and few capitals.
+priv fn is_vault(s: [u8], i: u64) -> bool {
+    if !(has_at(s, i, "hvs.") || has_at(s, i, "hvb.") || has_at(s, i, "hvr.")) { return false }
+    let end = word_run(s, i + 4)
+    if end < i + 28 { return false }
+    let capitals: u64 = 0
+    for b in s[i + 4..end] {
+        if std.text.is_ascii_digit(b) { return true }
+        if std.text.is_ascii_upper(b) { capitals += 1 }
+    }
+    capitals * 4 >= end - i - 4
+}
+
 @derive(Copy)
 priv struct TokenHit { at: u64, to: u64, mode: BareMode }
 
@@ -1661,6 +1781,9 @@ priv fn token_at(s: [u8], i: u64) -> Option<TokenHit> {
             for prose in BEARER_PROSE { if same_word(s[from..word], prose) { return .None } }
         }
         return if end > from { .Some(TokenHit { at: from, to: end, mode: .TokenBearer }) } else { .None }
+    }
+    if (b == 'S' && is_sendgrid(s, i)) || (b == 'h' && is_vault(s, i)) {
+        return .Some(TokenHit { at: i, to: token_run(s, i), mode: .TokenShape })
     }
     for shape in SHAPES {
         if b != shape.head.byte(0) || !has_at(s, i, shape.head) { continue }

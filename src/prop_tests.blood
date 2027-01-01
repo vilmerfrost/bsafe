@@ -73,7 +73,13 @@ test "prop: each step of a shrinker is simpler, and the list ends" {
         let k: u64 = 0
         while shrink_u64(n, k) is .Some(m) { assert m < n; k += 1 }
         assert k <= 127 && (n > 0) == (shrink_u64(n, 0) == Option.Some(0u64))
-        if n > 1 { assert shrink_u64(n, k - 2) == Option.Some(n - 1) && shrink_u64(n, k - 1) == Option.Some(n - 2) }
+        if n > 2 { assert shrink_u64(n, k - 2) == Option.Some(n - 1) && shrink_u64(n, k - 1) == Option.Some(n - 2) }
+    }
+    for n in 0u64..600 {
+        let seen: Set<u64> = Set.new()
+        for k in 0..130u64 { if shrink_u64(n, k) is .Some(m) { assert m < n && seen.insert(m) } else { assert shrink_u64(n, k + 1) is .None } }
+        // The number below is always there, so that no failure ends one above the smallest.
+        assert n == 0 || seen.contains(n - 1)
     }
     for n in [0i64, 5, -1, -43, std.i64.MAX, std.i64.MIN] {
         let k: u64 = 0

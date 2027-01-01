@@ -1,0 +1,361 @@
+namespace bsafe.index
+
+// Go, Rust and C, files that begin with a byte order mark, and the questions that came with schema 2. Every name is made up.
+
+test "extract: Go" {
+    let text = r##"// Package store. func hidden() {}
+package store
+
+import "fmt"
+import (
+	"context"
+	db "example.com/app/internal/db"
+	_ "embed"
+	. "strings"
+)
+
+const Limit = 10
+const (
+	small = iota
+	Large
+)
+
+var cache, Other = load(1), map[string]int{}
+
+type Id = string
+type Store[T any] struct {
+	items []T
+	run   func(x int) error
+}
+type Reader interface {
+	Read(ctx context.Context) (string, error)
+	close()
+}
+
+func New(n int) *Store[int] {
+	return &Store[int]{items: make([]int, n)}
+}
+
+func (s *Store[T]) Save(ctx context.Context, x T) (map[string]interface{}, error) {
+	if err := s.check(x); err != nil {
+		return nil, fmt.Errorf("bad {%w", err)
+	}
+	rows := db.Query(ctx, `SELECT id FROM users WHERE id = $1`, x)
+	go func() { notify(rows) }()
+	return Map[int, string](rows), nil
+}
+
+func Map[K comparable, V any](m V) K { return convert(m) }
+"##
+    expect("internal/store/store.go", text, [
+        "Const store.Limit 12-12 pub", "Const store.small 14-14", "Const store.Large 15-15 pub", "Const store.cache 18-18", "Const store.Other 18-18 pub",
+        "Other store.Id 20-20 pub", "Struct store.Store 21-24 pub", "Trait store.Reader 25-28 pub", "Method store.Reader.Read 26-26 pub", "Method store.Reader.close 27-27",
+        "Fn store.New 30-32 pub", "Method store.Store.Save 34-41 pub", "Fn store.Map 43-43 pub",
+        "import fmt 4", "import context 6", "import example.com/app/internal/db as db 7", "import embed as _ 8", "import strings as . 9",
+        "Direct - > load 18", "Direct store.New > make 31",
+        "Method store.Store.Save > s.check 35", "Method store.Store.Save > fmt.Errorf 36", "Method store.Store.Save > db.Query 38", "Sql store.Store.Save > users 38",
+        "Direct store.Store.Save > notify 39", "Direct store.Store.Save > Map 40", "Direct store.Map > convert 43",
+    ])
+    let f = facts("internal/store/store.go", text)?
+    assert f.file.lang == .Go
+    std.test.assert_eq("", f.symbols[11].signature, "func (s *Store[T]) Save(ctx context.Context, x T) (map[string]interface{}, error)")
+    expect("internal/store/store_test.go", "package store\n\nfunc TestSave(t *testing.T) {\n\tt.Run(\"a\", func(t *testing.T) { New(1) })\n}\nfunc Testing() {}\nfunc helper() {}\n", [
+        "Test store.TestSave 3-5", "Fn store.Testing 6-6 pub", "Fn store.helper 7-7", "Method store.TestSave > t.Run 4", "Direct store.TestSave > New 4",
+    ])
+    // `TestX` is a test only in a file that `go test` reads.
+    expect("a.go", "package a\nfunc TestX() {}\n", ["Fn a.TestX 2-2 pub"])
+}
+
+test "extract: Rust" {
+    let text = r##"//! Docs. fn hidden() {}
+use std::collections::HashMap;
+use crate::net::{self, http::{get, post as send}, tls::*};
+use super::util::clean;
+mod inner;
+extern crate serde as ser;
+
+pub const LIMIT: usize = compute(3);
+static mut COUNT: u32 = 0;
+pub type Id = String;
+
+#[derive(Debug, Clone)]
+pub struct Point<'a> { pub x: i64, name: &'a str }
+pub(crate) struct Pair(i32, i32);
+pub enum Shape { Dot, Line(Point<'static>) }
+
+pub trait Draw: Sized {
+    fn draw(&self) -> String;
+    fn twice(&self) { self.draw(); }
+}
+
+impl<'a> Point<'a> {
+    pub fn new(x: i64) -> Self { Self { x, name: "}" } }
+    pub async fn load(&self, id: &str) -> Result<Vec<u8>, Error> where Self: Sized {
+        let rows = sqlx::query("SELECT x FROM points WHERE id = ?").fetch_all(id).await?;
+        let c = 'a'; let n = "a".parse::<i64>()?;
+        println!("{}", format(c));
+        rows.iter().map(|r| decode(r)).collect::<Vec<_>>();
+        Shape::Line(1); crate::net::http::get(n)
+    }
+}
+
+impl<T: Draw> fmt::Display for Wrapper<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "x") }
+}
+
+macro_rules! twice { ($x:expr) => { run($x) } }
+
+pub(crate) mod deep {
+    use self::more::thing;
+    pub fn go() { super::start() }
+}
+
+pub extern "C" fn start() -> impl Fn(i32) -> i32 { move |x| x }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn helper() {}
+    #[test]
+    fn saves() { helper(); assert_eq!(start()(1), 1); }
+    #[tokio::test(flavor = "x")]
+    async fn loads() {}
+}
+"##
+    expect("net/src/geo.rs", text, [
+        "Const geo.LIMIT 8-8 pub", "Const geo.COUNT 9-9", "Other geo.Id 10-10 pub", "Struct geo.Point 13-13 pub", "Struct geo.Pair 14-14", "Enum geo.Shape 15-15 pub",
+        "Trait geo.Draw 17-20 pub", "Method geo.Draw.draw 18-18", "Method geo.Draw.twice 19-19",
+        "Method geo.Point.new 23-23 pub", "Method geo.Point.load 24-30 pub", "Method geo.Wrapper.fmt 34-34", "Fn geo.twice 37-37",
+        "Other geo.deep 39-42", "Fn geo.deep.go 41-41 pub", "Fn geo.start 44-44 pub",
+        "Other geo.tests 47-54", "Fn geo.tests.helper 49-49", "Test geo.tests.saves 51-51", "Test geo.tests.loads 53-53",
+        "import std.collections.HashMap 2", "import crate.net 3 relative", "import crate.net.http.get 3 relative", "import crate.net.http.post as send 3 relative", "import crate.net.tls as * 3 relative",
+        "import crate.util.clean 4 relative", "import crate.geo.inner 5 relative", "import serde as ser 6", "import crate.geo.deep.more.thing 40 relative", "import crate.geo as * 48 relative",
+        "Direct geo.LIMIT > compute 8", "Method geo.Draw.twice > self.draw 19",
+        "Direct geo.Point.load > sqlx.query 25", "Sql geo.Point.load > points 25", "Method geo.Point.load > fetch_all 25",
+        "Method geo.Point.load > parse 26", "Direct geo.Point.load > println 27", "Direct geo.Point.load > format 27",
+        "Method geo.Point.load > rows.iter 28", "Method geo.Point.load > map 28", "Direct geo.Point.load > decode 28", "Method geo.Point.load > collect 28",
+        "Direct geo.Point.load > crate.net.http.get 29",
+        "Direct geo.Wrapper.fmt > write 34", "Direct geo.twice > run 37", "Direct geo.deep.go > super.start 41",
+        "Direct geo.tests.saves > helper 51", "Direct geo.tests.saves > assert_eq 51", "Direct geo.tests.saves > start 51",
+    ])
+    let f = facts("net/src/geo.rs", text)?
+    assert [s.name.clone() for s in f.symbols if s.is_test] == ["tests", "helper", "saves", "loads"]
+    std.test.assert_eq("", f.symbols[10].signature, "pub async fn load(&self, id: &str) -> Result<Vec<u8>, Error> where Self: Sized")
+    for (path, want) in [("src/lib.rs", ""), ("src/main.rs", ""), ("src/net/mod.rs", "net"), ("a/src/net/http.rs", "net.http"), ("build.rs", "build"), ("src/bin/tool.rs", "bin.tool")] { std.test.assert_eq(path, rust_module(path), want) }
+}
+
+test "extract: C" {
+    let text = r##"/* int hidden(void) { } */
+#include <stdio.h>
+#include "util/list.h"
+#include "../core/types.h"
+#define LIMIT 10
+#define MAX(a, b) \
+    pick((a), (b))
+#ifndef GUARD_H
+#define GUARD_H
+#endif
+
+typedef unsigned long id_t;
+typedef int (*handler_fn)(struct node *n, void *arg);
+typedef struct node {
+    struct node *next;
+    int (*run)(int);
+} node_t;
+typedef enum { RED, GREEN } color_t;
+struct __attribute__((packed)) pair { int a, b; };
+union value;
+static const int sizes[] = { 1, 2 };
+const char *const NAME = "}";
+extern int shared(void);
+
+static inline int
+add(int a, int b)
+{
+    return sub(a, -b);
+}
+
+MODULE_LICENSE("MIT");
+
+struct node *node_new(size_t n) __attribute__((malloc));
+
+struct node *node_new(size_t n)
+{
+#ifdef DEBUG
+    if (n > LIMIT) {
+#else
+    if (n > MAX(1, 2)) {
+#endif
+        log_it("big \" { %d", n);
+    }
+    char c = '{';
+    list->ops->push(list, c);
+    sqlite3_exec(db, "SELECT id FROM nodes", 0, 0, 0);
+    return malloc(sizeof(struct node));
+}
+
+int main(void) { return node_new(1) != 0; }
+"##
+    expect("src/node.c", text, [
+        "Const LIMIT 5-5 pub", "Fn MAX 6-7 pub", "Other id_t 12-12 pub", "Other handler_fn 13-13 pub", "Struct node 14-17 pub", "Other node_t 14-17 pub", "Enum color_t 18-18 pub",
+        "Struct pair 19-19 pub", "Const sizes 21-21", "Const NAME 22-22 pub", "Fn add 25-29", "Fn node_new 35-48 pub", "Fn main 50-50 pub",
+        "import stdio.h 2", "import util/list.h 3 relative", "import core/types.h 4 relative",
+        "Direct MAX > pick 7", "Direct add > sub 28", "Direct - > MODULE_LICENSE 31",
+        "Direct node_new > MAX 40", "Direct node_new > log_it 42", "Method node_new > list.ops.push 45", "Direct node_new > sqlite3_exec 46", "Sql node_new > nodes 46", "Direct node_new > malloc 47",
+        "Direct main > node_new 50",
+    ])
+    std.test.assert_eq("", facts("src/node.c", text)?.symbols[10].signature, "static inline int add(int a, int b)")
+    // A function that gives back a pointer to one, and a plain pointer to a function beside it.
+    expect("src/open.c", "static void (*find_sym(struct lib *h, const char *z))(void){\n  return look(h);\n}\nsig_t (*old)(int);\nint next(void) { return 0; }\n", [
+        "Fn find_sym 1-3", "Fn next 5-5 pub", "Direct find_sym > look 2", "Direct - > sig_t 4",
+    ])
+    std.test.assert_eq("", facts("src/open.c", "void (*pick(int n))(void) { }\n")?.symbols[0].signature, "void (*pick(int n))(void)")
+    // A keyword of one language is a name in the next.
+    expect("src/go.c", "static void go(int n) { select(n); match(n); if (n) { range(n); } }\n", ["Fn go 1-1", "Direct go > select 1", "Direct go > match 1", "Direct go > range 1"])
+    expect("src/go.rs", "fn select() { go(1); if (true) { switch(2) } }\n", ["Fn go.select 1-1", "Direct go.select > go 1", "Direct go.select > switch 1"])
+    expect("go/m.go", "package m\nfunc match() { move(1); loop(2); select {} }\n", ["Fn m.match 2-2", "Direct m.match > move 2", "Direct m.match > loop 2"])
+    // A header is where a prototype counts.
+    expect("include/node.h", "#pragma once\nint node_free(struct node *n);\nextern void *node_get(int id) __nonnull((1));\nint counter;\nstatic inline int one(void) { return two(); }\n", [
+        "Fn node_free 2-2 pub", "Fn node_get 3-3 pub", "Fn one 5-5", "Direct one > two 5",
+    ])
+}
+
+test "extract: a byte order mark hides nothing" {
+    for (path, text, want) in [
+        ("a.py", "def bom_fn():\n    go()\n", "Fn a.bom_fn 1-2 pub\nDirect a.bom_fn > go 2"), ("a.ts", "function f() { g() }\n", "Fn f 1-1\nDirect f > g 1"),
+        ("a.blood", "fn f() { g() }\n", "Fn f 1-1\nDirect f > g 1"), ("a.go", "package a\nfunc f() { g() }\n", "Fn a.f 2-2\nDirect a.f > g 2"), ("a.rs", "fn f() { g() }\n", "Fn a.f 1-1\nDirect a.f > g 1"),
+        ("a.c", "#define A 1\n", "Const A 1-1 pub"), ("a.sql", "CREATE TABLE t (id int);\n", "Table t 1-1 pub"), ("a.sh", "#!/bin/sh\nf() {\n  true\n}\n", "Fn f 2-4 pub"), ("a.md", "# One\n", "Heading One 1-1"),
+        ("a.vue", "<script>\nfunction f() { g() }\n</script>\n", "Class a 1-3 pub\nFn a.f 2-2\nDirect a.f > g 2"),
+    ] {
+        std.test.assert_eq(path, shown(facts(path, text)?), want)
+        let marked = facts(path, "\u{FEFF}$text")?
+        std.test.assert_eq("$path with a mark", shown(marked), want)
+        assert marked.file.line_count == facts(path, text)?.file.line_count
+    }
+    // Only the first one is a mark, and a file may hold nothing else.
+    assert facts("a.py", "\u{FEFF}")?.symbols.is_empty()
+    let src = "\u{FEFF}def f(): pass"
+    for lang in [LexLang.Python, .JsTs, .Blood, .Go, .Rust, .Shell] {
+        let toks = lex_tokens(src, lang)
+        assert toks[0].start == 3 && toks[0].line == 1 && toks[0].first && check_lex_invariants(src, lang) == .Pass
+    }
+}
+
+test "extract: Vue scripts in comments, strings and templates" {
+    expect("A.vue", "<!-- <script>\nfunction old() {}\n</script> -->\n<script setup>\nconst a = \"</script>\"\nconst b = `x </script> $${f()}`\n// it's </script> here\nfunction g() { h() }\n</script>\n", [
+        "Class A 1-9 pub", "Const A.a 5-5", "Const A.b 6-6", "Direct - > f 6",
+    ])
+    expect("B.vue", "<script>\nconst a = '<\\/script>'\nconst r = /[\"']/\nfunction g() { h() }\n</script>\n<script setup lang=\"ts\">\nfunction k() { m() }\n</script>\n", [
+        "Class B 1-8 pub", "Const B.a 2-2", "Const B.r 3-3", "Fn B.g 4-4", "Fn B.k 7-7", "Direct B.g > h 4", "Direct B.k > m 7",
+    ])
+}
+
+// ---- Questions
+
+fn view_of(files: [(str, str)]) -> MergedIndexView fails { std.NotFound } {
+    let all: Vec<FileFacts> = []
+    for f in files { all.push(facts(f.0, f.1)?) }
+    merge_snapshot_and_overlay(CodeSnapshot.from_facts("c", "t", 0, move all), WorktreeOverlay.empty("w", "c")) catch { _ => fail std.NotFound {} }
+}
+
+fn around(v: MergedIndexView, path: str, line: u64) -> str { match v.enclosing_symbol(path, line) { .Some(s) => s.qualified_name.clone(), .None => "-" } }
+
+test "queries: the symbol around a line" {
+    let v = view_of([
+        ("app/a.py", "import os\n\n@app.get(\"/x\")\ndef page():\n    def inner():\n        return 1\n    return inner()\n\nclass Store:\n    def save(self):\n        pass\n\n    def load(self): pass\n\nlast = 1\n"),
+        ("b.ts", "function f() { g() }\nconst a = 1\n"),
+        ("empty.py", ""),
+    ])?
+    for (line, want) in [(0u64, "-"), (1, "-"), (2, "-"), (3, "app.a.page"), (4, "app.a.page"), (5, "app.a.page.inner"), (6, "app.a.page.inner"), (7, "app.a.page"), (8, "-"), (9, "app.a.Store"), (10, "app.a.Store.save"), (11, "app.a.Store.save"), (12, "app.a.Store"), (13, "app.a.Store.load"), (14, "-"), (15, "-"), (16, "-"), (std.u64.MAX, "-")] {
+        std.test.assert_eq("line $line", around(v, "app/a.py", line), want)
+    }
+    assert around(v, "b.ts", 1) == "f" && around(v, "b.ts", 2) == "a"
+    assert around(v, "empty.py", 1) == "-" && around(v, "none.py", 1) == "-" && around(v, "", 1) == "-"
+}
+
+/// The slow and plain way to the same answer: the shortest symbol around the line.
+fn around_slowly(v: MergedIndexView, path: str, line: u64) -> u64 {
+    let best = std.u64.MAX
+    for s in v.symbols() { if s.file_path == path && s.start_line <= line && s.end_line >= line { best = std.num.min(best, s.end_line - s.start_line) } }
+    best
+}
+
+test "queries: the symbol around a line, for random nesting" {
+    for run in 0u64..60 {
+        let r = bsafe.prop.Rng.for_run(5, run)
+        let snap = CodeSnapshot { commit_sha: "c", tree_hash: "t", built_epoch_ms: 0 }
+        for path in ["a.py", "b.py"] {
+            snap.files.push(FileEntry { rel_path: path.clone(), size_bytes: 0, mtime_ns: 0, content_hash: "", lang: .Python, is_test: false, line_count: 60 })
+            // Each new one stands inside an earlier one or beside it.
+            let open: Vec<(u64, u64)> = [(1, 60)]
+            for k in 0..r.range_u64(0, 25) {
+                let (lo, hi) = open[r.range_u64(0, open.len())]
+                let start = r.range_u64(lo, hi + 1)
+                let end = r.range_u64(start, hi + 1)
+                let fits = true
+                for o in open { if !(end < o.0 || start > o.1 || (start >= o.0 && end <= o.1) || (start <= o.0 && end >= o.1)) { fits = false } }
+                if !fits { continue }
+                open.push((start, end))
+                snap.symbols.push(SymbolEntry { name: "s$k", qualified_name: "s$k", kind: .Fn, file_path: path.clone(), start_line: start, end_line: end, signature: "", is_pub: false, is_test: false })
+            }
+        }
+        let v = merge_snapshot_and_overlay(move snap, WorktreeOverlay.empty("w", "c"))?
+        for path in ["a.py", "b.py"] {
+            for line in 0..62u64 {
+                let got = match v.enclosing_symbol(path, line) { .Some(s) => { assert s.start_line <= line && s.end_line >= line && s.file_path == path; s.end_line - s.start_line }, .None => std.u64.MAX }
+                std.test.assert_eq("run $run, $path:$line", got, around_slowly(v, path, line))
+            }
+        }
+    }
+}
+
+test "queries: importers in Go, Rust and C" {
+    let v = view_of([
+        ("internal/db/db.go", "package db\nfunc Query() {}\n"), ("cmd/main.go", "package main\nimport \"example.com/app/internal/db\"\nimport \"example.com/other_internal/db\"\n"), ("main.go", "package main\nimport \"fmt\"\n"),
+        ("net/src/http.rs", "pub fn get() {}\n"), ("net/src/lib.rs", "mod http;\nuse crate::http::get;\n"), ("my-app/src/main.rs", "use net::http;\nuse net::http::get;\nuse net::https::x;\n"),
+        ("include/util/list.h", "int list_len(void);\n"), ("src/a.c", "#include \"util/list.h\"\n#include <list.h>\n"), ("src/b.c", "#include \"../include/util/list.h\"\n#include \"other_list.h\"\n"),
+    ])?
+    assert import_files(v.find_importers("internal/db/db.go")) == "cmd/main.go:2"
+    assert v.find_importers("main.go").is_empty()
+    std.test.assert_eq("rust", import_files(v.find_importers("net/src/http.rs")), "net/src/lib.rs:1 net/src/lib.rs:2 my-app/src/main.rs:1 my-app/src/main.rs:2")
+    std.test.assert_eq("c", import_files(v.find_importers("include/util/list.h")), "src/b.c:1 src/a.c:1 src/a.c:2")
+}
+
+test "overlay: one file at a time gives what a new index gives" {
+    let base = sample()?
+    let o = WorktreeOverlay.empty("w1", "c0ffee")
+    let new_db = "\n\ndef connect(url):\n    pass\n"
+    o.upsert_file(facts("app/new.py", "from app.db import connect\nconnect()\n")?)
+    o.upsert_file(facts("app/db.py", "def other(): pass\n")?)
+    o.upsert_file(facts("app/db.py", new_db)?)
+    o.delete_file("src/a.ts")
+    o.delete_file("src/a.ts")
+    assert o.added_files.is_empty() && [f.rel_path.clone() for f in o.modified_files] == ["app/db.py", "app/new.py"] && o.deleted_paths == ["src/a.ts"]
+    let v = merge_snapshot_and_overlay(base.clone(), o.clone())?
+    let want = merge_snapshot_and_overlay(base.clone(), sample_overlay()?)?
+    assert v.files() == want.files() && v.symbols() == want.symbols() && v.imports() == want.imports() && v.calls() == want.calls()
+    // A deleted file comes back, and a changed one goes.
+    o.upsert_file(facts("src/a.ts", "clamp(2)\n")?)
+    o.delete_file("app/db.py")
+    assert o.deleted_paths == ["app/db.py"]
+    assert merge_snapshot_and_overlay(base.clone(), o.clone())?.file("app/db.py").is_none()
+    // What was added in `from_facts` stays added, and leaves no trace when it goes.
+    let known = sample_overlay()?
+    known.upsert_file(facts("app/new.py", "x = 1\n")?)
+    assert known.added_files.len() == 1 && known.modified_files.len() == 1
+    known.delete_file("app/new.py")
+    assert known.added_files.is_empty() && known.deleted_paths == ["src/a.ts"]
+    for s in known.symbols { assert s.file_path != "app/new.py" }
+    // An overlay whose lists somebody filled in another order.
+    let mixed = sample_overlay()?
+    mixed.calls.sort_by { a, b => b.line.cmp(a.line) }
+    mixed.deleted_paths = ["z.py", "src/a.ts"]
+    mixed.delete_file("m.py")
+    assert mixed.deleted_paths == ["m.py", "src/a.ts", "z.py"] && in_order(mixed.calls, order_calls)
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsafe-index")?
+        defer std.r#test.TempDir.close(move tmp)?
+        write_overlay(tmp.path(), o)?
+        assert read_overlay(tmp.path(), "w1")? == o
+    }
+}

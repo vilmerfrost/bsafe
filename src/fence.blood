@@ -50,6 +50,11 @@ const CREDENTIAL_SUFFIXES: [str; 17] = [
 const SECRET_FOLDERS: [str; 4] = [".ssh", ".aws", ".gnupg", ".azure"]
 /// Copies of a secret are secrets.
 const COPY_SUFFIXES: [str; 9] = ["~", ".bak", ".backup", ".old", ".orig", ".save", ".copy", ".tmp", ".swp"]
+/// Where `gcloud` keeps its tokens. SQLite may leave a part of them in a file beside the database.
+const GCLOUD_STORES: [str; 8] = [
+    "access_tokens.db", "credentials.db", "access_tokens.db-wal", "credentials.db-wal", "access_tokens.db-journal",
+    "credentials.db-journal", "access_tokens.db-shm", "credentials.db-shm",
+]
 const ENV_EXAMPLES: [str; 3] = [".env.example", ".env.sample", ".env.template"]
 
 /// Letters outside ASCII that a case-insensitive file system can take for ASCII ones in a name.
@@ -258,6 +263,27 @@ priv fn secret_spelling(name: str, leaf: bool) -> Option<str> {
     }
 }
 
+/// Whether `name` is `want` or a copy of it: `config~`, `config.bak.old`, `config.`, `config::$DATA`, and `.config.swp`,
+/// which an editor leaves beside `config`.
+priv fn is_copy_of(name: str, want: str) -> bool {
+    if name == want { return true }
+    let bytes: [u8] = name
+    let from: u64 = 0
+    let to = look(name).colon
+    let swap = false
+    loop {
+        let start = from
+        let end = to
+        while start < end && bytes[start] == ' ' { start += 1 }
+        while end > start && (bytes[end - 1] == '.' || bytes[end - 1] == ' ') { end -= 1 }
+        for suffix in COPY_SUFFIXES { if name[start..end].ends_with(suffix) { end -= suffix.len(); if suffix == ".swp" { swap = true } } }
+        if name[start..end] == want || (swap && end > start && bytes[start] == '.' && name[start + 1..end] == want) { return true }
+        if end - start == to - from || end == start { return false }
+        from = start
+        to = end
+    }
+}
+
 /// Whether the folder at `at` holds credentials whatever the names below it are.
 priv fn in_secret_folder(policy: FencePolicy, path: str, at: Span, all: bool) -> bool {
     if at.to == at.from || path.byte(at.from) != '.' { return false }
@@ -270,10 +296,15 @@ priv fn in_secret_folder(policy: FencePolicy, path: str, at: Span, all: bool) ->
     let after = segment_from(path, next.to + 1, all)
     if after is .Some(third) {
         if name != ".config" { return known }
-        return below == "gh" && path[third.from..third.to] == "hosts.yml" && segment_from(path, third.to + 1, all) is .None
+        if segment_from(path, third.to + 1, all) is .Some(_) { return false }
+        let file = path[third.from..third.to]
+        if below == "gh" { return is_copy_of(file, "hosts.yml") }
+        if below != "gcloud" { return false }
+        for store in GCLOUD_STORES { if is_copy_of(file, store) { return true } }
+        return false
     }
-    if name == ".kube" { return below == "config" }
-    if name == ".docker" { return below == "config.json" }
+    if name == ".kube" { return is_copy_of(below, "config") }
+    if name == ".docker" { return is_copy_of(below, "config.json") }
     if name == ".ssh" && (below.ends_with(".pub") || (policy.allow_ssh_config && below == "config")) { return false }
     known
 }
