@@ -1,6 +1,6 @@
 # bsafe
 
-The Blood tools share `bsafe` 0.4.0. It uses pure Blood `0.0.28`, has no dependencies or program, and needs
+The Blood tools share `bsafe` 0.4.0. It uses pure Blood `0.0.30`, has no dependencies or program, and needs
 only the `.Fs` capability. Dependency grants for 0.2.0 and 0.3.0 still work, and no earlier function has changed.
 
 | Module | Question |
@@ -142,7 +142,7 @@ error holds the path. A failure never comes with bytes.
 
 ### What the proof is worth
 
-Blood `0.0.28` has no `openat` behind `.Fs`. `SafeFile.pin` says what stood in for it:
+Blood `0.0.30` has no `openat` behind `.Fs`. `SafeFile.pin` says what stood in for it:
 
 - **`VolumeId` (macOS):** the file is opened as `/.vol/<device>/<inode of its folder>/<name>`, after one lookup for each
   folder from `/` on. Nobody can lead the open elsewhere by swapping a folder for a link.
