@@ -619,6 +619,66 @@ test "redact: strict idempotency regressions from real corpus" {
     same("All endpoints need `Authorization: [REDACTED]` with scope `app:read`.")
 }
 
+/// `expect`, and again for every pair of cuts.
+fn expect_cut(text: str, want: str) needs { std.test.Asserts } {
+    expect(text, want)
+    let raw = std.bytes.of_str(text)
+    for i in 0..raw.len() + 1 {
+        for j in i..raw.len() + 1 {
+            let r = bsafe.redact.Redactor.new()
+            let out = std.bytes.Bytes.new()
+            r.feed(raw[..i], mut out)
+            r.feed(raw[i..j], mut out)
+            r.feed(raw[j..], mut out)
+            r.finish(mut out)
+            std.test.assert_eq("cut at $i and $j: $text", std.text.from_utf8_lossy(out), want)
+        }
+    }
+}
+
+test "redact: a bracket or quote inside a hidden value opens nothing behind it" {
+    // Found by `bsafe.prop`, seed 1082: the `(` was hidden, and still kept the last `)` on the first pass only.
+    expect_cut(":SECRET=( SECRET=)", ":SECRET=[REDACTED] SECRET=[REDACTED]")
+    expect_cut(":SECRET={ SECRET=}", ":SECRET=[REDACTED] SECRET=[REDACTED]")
+    expect_cut("x password=(a token=b) c", "x password=[REDACTED] token=[REDACTED]")
+    // Brackets that still show count as before.
+    expect_cut("f(SECRET=( SECRET=b)", "f(SECRET=[REDACTED] SECRET=[REDACTED])")
+    expect_cut("f(password=a, x=(1), token=b)", "f(password=[REDACTED], x=(1), token=[REDACTED])")
+    // A bracket that a hidden value closed stays closed, so the next value still goes to the end.
+    expect_cut("f(SECRET=a)b SECRET=c),hunter2", "f(SECRET=[REDACTED] SECRET=[REDACTED]")
+}
+
+test "redact: the rest of a line behind a hidden value may be the body of a private key" {
+    // Found by `bsafe.prop`, seeds 63, 242, 657 and 784: ` a` was shown, and a second pass took it for base64 above the end.
+    expect_cut("apikey:\"\n\" a\n-END PRIVATE KEY", "apikey:[REDACTED]\n[REDACTED]")
+    // The same behind a YAML block and behind another key.
+    expect_cut("token: |\n  x\nabc\n-END PRIVATE KEY\ny", "token: [REDACTED]\n[REDACTED]\ny")
+    expect_cut("-BEGIN PRIVATE KEY\nZw==\n-END PRIVATE KEY abc\n-END PRIVATE KEY\ny", "[REDACTED]\n[REDACTED]\ny")
+    // Without the end of a key, the rest stays, in its place.
+    expect_cut("apikey:\"\n\" a\nb c\n", "apikey:[REDACTED]\n a\nb c\n")
+    expect_cut("apikey:\"\n\" a", "apikey:[REDACTED]\n a")
+    expect_cut("token: |\n  x\nabc\ny = 1\n", "token: [REDACTED]\nabc\ny = 1\n")
+    // A line that opens a quote may look like base64 itself. The value behind it stays hidden all the same.
+    for q in ["\"", "'", "`", "\\\""] {
+        expect_cut("SECRET=$q\nhunter2 (x\n", "SECRET=[REDACTED]\n")
+        expect_cut("SECRET=$q\r\nhunter2 (x$q b c\r\ny = 1\n", "SECRET=[REDACTED]\r\n b c\r\ny = 1\n")
+        expect_cut("SECRET=$q\nhunter2 (x$q a\n-END PRIVATE KEY", "SECRET=[REDACTED]\n[REDACTED]")
+    }
+    // Also when more lines look like base64 than are held back.
+    for (end, want) in [("x -END PRIVATE KEY hunter2\" b\n", " b\n"), ("hunter2\"\ny = 1\n", "y = 1\n"), ("hunter2 (x", "")] {
+        let text = "SECRET=\"\n${std.text.repeat("abcd\n", 60_000)}$end"
+        std.test.assert_eq("many lines: $end", bsafe.redact.redact(text), "SECRET=[REDACTED]\n$want")
+        std.test.assert_eq("many lines, in chunks: $end", std.text.from_utf8_lossy(stream_chunked(std.bytes.of_str(text), 4096)), "SECRET=[REDACTED]\n$want")
+    }
+    // The value goes on for more than one window of the stream.
+    for end in ["\" a\n-END PRIVATE KEY\ny\n", "\" a\ny = 1\n", "\" a", "\" password=b c\n"] {
+        let text = "apikey:\"\n${std.text.repeat("x ", 50_000)}$end"
+        let want = bsafe.redact.redact(text)
+        std.test.assert_eq("twice: $end", bsafe.redact.redact(want), want)
+        for size in [64u64, 4096, 200_000] { std.test.assert_eq("chunks of $size: $end", std.text.from_utf8_lossy(stream_chunked_limit(std.bytes.of_str(text), 65_536, size)), want) }
+    }
+}
+
 test "redact: wrapper calls and prefixed string literals redact secrets while preserving lookups" {
     // Wrapper / constructor calls holding secret string literals must redact the inner literal.
     expect("let api_key = Some(\"hunter2\");", "let api_key = Some(\"[REDACTED]\");")

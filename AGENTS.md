@@ -22,7 +22,10 @@ Other Blood tools link `bsafe` 0.4.0. Its public API is in [README.md](README.md
 - Errors never hold a path or file content.
 - Every loop over text takes time in proportion to its length. A new scan gets a line in the `hostile lines` test.
 - A redaction rule needs a test for what it hides, one for what it must leave, and it must change nothing on a second pass.
-  `expect` in `src/bsafe_tests.blood` checks the last one, and every cut between two chunks.
+  `expect` in `src/bsafe_tests.blood` checks the last one, byte by byte as well, and `expect_cut` every pair of cuts.
+- A second pass sees the output. So `Quotes` goes over what stands in the place of a hidden value, and `take_line` holds back
+  the rest of a line behind a secret from the lines before. Flush the held lines before you look at what is open.
+- Open: in `password: f(?token=)` the inner value takes the `)`, so a second pass no longer sees a call and hides all of it.
 
 - **One fence, two doors.** `check_path` and `CompiledFence` share `decide` in `src/fence.blood`. Extra patterns run before the
   built-in names, and their reason stays `matches an extra deny pattern`: callers read it.

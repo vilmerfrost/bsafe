@@ -196,12 +196,17 @@ fn redact_stream(data: [u8], cuts: [u64]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-// Each law holds for the seeds 0 to 7. More seeds find two rare texts, about one in 50,000, where a second pass hides more
-// than the first: the end of a private key behind a line that the first pass redacts (seed 242), and `:SECRET=( SECRET=)`
-// (seed 1082).
+/// The seeds for the laws of `redact`: 0 to 31, and those that once found a text, about one in 50,000, where a second pass
+/// hid more than the first. Seed 1082 found `:SECRET=( SECRET=)`. The others found the end of a private key behind a line
+/// that the first pass redacts. `src/bsafe_tests.blood` has both as exact cases. AGENTS.md names a third kind that is open.
+fn law_seeds() -> Vec<u64> {
+    let seeds = [seed for seed in 0u64..32]
+    for seed in [63u64, 242, 657, 784, 1082] { seeds.push(seed) }
+    seeds
+}
 
 test "law: redacting twice changes nothing" {
-    for seed in 0u64..8 {
+    for seed in law_seeds() {
         assert_prop(prop_check_str("redact(redact(x)) == redact(x)", seed, 200, 200, { s =>
             let once = bsafe.redact.redact(s)
             equal(bsafe.redact.redact(once), once)
@@ -214,7 +219,7 @@ test "law: redacting twice changes nothing" {
 }
 
 test "law: a stream cut anywhere gives what one call gives" {
-    for seed in 0u64..8 {
+    for seed in law_seeds() {
         assert_prop(prop_check_pair("stream == redact", seed, 200, { mut r => r.utf8_string(200) }, { mut r => r.cuts(200) },
             shrink_str, { xs, k => shrink_vec(xs, k, shrink_u64) },
             { s, cuts => equal(std.text.from_utf8_lossy(redact_stream(s, cuts)), bsafe.redact.redact(s)) }))

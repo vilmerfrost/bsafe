@@ -1106,10 +1106,14 @@ priv fn flush_mid_line(mut r: Redactor, mut out: std.bytes.Bytes) {
     let prefix = buf.view_range(0, cut)
     let last_alnum = cut > 0 && std.text.is_ascii_alnum(prefix[cut - 1])
     let has_text = r.mid_has_text || lead(prefix) < cut
+    let inside = !r.mid_has_text && (r.pem || r.quote is .Some(_))
+    let before = out.len()
     r.mid_bare = .None
     r.bare_blanks.clear()
     r.bare_pending.clear()
     one_line(mut r, prefix, false, true, mut out)
+    // All of it belonged to a secret from the lines before, so nothing of this line stands in the output yet.
+    if inside && out.len() == before && (r.pem || r.quote is .Some(_)) { has_text = false; last_alnum = false }
     r.mid_line = true
     r.mid_has_text = has_text
     r.mid_alnum = last_alnum
@@ -1189,12 +1193,7 @@ pub fn Redactor.feed(mut r: Redactor, chunk: [u8], mut out: std.bytes.Bytes) {
         else if r.dropping { out.push_byte('\n'); r.dropping = false; reset_mid(mut r) }
         else {
             let line = std.mem.take(mut r.line)
-            if r.mid_line {
-                one_line(mut r, line, true, false, mut out)
-                reset_mid(mut r)
-            } else {
-                take_line(mut r, line, true, mut out)
-            }
+            end_line(mut r, line, true, mut out)
         }
         from = end + 1
     }
@@ -1207,7 +1206,7 @@ pub fn Redactor.finish(mut r: Redactor, mut out: std.bytes.Bytes) {
     } else {
         let line = std.mem.take(mut r.line)
         if line.len() > 0 && !r.dropping && !r.mid_in_block && r.mid_swallow is .None {
-            if r.mid_line { one_line(mut r, line, false, false, mut out) } else { take_line(mut r, line, false, mut out) }
+            end_line(mut r, line, false, mut out)
         }
     }
     flush_held(mut r, mut out)
@@ -1293,25 +1292,45 @@ priv fn lead(s: [u8]) -> u64 {
 
 // ---- Lines
 
-priv fn take_line(mut r: Redactor, line: [u8], ended: bool, mut out: std.bytes.Bytes) {
-    let quiet = !r.pem && r.quote is .None && r.block is .None
-    if quiet && base64_only(line) {
-        if r.held.len() + line.len() > MAX_HELD { flush_held(mut r, mut out) }
-        r.held.push_bytes(line)
-        if ended { r.held.push_byte('\n') }
-        return
+/// The last piece of a line, which is all of it unless a part went out through `flush_mid_line`.
+priv fn end_line(mut r: Redactor, line: [u8], ended: bool, mut out: std.bytes.Bytes) {
+    if r.mid_line {
+        // Without text so far, all of the line belonged to a secret from the lines before it. When that ends here, the
+        // rest is a line of its own, as it is for a line in one piece.
+        let fresh = !r.mid_has_text && (if r.pem { pem_edge(line, 0, "END ") is .Some(_) } else { r.quote is .Some(_) })
+        if !fresh {
+            one_line(mut r, line, ended, false, mut out)
+            reset_mid(mut r)
+            return
+        }
+        reset_mid(mut r)
     }
-    if quiet && r.held.len() > 0 {
-        if pem_edge(line, 0, "END ") is .Some(edge) {
+    take_line(mut r, line, ended, mut out)
+}
+
+/// A whole line. What is left of it behind a secret from the lines before is held back like any other line, because that
+/// is the line which a second pass sees.
+priv fn take_line(mut r: Redactor, whole: [u8], ended: bool, mut out: std.bytes.Bytes) {
+    if r.held.len() > 0 {
+        if r.held.len() + whole.len() <= MAX_HELD && base64_only(whole) { hold_line(mut r, whole, ended); return }
+        if pem_edge(whole, 0, "END ") is .Some(edge) {
             // The end of a key whose beginning is not in this text.
             r.held.clear()
             out.push_str(MARK)
-            show_line(mut r, line[edge.to..], ended, false, mut out)
+            show_line(mut r, whole[edge.to..], ended, false, mut out)
             return
         }
+        // Before the look at what is open: `SECRET="` is held back too, and its quote opens only here.
         flush_held(mut r, mut out)
     }
-    one_line(mut r, line, ended, false, mut out)
+    let .Some(from) = rest_of_line(mut r, whole) else { return }
+    let line = whole[from..]
+    if base64_only(line) { hold_line(mut r, line, ended) } else { show_line(mut r, line, ended, false, mut out) }
+}
+
+priv fn hold_line(mut r: Redactor, line: [u8], ended: bool) {
+    r.held.push_bytes(line)
+    if ended { r.held.push_byte('\n') }
 }
 
 priv fn flush_held(mut r: Redactor, mut out: std.bytes.Bytes) {
@@ -1324,31 +1343,37 @@ priv fn flush_held(mut r: Redactor, mut out: std.bytes.Bytes) {
     }
 }
 
-/// One line, after what is still open from the lines before it. A line that is secret as a whole leaves nothing,
-/// not even its end: the mark stands where the secret began.
+/// One line, after what is still open from the lines before it.
 priv fn one_line(mut r: Redactor, line: [u8], ended: bool, flushing_mid: bool, mut out: std.bytes.Bytes) {
+    let .Some(from) = rest_of_line(mut r, line) else { return }
+    show_line(mut r, line[from..], ended, flushing_mid, mut out)
+}
+
+/// Where a line goes on behind a block, key or quote from the lines before it, which are all closed then. A line that is
+/// secret as a whole leaves nothing, not even its end: the mark stands where the secret began.
+priv fn rest_of_line(mut r: Redactor, line: [u8]) -> Option<u64> {
     let from: u64 = 0
     if r.block is .Some(column) {
         let text = lead(line)
-        if text >= line.len() || is_space(line[text]) || text > column { return }
+        if text >= line.len() || is_space(line[text]) || text > column { return .None }
         r.block = .None
     }
     if r.pem {
         if pem_edge(line, 0, "END ") is .Some(edge) {
             r.pem = false
             from = edge.to
-            if skip_blanks(line, from) == line.len() { return }
-        } else if !r.mid_line && leaves_pem(line) { r.pem = false } else { return }
+            if skip_blanks(line, from) == line.len() { return .None }
+        } else if !r.mid_line && leaves_pem(line) { r.pem = false } else { return .None }
     }
     if r.quote is .Some(q) {
-        let .Some(close) = find_close(line, from, q) else { return }
+        let .Some(close) = find_close(line, from, q) else { return .None }
         r.quote = .None
         from = close.to
-        if from >= line.len() { return }
+        if from >= line.len() { return .None }
         // What sticks to the closing quote is still the value.
         if !ends_value(line, from) { from = value_run(line, from) }
     }
-    show_line(mut r, line[from..], ended, flushing_mid, mut out)
+    .Some(from)
 }
 
 priv fn show_line(mut r: Redactor, line: [u8], ended: bool, flushing_mid: bool, mut out: std.bytes.Bytes) {
@@ -2732,6 +2757,21 @@ priv fn Quotes.advance(mut q: Quotes, s: [u8], to: u64) {
     }
 }
 
+/// Goes past the value at `at..to`, in whose place `shown` stands. Quotes and brackets that were taken out open nothing
+/// behind the value, because a second pass does not see them. What the value closed stays closed, so nobody can end a
+/// later secret early.
+priv fn Quotes.pass(mut q: Quotes, s: [u8], at: u64, to: u64, shown: [u8]) {
+    if std.bytes.eq(shown, s[at..to]) { return }
+    q.advance(s, at)
+    let raw = q
+    raw.advance(s, to)
+    q.at = 0
+    q.advance(shown, shown.len())
+    q.at = to
+    q.parens = std.num.min(q.parens, raw.parens)
+    q.braces = std.num.min(q.braces, raw.braces)
+}
+
 /// Whether the quote at `at` ends the string that the key stands in, as in `print("token:")`.
 priv fn Quotes.closes(q: Quotes, s: [u8], at: u64) -> bool {
     q.active != 0 && s[at] == q.active && ends_value(s, at + 1)
@@ -2923,7 +2963,9 @@ priv fn hide_values(mut r: Redactor, s: [u8], flushing_mid: bool, mut out: std.b
         if class is .Plain || is_lookalike(name, s[..start], s[b.value..]) { continue }
         if b.colon && !(b.tie is .Json) && is_diag_prefix(s, start) { continue }
         open.advance(s, start)
+        let shown = out.len() + b.value - from
         from = hide_value(mut r, s, column, from, start, class, b, open, flushing_mid, mut out)
+        open.pass(s, b.value, from, out.view_range(shown, out.len()))
         i = std.num.max(i, from)
     }
     out.push_bytes(s[from..])
