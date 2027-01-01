@@ -65,8 +65,8 @@ priv fn module_path(path: str) -> str {
 // ---- One file
 
 /// A symbol that is still open. `rows` are the symbols that end where it ends.
-/// `module` marks a Rust `mod`.
-priv struct Scope { name: str, holder: bool, body: u64, end: u64, col: u64, row: u64, rows: u64, module: bool = false }
+/// `module` marks a Rust `mod`, and `shared` a `pub trait`, whose members are as public as it is.
+priv struct Scope { name: str, holder: bool, body: u64, end: u64, col: u64, row: u64, rows: u64, module: bool = false, shared: bool = false }
 
 priv struct Ctx {
     path: str, lang: IndexLang, is_test: bool, module: str,
@@ -879,26 +879,30 @@ priv fn js_body(code: Code, from: u64) -> Option<u64> {
     .None
 }
 
-/// Whether the tag at `at` is `word` and not one with a longer name.
-priv fn is_script_tag(s: [u8], at: u64, word: str) -> bool {
+/// Whether the tag at `at` is `word`, such as `<script` or `</script`, and not one with a longer name.
+priv fn is_tag(s: [u8], at: u64, word: str) -> bool {
     let end = at + word.len()
     end <= s.len() && std.bytes.eq_ignore_ascii_case(s, at, end, word) && (end == s.len() || s[end] <= ' ' || s[end] == '>' || s[end] == '/')
 }
 
 /// Past the `>` of the tag at `at`. One in a quoted attribute does not count: `generic="T extends Map<K, V>"`.
-priv fn tag_end(s: [u8], at: u64) -> u64 {
+/// A quote that never closes is a slip: the first `>` has to do, and `quotes` turns false, so that no later tag looks for the
+/// other half of one to the end of the file again.
+priv fn tag_end(s: [u8], at: u64, mut quotes: bool) -> u64 {
     let i = at
     while i < s.len() && s[i] != '>' {
-        if s[i] == '"' || s[i] == '\'' {
+        if quotes && (s[i] == '"' || s[i] == '\'') {
             let close = std.bytes.find_byte(s, i + 1, s.len(), s[i])
-            // A quote that never closes is a slip: the first `>` has to do.
-            if close == s.len() { return std.num.min(std.bytes.find_byte(s, at, s.len(), '>') + 1, s.len()) }
+            if close == s.len() { quotes = false; i = at; continue }
             i = close
         }
         i += 1
     }
     std.num.min(i + 1, s.len())
 }
+
+/// Whether the tag that ends before `end` closes itself: `<script src="./x.ts" />`.
+priv fn closes_itself(s: [u8], end: u64) -> bool { end >= 2 && s[end - 1] == '>' && s[end - 2] == '/' }
 
 /// Where `</script` ends the script that begins at `from`. One in a string does not. One in a comment does, as it does for a
 /// browser. When only strings hold one, a quote was not what it seemed, and the first counts.
@@ -910,18 +914,18 @@ priv fn script_end(s: [u8], from: u64) -> u64 {
     while i < n {
         let b = s[i]
         if b == '<' {
-            if is_script_tag(s, i, "</script") { return i }
+            if is_tag(s, i, "</script") { return i }
             i += 1
         } else if b == '/' && (starts_at(s, i, "//") || starts_at(s, i, "/*")) {
             let end = if s[i + 1] == '/' { std.bytes.find_byte(s, i, n, '\n') } else { std.num.min(std.bytes.find(s, i + 2, n, "*/") + 2, n) }
-            let close = script_tag_in(s, i, end)
+            let close = tag_in(s, "</script", i, end)
             if close < end { return close }
             i = end
         } else if b == '"' || b == '\'' || (b == '`' && !no_tick) {
             let close = i + 1
             while close < n && s[close] != b && (b == '`' || s[close] != '\n') { close += if s[close] == '\\' { 2 } else { 1 } }
             if close >= n || s[close] != b { if b == '`' { no_tick = true }; i += 1; continue }
-            if first == n { first = script_tag_in(s, i, close); if first == close { first = n } }
+            if first == n { first = tag_in(s, "</script", i, close); if first == close { first = n } }
             i = close + 1
         } else {
             i += if b == '\\' { 2 } else { 1 }
@@ -930,30 +934,81 @@ priv fn script_end(s: [u8], from: u64) -> u64 {
     first
 }
 
-/// The first `</script` in `s[from..to]`, or `to`.
-priv fn script_tag_in(s: [u8], from: u64, to: u64) -> u64 {
+/// The first closing tag `word` in `s[from..to]`, or `to`.
+priv fn tag_in(s: [u8], word: str, from: u64, to: u64) -> u64 {
     let i = from
     while i < to {
         i = std.bytes.find(s, i, to, "</")
-        if i == to || is_script_tag(s, i, "</script") { return i }
+        if i == to || is_tag(s, i, word) { return i }
         i += 2
     }
     to
 }
 
-/// The component itself, and the facts of its scripts with the lines of the file.
+/// Past the `</template>` of the template whose content begins at `from`. Templates stand in each other. What is in a comment,
+/// in `{{ }}`, in a quoted attribute or in an element of plain text closes nothing. `.None` when it never closes.
+priv fn template_end(s: [u8], from: u64, mut quotes: bool) -> Option<u64> {
+    let n = s.len()
+    let depth: u64 = 1
+    let braces = true
+    let i = from
+    while i < n {
+        if braces && s[i] == '{' && starts_at(s, i, "{{") {
+            let end = std.bytes.find(s, i + 2, n, "}}")
+            if end == n { braces = false } else { i = end }
+            i += 2
+            continue
+        }
+        if s[i] != '<' { i += 1; continue }
+        if starts_at(s, i, "<!--") { i = std.num.min(std.bytes.find(s, i + 4, n, "-->") + 3, n); continue }
+        if i + 1 == n || !(s[i + 1] == '/' || std.text.is_ascii_alpha(s[i + 1])) { i += 1; continue }
+        let end = tag_end(s, i, mut quotes)
+        if is_tag(s, i, "</template") {
+            depth -= 1
+            if depth == 0 { return .Some(end) }
+        } else if !closes_itself(s, end) {
+            if is_tag(s, i, "<template") { depth += 1 }
+            for (open, close) in [("<script", "</script"), ("<style", "</style"), ("<textarea", "</textarea")] {
+                if is_tag(s, i, open) { end = tag_in(s, close, end, n) }
+            }
+        }
+        i = end
+    }
+    .None
+}
+
+/// Past the block at the top of a file whose tag at `open` ends before `from`. Only templates stand in each other: the content
+/// of any other block, such as `<style>` or `<docs>`, is text up to its closing tag.
+priv fn block_end(s: [u8], open: u64, from: u64, mut quotes: bool) -> Option<u64> {
+    if is_tag(s, open, "<template") { return template_end(s, from, mut quotes) }
+    let name = open + 1
+    while name < from && s[name] > ' ' && s[name] != '>' && s[name] != '/' { name += 1 }
+    let close = tag_in(s, "</${std.text.from_utf8_lossy(s[open + 1..name])}", from, s.len())
+    if close < s.len() { .Some(close + 2) } else { .None }
+}
+
+/// The component itself, and the facts of its scripts with the lines of the file. Only a `<script>` at the top counts, and not
+/// one inside another block or in an attribute.
 priv fn read_vue(mut c: Ctx, content: [u8], lines: u64) {
     let stem = std.path.file_name(module_path(c.path)) ?? c.path.clone()
     add_symbol(mut c, stem.clone(), stem.clone(), .Class, 1, lines, "", true)
+    let quotes = true
+    // Behind a block that never closes, tags are read one by one, so that a slip in a template does not hide the script.
+    let whole = true
     let at: u64 = 0
     while at < content.len() {
         let open = std.bytes.find_byte(content, at, content.len(), '<')
         if open == content.len() { return }
         if starts_at(content, open, "<!--") { at = std.num.min(std.bytes.find(content, open + 4, content.len(), "-->") + 3, content.len()); continue }
-        if !is_script_tag(content, open, "<script") { at = open + 1; continue }
-        let from = tag_end(content, open)
+        if open + 1 == content.len() || !std.text.is_ascii_alpha(content[open + 1]) { at = open + 1; continue }
+        let from = tag_end(content, open, mut quotes)
         // `<script src="./x.ts" />` has no content.
-        if from >= 2 && content[from - 1] == '>' && content[from - 2] == '/' { at = from; continue }
+        if closes_itself(content, from) { at = from; continue }
+        if !is_tag(content, open, "<script") {
+            at = from
+            if whole { match block_end(content, open, from, mut quotes) { .Some(past) => { at = past }, .None => { whole = false } } }
+            continue
+        }
         let to = script_end(content, from)
         c.scopes.clear()
         c.module = stem.clone()

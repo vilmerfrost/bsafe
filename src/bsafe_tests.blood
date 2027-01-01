@@ -492,16 +492,8 @@ test "redact: personal access tokens and login headers by name" {
     }
 }
 
-test "redact: a report says what was found and holds nothing of it" {
-    let token = "${"ghp"}_aB3dE5gH7jK9mN1pQ3sT"
-    let key = "-----BEGIN ${"PRIVATE"} KEY-----\nMIIEowIBAAKCAQEA0fakefakefakefakefakefakefake/+a\nZw==\n-----END ${"PRIVATE"} KEY-----\n"
-    let cases: Vec<(str, u64, Vec<bsafe.redact.RedactKind>)> = [
-        ("", 0, []), ("plain text\nx = 1\n", 0, []), ("a [REDACTED] mark of an earlier pass", 0, []), ("DB_PASSWORD=$${DB_PASSWORD}", 0, []),
-        ("DB_PASSWORD=hunter2", 1, [.Value]), ("password=hunter2 [REDACTED]\n", 1, [.Value]), ("got $token", 1, [.Token]), ("see ${"postgres"}://u:hunter2@h/x", 1, [.UrlPassword]), (key.clone(), 1, [.PrivateKey]),
-        ("$token and $token\nDB_PASSWORD=hunter2\n${"mysql"}://u:hunter2@h\n$key", 5, [.PrivateKey, .UrlPassword, .Token, .Value]),
-        ("{\"password\": \"hunter2\", \"token\": \"hunter2\"}", 2, [.Value]), ("SECRET=\"hunter2\nhunter2\nhunter2\"\nHOST=db\n", 1, [.Value]),
-        ("x = 1;\nMIIEowIBAAKCAQEA0fakefakefakefakefakefakefakefake/+a\nZw==\n-----END ${"PRIVATE"} KEY-----\ny\n", 1, [.PrivateKey]),
-    ]
+/// Each text with how many marks it gets and which rules find something.
+fn expect_reports(cases: [(str, u64, Vec<bsafe.redact.RedactKind>)]) needs { std.test.Asserts } {
     for (text, redactions, kinds) in cases {
         let got = bsafe.redact.redact_with_report(text)
         std.test.assert_eq(text, got.text, bsafe.redact.redact(text))
@@ -513,6 +505,32 @@ test "redact: a report says what was found and holds nothing of it" {
         let again = bsafe.redact.redact_with_report(got.text)
         assert !again.changed && again.redactions == 0 && again.kinds.is_empty()
     }
+}
+
+test "redact: a report counts the marks it puts in and not those from before" {
+    let token = "${"ghp"}_aB3dE5gH7jK9mN1pQ3sT"
+    // Beside a secret, inside one, and behind one that goes with the rest of its line.
+    expect_reports([
+        ("{\"password\": \"a[REDACTED]b\", \"token\": \"hunter2\"}", 2, [.Value]), ("{\"password\": \"[REDACTED]\", \"token\": \"hunter2\"}", 1, [.Value]),
+        ("{\"password\": \"[REDACTED][REDACTED] x\", \"token\": \"hunter2\", \"a\": \"[REDACTED]\", \"secret\": \"hunter2\"}", 3, [.Value]), ("{\"password\": a[REDACTED]b}, \"token\": \"hunter2\"}", 2, [.Value]),
+        ("[REDACTED] $token [REDACTED] $token [REDACTED]", 2, [.Token]), ("${"postgres"}://u:a[REDACTED]b@h and $token", 2, [.UrlPassword, .Token]), ("${"postgres"}://u:[REDACTED]@h and $token", 1, [.Token]),
+        // A mark of one rule stays one mark when the next rule meets it, and goes when that takes the rest of the line.
+        ("DB_PASSWORD=$token", 1, [.Token]), ("password: x $token y $token", 1, [.Token, .Value]), ("$token [REDACTED] $token, {\"secret\": \"hunter2\"}", 3, [.Token, .Value]),
+        ("password = \"[REDACTED]\" + \"hunter2\"\n$token", 2, [.Token, .Value]), ("password = \"hunter2\" + \"[REDACTED]\"\n$token", 2, [.Token, .Value]), ("let password = Some(\"a[REDACTED]\" + \"hunter2\"); token = Some(\"hunter2\")", 2, [.Value]),
+    ])
+}
+
+test "redact: a report says what was found and holds nothing of it" {
+    let token = "${"ghp"}_aB3dE5gH7jK9mN1pQ3sT"
+    let key = "-----BEGIN ${"PRIVATE"} KEY-----\nMIIEowIBAAKCAQEA0fakefakefakefakefakefakefake/+a\nZw==\n-----END ${"PRIVATE"} KEY-----\n"
+    let cases: Vec<(str, u64, Vec<bsafe.redact.RedactKind>)> = [
+        ("", 0, []), ("plain text\nx = 1\n", 0, []), ("a [REDACTED] mark of an earlier pass", 0, []), ("DB_PASSWORD=$${DB_PASSWORD}", 0, []),
+        ("DB_PASSWORD=hunter2", 1, [.Value]), ("password=hunter2 [REDACTED]\n", 1, [.Value]), ("got $token", 1, [.Token]), ("see ${"postgres"}://u:hunter2@h/x", 1, [.UrlPassword]), (key.clone(), 1, [.PrivateKey]),
+        ("$token and $token\nDB_PASSWORD=hunter2\n${"mysql"}://u:hunter2@h\n$key", 5, [.PrivateKey, .UrlPassword, .Token, .Value]),
+        ("{\"password\": \"hunter2\", \"token\": \"hunter2\"}", 2, [.Value]), ("SECRET=\"hunter2\nhunter2\nhunter2\"\nHOST=db\n", 1, [.Value]),
+        ("x = 1;\nMIIEowIBAAKCAQEA0fakefakefakefakefakefakefakefake/+a\nZw==\n-----END ${"PRIVATE"} KEY-----\ny\n", 1, [.PrivateKey]),
+    ]
+    expect_reports(cases)
     for kind in [bsafe.redact.RedactKind.PrivateKey, .UrlPassword, .Token, .Value] { assert !kind.label().is_empty() && !kind.label().contains(" ") }
 }
 

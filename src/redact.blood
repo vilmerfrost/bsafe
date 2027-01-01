@@ -159,7 +159,7 @@ pub fn Redactor.with_max_line(bytes: u64) -> Redactor {
         mid_quote: 0, mid_slashes: 0, mid_parens: 0, mid_braces: 0, mid_in_block: false,
         mid_swallow: .None, mid_bare: .None, mid_before_blanks: 0,
         bare_blanks: std.bytes.Bytes.new(), bare_pending: std.bytes.Bytes.new(),
-        tally: Tally { on: false, key: false, url: false, token: false, value: false, marks: 0 },
+        tally: Tally { on: false, key: false, url: false, token: false, value: false, marks: 0, cuts: [], own: [] },
     }
 }
 
@@ -1265,34 +1265,52 @@ pub struct RedactReport {
     kinds: Vec<RedactKind>,
 }
 
-/// Which rules changed the text so far, and how many marks they left.
+/// A part `from..to` of the line that a step takes out. `at` is its place in what the step writes, and `marked` says whether a
+/// mark stands there.
 @derive(Copy)
-priv struct Tally { on: bool, key: bool, url: bool, token: bool, value: bool, marks: u64 }
+priv struct Taken { from: u64, to: u64, at: u64, marked: bool }
 
-priv fn count_marks(s: [u8]) -> u64 {
-    let n: u64 = 0
-    let at: u64 = 0
-    loop {
-        at = std.bytes.find(s, at, s.len(), MARK)
-        if at == s.len() { return n }
-        n += 1
-        at += MARK.len()
-    }
+/// Which rules changed the text so far, and how many marks they left. Each rule says what it takes out. The text itself does not
+/// tell, because a mark from before may be in it and may go with a secret.
+priv struct Tally {
+    on: bool, key: bool, url: bool, token: bool, value: bool, marks: u64,
+    /// What the step at work took out of its line, in order.
+    cuts: Vec<Taken>,
+    /// Where the marks of the steps before it stand in that line, in order.
+    own: Vec<u64>,
 }
 
-/// Compares a line with what each of the four steps made of it.
-priv fn tally_line(mut t: Tally, line: [u8], a: [u8], b: [u8], c: [u8], shown: [u8]) {
-    let key = !std.bytes.eq(line, a)
-    let url = !std.bytes.eq(a, b)
-    let token = !std.bytes.eq(b, c)
-    let value = !std.bytes.eq(c, shown)
-    if !(key || url || token || value) { return }
-    t.key = t.key || key
-    t.url = t.url || url
-    t.token = t.token || token
-    t.value = t.value || value
-    let before = count_marks(line)
-    t.marks += std.num.max(count_marks(shown), before + 1) - before
+/// Called where a step puts a mark in the place of `s[from..to]`. One in the place of another changes nothing.
+priv fn Tally.take(mut t: Tally, s: [u8], from: u64, to: u64, at: u64) {
+    if t.on && !std.bytes.eq(s[from..to], MARK) { t.cuts.push(Taken { from, to, at, marked: true }) }
+}
+
+/// The same for a value with more parts behind its closing quote, as `"abc" + "def"`: `rest..end` goes without a mark.
+priv fn Tally.take_joined(mut t: Tally, s: [u8], from: u64, to: u64, at: u64, rest: u64, end: u64) {
+    if rest == end { t.take(s, from, to, at); return }
+    if !t.on { return }
+    t.cuts.push(Taken { from, to, at, marked: true })
+    t.cuts.push(Taken { from: rest, to: end, at: at + MARK.len() + rest - to, marked: false })
+}
+
+/// Ends a step: moves the marks to where they stand now, without those that went with a secret. Whether the step took something.
+priv fn Tally.end_step(mut t: Tally) -> bool {
+    if t.cuts.is_empty() { return false }
+    let was = std.mem.take(mut t.own)
+    let i: u64 = 0
+    // What stood at `from` stands at `at` now.
+    let from: u64 = 0
+    let at: u64 = 0
+    for cut in t.cuts {
+        while i < was.len() && was[i] + MARK.len() <= cut.from { t.own.push(at + was[i] - from); i += 1 }
+        while i < was.len() && was[i] < cut.to { i += 1 }
+        if cut.marked { t.own.push(cut.at) }
+        from = cut.to
+        at = if cut.marked { cut.at + MARK.len() } else { cut.at }
+    }
+    while i < was.len() { t.own.push(at + was[i] - from); i += 1 }
+    t.cuts.clear()
+    true
 }
 
 /// `redact`, and what it found. Use it where a tool has to say that it took something out, and how much.
@@ -1303,16 +1321,15 @@ pub fn redact_with_report(s: str) -> RedactReport {
     r.feed(s, mut out)
     r.finish(mut out)
     let text = std.bytes.Bytes.into_str_lossy(move out)
-    let t = r.tally
     let changed = text != s
     let kinds: Vec<RedactKind> = []
     if changed {
-        if t.key { kinds.push(.PrivateKey) }
-        if t.url { kinds.push(.UrlPassword) }
-        if t.token { kinds.push(.Token) }
-        if t.value { kinds.push(.Value) }
+        if r.tally.key { kinds.push(.PrivateKey) }
+        if r.tally.url { kinds.push(.UrlPassword) }
+        if r.tally.token { kinds.push(.Token) }
+        if r.tally.value { kinds.push(.Value) }
     }
-    RedactReport { text, changed, redactions: if changed { std.num.max(t.marks, 1) } else { 0 }, kinds }
+    RedactReport { text, changed, redactions: if changed { std.num.max(r.tally.marks, 1) } else { 0 }, kinds }
 }
 
 // ---- Bytes
@@ -1467,11 +1484,15 @@ priv fn show_line(mut r: Redactor, line: [u8], ended: bool, flushing_mid: bool, 
     let end = if !flushing_mid && line.len() > 0 && line[line.len() - 1] == '\r' { line.len() - 1 } else { line.len() }
     if !r.mid_line { r.named = std.num.max(r.named, 1) - 1 }
     let a = hide_pem(mut r, line[0..end])
-    let b = hide_urls(a)
+    if r.tally.end_step() { r.tally.key = true }
+    let b = hide_urls(a, mut r.tally)
+    if r.tally.end_step() { r.tally.url = true }
     let c = hide_tokens(mut r, b, r.mid_line && r.mid_alnum, flushing_mid)
-    let from = out.len()
+    if r.tally.end_step() { r.tally.token = true }
     hide_values(mut r, c, flushing_mid, mut out)
-    if r.tally.on { tally_line(mut r.tally, line[0..end], a, b, c, out.view_range(from, out.len())) }
+    if r.tally.end_step() { r.tally.value = true }
+    r.tally.marks += r.tally.own.len()
+    r.tally.own.clear()
     out.push_bytes(line[end..])
     if ended { out.push_byte('\n') }
 }
@@ -1510,9 +1531,10 @@ priv fn hide_pem(mut r: Redactor, s: [u8]) -> Vec<u8> {
     let from: u64 = 0
     while pem_edge(s, from, "BEGIN ") is .Some(open) {
         out.push_bytes(s[from..open.at])
-        out.push_str(MARK)
         let close = pem_edge(s, open.to, "END ")
         if close is .Some(edge) { from = edge.to } else { r.pem = true; from = s.len() }
+        r.tally.take(s, open.at, from, out.len())
+        out.push_str(MARK)
     }
     out.push_bytes(s[from..])
     out.into_vec()
@@ -1569,7 +1591,7 @@ priv fn holds_assignment(s: [u8]) -> bool {
 
 /// Replaces the password in every `scheme://user:password@host`. The password reaches to the last `@` before a
 /// space or a closing quote, so `@`, `:`, `/`, `?`, `#` and `)` in it do not end it early.
-priv fn hide_urls(s: [u8]) -> Vec<u8> {
+priv fn hide_urls(s: [u8], mut tally: Tally) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(s.len())
     let from: u64 = 0
     let i: u64 = 0
@@ -1599,6 +1621,7 @@ priv fn hide_urls(s: [u8]) -> Vec<u8> {
         let secret = url_password(s, start, run_end, at, line_at, web, has_at(s, name, "file"))
         let .Some(hit) = secret else { continue }
         out.push_bytes(s[from..hit.at])
+        tally.take(s, hit.at, hit.to, out.len())
         out.push_str(MARK)
         from = hit.to
         i = std.num.max(i, hit.to)
@@ -1803,6 +1826,7 @@ priv fn hide_tokens(mut r: Redactor, s: [u8], prev_alnum: bool, flushing_mid: bo
         let fresh = if i == 0 { !prev_alnum } else { !std.text.is_ascii_alnum(s[i - 1]) || (i > 1 && s[i - 2] == '\\') }
         if fresh && token_at(s, i) is .Some(hit) {
             out.push_bytes(s[from..hit.at])
+            r.tally.take(s, hit.at, hit.to, out.len())
             out.push_str(MARK)
             if flushing_mid && hit.to == s.len() {
                 r.mid_bare = .Some(sw_token(hit.mode, s[s.len() - 1], false, mut r.bare_blanks, mut r.bare_pending))
@@ -2613,7 +2637,7 @@ priv fn find_wrapper_literal(s: [u8], from: u64, limit: u64, is_fmt: bool, allow
 
 /// Redacts a string literal wrapped in a value constructor like `Some("hunter2")`, `Ok("s3cr3t")`,
 /// `String.from("hunter2")`, `Arc.new("hunter2")`, or `format!("...")`, preserving wrapper syntax.
-priv fn redact_wrapper_expr(s: [u8], v: u64, b: Bond, open: Quotes, mut out: std.bytes.Bytes) -> Option<u64> {
+priv fn redact_wrapper_expr(s: [u8], v: u64, b: Bond, open: Quotes, mut tally: Tally, mut out: std.bytes.Bytes) -> Option<u64> {
     let cur = v
     if has_at(s, cur, "await ") { cur = skip_blanks(s, cur + 6) }
     else if has_at(s, cur, "new ") { cur = skip_blanks(s, cur + 4) }
@@ -2635,6 +2659,7 @@ priv fn redact_wrapper_expr(s: [u8], v: u64, b: Bond, open: Quotes, mut out: std
         WrapperArg.Harmless => { out.push_bytes(s[v..end]); .Some(end) },
         WrapperArg.Redact { inner, close_at, close_to, tail_from } => {
             out.push_bytes(s[v..inner])
+            tally.take_joined(s, inner, close_at, out.len(), close_to, tail_from)
             out.push_str(MARK)
             out.push_bytes(s[close_at..close_to])
             out.push_bytes(s[tail_from..end])
@@ -2939,23 +2964,21 @@ priv fn hide_value(mut r: Redactor, s: [u8], column: u64, from: u64, start: u64,
     }
     // A map: its own keys are looked at one by one.
     if b.colon && s[v] == '{' { return v }
-    if b.colon && opens_block(s, v) { r.block = .Some(start); out.push_str(MARK); return s.len() }
+    if b.colon && opens_block(s, v) { r.block = .Some(start); r.tally.take(s, v, s.len(), out.len()); out.push_str(MARK); return s.len() }
     if prefixed_quote_at(s, v) is .Some(pq) {
         let plain = pq.quote_at == v
         let closed = find_prefixed_close(s, pq)
         let .Some(close) = closed else {
             if flushing_mid {
                 out.push_bytes(s[v..pq.inner])
+                r.tally.take(s, pq.inner, s.len(), out.len())
                 out.push_str(MARK)
                 r.mid_swallow = .Some(start_swallow(pq, plain, s, v, open))
                 return s.len()
             }
-            if plain {
-                r.quote = .Some(pq.q)
-                // Without the quote: its other half goes too, and a second pass would look for it.
-                out.push_str(MARK)
-                return s.len()
-            }
+            // Without the quote: its other half goes too, and a second pass would look for it.
+            if plain { r.quote = .Some(pq.q) }
+            r.tally.take(s, v, s.len(), out.len())
             out.push_str(MARK)
             return s.len()
         }
@@ -2966,10 +2989,12 @@ priv fn hide_value(mut r: Redactor, s: [u8], column: u64, from: u64, start: u64,
             // `"abc" + "def"`: the rest is part of the value.
             let joined = more < s.len() && s[more] == '+'
             if !joined && harmless { out.push_bytes(s[v..close.to]); return close.to }
+            let end = if joined { joined_end(s, close.to) } else { close.to }
             out.push_bytes(s[v..pq.inner])
+            r.tally.take_joined(s, pq.inner, close.at, out.len(), close.to, end)
             out.push_str(MARK)
             out.push_bytes(s[close.at..close.to])
-            return if joined { joined_end(s, close.to) } else { close.to }
+            return end
         }
         // `"hunter2".to_string()` / `b"hunter2".decode()` in code expressions.
         if (!(b.tie is .Whole) || b.spaced_eq) && close.to < s.len() && s[close.to] == '.' {
@@ -2978,6 +3003,7 @@ priv fn hide_value(mut r: Redactor, s: [u8], column: u64, from: u64, start: u64,
                 && !has_quote_in(s, close.to, post) && ends_code_expr(s, post) {
                 if harmless { out.push_bytes(s[v..post]); return post }
                 out.push_bytes(s[v..pq.inner])
+                r.tally.take(s, pq.inner, close.at, out.len())
                 out.push_str(MARK)
                 out.push_bytes(s[close.at..close.to])
                 out.push_bytes(s[close.to..post])
@@ -2985,15 +3011,16 @@ priv fn hide_value(mut r: Redactor, s: [u8], column: u64, from: u64, start: u64,
             }
         }
         // `"ab"cd` and `'it'\''s'`: one word for a shell.
-        out.push_str(MARK)
         let stuck_tie = if b.tie is .Whole { Tie.Whole } else { Tie.Inside }
         let end = bare_end(s, close.to, stuck_tie, b.colon, 0, open, flushing_mid)
+        r.tally.take(s, v, end, out.len())
+        out.push_str(MARK)
         if flushing_mid && end == s.len() {
             r.mid_bare = .Some(start_swallow_bare(s, close.to, stuck_tie, b.colon, 0, open, mut r.bare_blanks, mut r.bare_pending))
         }
         return end
     }
-    if redact_wrapper_expr(s, v, b, open, mut out) is .Some(end) { return end }
+    if redact_wrapper_expr(s, v, b, open, mut r.tally, mut out) is .Some(end) { return end }
     if is_code_expr(s, column, start, b, open) { return v }
     let around: u8 = if start > 0 && is_quote(s[start - 1]) && !(b.tie is .Json) { s[start - 1] } else { 0 }
     let end = if class is .Header { if around != 0 { bare_end(s, v, .Json, false, around, open, flushing_mid) } else { s.len() } }
@@ -3002,6 +3029,7 @@ priv fn hide_value(mut r: Redactor, s: [u8], column: u64, from: u64, start: u64,
         else { bare_end(s, v, b.tie, b.colon, around, open, flushing_mid) }
     // `<token></token>` and `?token=&x=1` have no value.
     if end > v {
+        r.tally.take(s, v, end, out.len())
         out.push_str(MARK)
         if flushing_mid && end == s.len() {
             if class is .Header {

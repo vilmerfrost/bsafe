@@ -66,6 +66,41 @@ func Map[K comparable, V any](m V) K { return convert(m) }
     expect("a.go", "package a\nfunc TestX() {}\n", ["Fn a.TestX 2-2 pub"])
 }
 
+test "extract: a Go test stands in a `_test.go` file, whatever the folder is called" {
+    let helpers = "package a\nfunc TestHelper() {}\nfunc BenchmarkX() {}\nfunc FuzzX() {}\nfunc ExampleX() {}\n"
+    for path in ["tests/a.go", "test/a.go", "tests/a_test.go.go"] { expect(path, helpers, ["Fn a.TestHelper 2-2 pub", "Fn a.BenchmarkX 3-3 pub", "Fn a.FuzzX 4-4 pub", "Fn a.ExampleX 5-5 pub"]) }
+    expect("tests/a_test.go", helpers, ["Test a.TestHelper 2-2", "Test a.BenchmarkX 3-3", "Test a.FuzzX 4-4", "Test a.ExampleX 5-5"])
+}
+
+fn signatures(path: str, text: str) -> str fails { std.NotFound } { std.text.join([s.signature.clone() for s in facts(path, text)?.symbols], "\n") }
+
+test "extract: Go interfaces on one line, and the types of variables and constants" {
+    expect("a.go", "package a\ntype Reader interface { Read() int }\ntype Both interface { Reader; Open(n int) (int, error); shut() }\ntype Empty interface {}\ntype (\n\tOne interface { Do(f func(int) interface{ X() }) }\n)\n", [
+        "Trait a.Reader 2-2 pub", "Method a.Reader.Read 2-2 pub", "Trait a.Both 3-3 pub", "Method a.Both.Open 3-3 pub", "Method a.Both.shut 3-3", "Trait a.Empty 4-4 pub", "Trait a.One 6-6 pub", "Method a.One.Do 6-6 pub",
+    ])
+    // One line or several: the same signatures.
+    for text in ["type R interface { Read(n int) int; Shut() }\n", "type R interface {\n\tRead(n int) int\n\tShut()\n}\n", "type R interface {\n\tRead(n int) int;\n\tShut();\n}\n"] {
+        std.test.assert_eq(text, signatures("a.go", "package a\n$text")?, "type R interface\nRead(n int) int\nShut()")
+    }
+    // The type is there, and the value is not. A list shows each name as if it stood alone.
+    let text = "package a\nvar Limit int\nvar A, B map[string]int = load(), nil\nconst Name string = \"x\"\nconst Bare = 3\nvar (\n\tRun func(x int) error = nil\n\tC,\n\tD []byte\n\tE chan<- int; F *T\n)\nvar G struct { X int }\nvar last"
+    std.test.assert_eq("types", signatures("a.go", text)?, "var Limit int\nvar A map[string]int\nvar B map[string]int\nconst Name string\nconst Bare\nvar Run func(x int) error\nvar C []byte\nvar D []byte\nvar E chan<- int\nvar F *T\nvar G struct { X int }\nvar last")
+}
+
+test "extract: Rust traits lend their visibility, and attributes add up" {
+    expect("src/lib.rs", "pub trait Read { const N: usize; type Out; fn read(&self) -> i32; fn all(&self) { fn inner() {} } }\ntrait Own { fn own(&self); }\npub(crate) trait Near { fn near(&self); }\nimpl Read for X { fn read(&self) -> i32 { 1 } }\npub fn f() {}\nfn g() {}\n", [
+        "Trait Read 1-1 pub", "Const Read.N 1-1 pub", "Other Read.Out 1-1 pub", "Method Read.read 1-1 pub", "Method Read.all 1-1 pub", "Fn Read.all.inner 1-1",
+        "Trait Own 2-2", "Method Own.own 2-2", "Trait Near 3-3", "Method Near.near 3-3", "Method X.read 4-4", "Fn f 5-5 pub", "Fn g 6-6",
+    ])
+    for marks in ["#[test]", "#[test]\n#[cfg(test)]", "#[cfg(test)]\n#[test]", "#[test]\n#[ignore]", "#[test]\n#[allow(dead_code)]", "#[test]\n#[should_panic(expected = \"x\")]", "#[tokio::test]\n#[cfg(not(windows))]\n#[cfg(test)]\n#[ignore = \"slow\"]"] {
+        let f = facts("src/a.rs", "$marks\nfn checks() {}\nfn next() {}\n")?
+        assert f.symbols.len() == 2
+        std.test.assert_eq(marks, "${kind_name(f.symbols[0].kind)} ${f.symbols[0].is_test} ${kind_name(f.symbols[1].kind)} ${f.symbols[1].is_test}", "Test true Fn false")
+    }
+    // An attribute counts for the next item only.
+    for text in ["#[test]\nmod a;\nfn f() {}\n", "#[test]\n;\nfn f() {}\n", "#[cfg(test)]\nuse a::b;\nfn f() {}\n"] { for s in facts("src/a.rs", text)?.symbols { assert s.name != "f" || (s.kind == .Fn && !s.is_test) } }
+}
+
 test "extract: Rust" {
     let text = r##"//! Docs. fn hidden() {}
 use std::collections::HashMap;
@@ -124,7 +159,7 @@ mod tests {
 "##
     expect("net/src/geo.rs", text, [
         "Const geo.LIMIT 8-8 pub", "Const geo.COUNT 9-9", "Other geo.Id 10-10 pub", "Struct geo.Point 13-13 pub", "Struct geo.Pair 14-14", "Enum geo.Shape 15-15 pub",
-        "Trait geo.Draw 17-20 pub", "Method geo.Draw.draw 18-18", "Method geo.Draw.twice 19-19",
+        "Trait geo.Draw 17-20 pub", "Method geo.Draw.draw 18-18 pub", "Method geo.Draw.twice 19-19 pub",
         "Method geo.Point.new 23-23 pub", "Method geo.Point.load 24-30 pub", "Method geo.Wrapper.fmt 34-34", "Fn geo.twice 37-37",
         "Other geo.deep 39-42", "Fn geo.deep.go 41-41 pub", "Fn geo.start 44-44 pub",
         "Other geo.tests 47-54", "Fn geo.tests.helper 49-49", "Test geo.tests.saves 51-51", "Test geo.tests.loads 53-53",
@@ -248,6 +283,22 @@ test "extract: Vue scripts in comments, strings and templates" {
     expect("B.vue", "<script>\nconst a = '<\\/script>'\nconst r = /[\"']/\nfunction g() { h() }\n</script>\n<script setup lang=\"ts\">\nfunction k() { m() }\n</script>\n", [
         "Class B 1-8 pub", "Const B.a 2-2", "Const B.r 3-3", "Fn B.g 4-4", "Fn B.k 7-7", "Direct B.g > h 4", "Direct B.k > m 7",
     ])
+}
+
+test "extract: only a script at the top of a Vue file is code" {
+    let script = "<script>\nfunction real() { g() }\n</script>\n"
+    let fake = "<script>function fake() { ghost() }</script>"
+    for before in [
+        "<template><div title=\"$fake\"></div></template>", "<template><div title='$fake'/></template>", "<template title=\"$fake\"><p/></template>", "<template>$fake</template>", "<template><div>$fake</div></template>",
+        "<template><template #a>x</template>$fake</template>", "<template><Row>\n<template v-if=\"a > b\"/>$fake</Row></template>", "<template>{{ \"</template>\" }}$fake</template>", "<template><!-- </template> -->$fake</template>",
+        "<template><textarea></template></textarea>$fake</template>", "<template>a < b && c <d> $fake</template>", "<docs>\n$fake\n</docs>", "<style title=\"$fake\">a { }</style>", "<i18n>{ \"a\": \"$fake\" }</i18n>", "<TEMPLATE>$fake</TEMPLATE>",
+        "<template src=\"./x.html\" />", "<template>it's {{ a }} {{</template>", "<div title=\"$fake\"/>",
+    ] {
+        // Before the script and behind it.
+        for text in ["$before\n$script", "$script$before\n"] { std.test.assert_eq(text, std.text.join([s.name.clone() for s in facts("a.vue", text)?.symbols], " "), "a real"); assert facts("a.vue", text)?.calls.len() == 1 }
+    }
+    // A block that never closes does not hide the script behind it.
+    for before in ["<template><p>", "<template><template></template>", "<style>", "<template>{{ a", "<docs>\n<template>"] { std.test.assert_eq(before, std.text.join([s.name.clone() for s in facts("a.vue", "$before\n$script")?.symbols], " "), "a real") }
 }
 
 // ---- Questions

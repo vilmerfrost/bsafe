@@ -204,10 +204,45 @@ priv fn spliced(s: str, from: u64, to: u64, new: str) -> str {
     out
 }
 
+/// The `k`th part that `shrink_str` leaves out of `s`: lines before characters, each from all of them down to one alone. `marks`
+/// holds where the lines begin and where the characters do, each list with the end of `s` behind them.
+/// A part that leaves the same text as an earlier one does not count, such as the last line of `a\nb` and the `b`. Two parts do
+/// that when they are equally long and one can slide to the other over equal bytes, so the leftmost place names them all.
+priv fn str_cut(s: [u8], marks: [Vec<u64>], k: u64) -> Cut {
+    let left = k
+    let seen: Set<u64> = Set.new()
+    for list in marks {
+        let n = list.len() - 1
+        let size = n
+        while size > 0 {
+            // The part before this one, and its leftmost place. A slide that meets it ends there, so a size reads `s` once.
+            let (last_from, last_len, last_first) = (s.len(), 0u64, 0u64)
+            for part in 0..pieces_of(n, size) {
+                let from = list[part * size]
+                let to = list[std.num.min(n, (part + 1) * size)]
+                let len = to - from
+                let first = from
+                while first > 0 && s[first - 1] == s[first - 1 + len] {
+                    first -= 1
+                    if first == last_from && len == last_len { first = last_first; break }
+                }
+                last_from = from
+                last_len = len
+                last_first = first
+                if !seen.insert(first * (s.len() + 1) + len) { continue }
+                if left == 0 { return .Drop { from, to } }
+                left -= 1
+            }
+            size /= 2
+        }
+    }
+    .Past { k: left }
+}
+
 /// Leaves out lines, then runs of characters, then single characters, then puts `a`, `0` or a line end in place of each
-/// other character. It never cuts a character, so every result is valid UTF-8.
+/// other character. It never cuts a character, so every result is valid UTF-8. No result comes twice.
 pub fn shrink_str(s: str, k: u64) -> Option<str> {
-    let lines: Vec<u64> = [0]
+    let lines: Vec<u64> = if s.is_empty() { [] } else { [0] }
     let chars: Vec<u64> = []
     let bytes: [u8] = s
     for i in 0..bytes.len() {
@@ -216,20 +251,12 @@ pub fn shrink_str(s: str, k: u64) -> Option<str> {
     }
     let n = chars.len()
     chars.push(bytes.len())
-    let left = k
-    if lines.len() > 1 {
-        let count = lines.len()
-        lines.push(bytes.len())
-        match cut(count, left) {
-            .Drop { from, to } => return .Some(spliced(s, lines[from], lines[to], "")),
-            // All characters are all lines, which the first step has left out.
-            .Past { k: rest } => { left = rest + 1 },
-        }
+    lines.push(bytes.len())
+    let left = match str_cut(bytes, [lines, chars.clone()], k) {
+        .Drop { from, to } => return .Some(spliced(s, from, to, "")),
+        .Past { k: rest } => rest,
     }
-    match cut(n, left) {
-        .Drop { from, to } => return .Some(spliced(s, chars[from], chars[to], "")),
-        .Past { k: rest } => { left = rest },
-    }
+    // These keep the number of characters and change one place each, so they repeat nothing.
     for i in 0..n {
         let r = rank(bytes[chars[i]])
         if left < r { return .Some(spliced(s, chars[i], chars[i + 1], ["a", "0", "\n"][left])) }

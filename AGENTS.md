@@ -25,6 +25,8 @@ Other Blood tools link `bsafe` 0.5.0. Its public API is in [README.md](README.md
   `expect` in `src/bsafe_tests.blood` checks the last one, byte by byte as well, and `expect_cut` every pair of cuts.
 - A second pass sees the output. So `Quotes` goes over what stands in the place of a hidden value, and `take_line` holds back
   the rest of a line behind a secret from the lines before. Flush the held lines before you look at what is open.
+- Every place in `src/redact.blood` that puts a mark into a line calls `Tally.take` with the part that goes. The report counts
+  those calls. Never count marks in the text: one from before may stand in a secret.
 - Open: in `password: f(?token=)` the inner value takes the `)`, so a second pass no longer sees a call and hides all of it.
 
 - **One fence, two doors.** `check_path` and `CompiledFence` share `decide` in `src/fence.blood`. Extra patterns run before the
@@ -65,11 +67,14 @@ Other Blood tools link `bsafe` 0.5.0. Its public API is in [README.md](README.md
   A new shape gets a line in the exact list of its language's test, a piece in the `hostile text` test, and its words in the
   `any order of pieces` test. Strings do not go into signatures, and names from strings go through `safe_name`.
 - Each of Go, Rust and C has its own list of words that are no calls. A keyword of one is a name in the next, as `select` in C.
+- A Vue file is read block by block. `template_end` and `tag_end` find the end of a block once, and a flag stops the search after
+  the first slip, so that broken files stay linear and keep their script.
 - After a change to a parser, compare it with another parser over a real code base. The exact lists in the tests came from that.
 - Keep the limits in the `time: 200 files` test: 500 ms to build and write, 100 ms to read, merge and query.
 - **`src/impact.blood` (`bsafe.fabric`):** pure, and it reads the sorted lists of a view only. Never lex or open a file there. When
-  only a name ties a call to its target, set `by_name_only`. When a limit ends the walk, set `is_cut`. Keep each question under
-  2 ms in the `time: a change` test.
+  only a name ties a call to its target, set `by_name_only`. When a limit ends the walk, set `is_cut`. Everything that a query names
+  gets depth 0 before the first call is followed. What a deleted file had comes from `removed_symbols` of the view. Keep each
+  question under 2 ms in the `time: a change` test.
 
 ## Property tests
 
@@ -78,6 +83,7 @@ Other Blood tools link `bsafe` 0.5.0. Its public API is in [README.md](README.md
 - **`src/prop_gen.blood`:** values with a shape. Each says what is true of it in a way that does not use the code under test. The
   seed rule holds here too: a new choice in a generator changes its later values.
 - Every step of a shrinker has to be simpler than its value, or the tries run out. `prop: each step of a shrinker` checks that.
+  `shrink_str` gives no value twice, and `.None` stands behind the last step only, because `count_steps` searches by halves.
 - A law over random input needs a check that the input reaches the rule, as in `law: the random values reach the rules`.
 - Laws use fixed seeds in `src/prop_tests.blood` and `src/prop_gen_tests.blood`, so that the same tests run everywhere.
   To look further, raise the seeds and keep what you find as an exact case in the tests of that module.

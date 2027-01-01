@@ -95,11 +95,60 @@ test "prop: each step of a shrinker is simpler, and the list ends" {
             assert s != text && s.len() <= text.len() && std.text.from_utf8_slice(s)? == s
             k += 1
         }
+        assert shrink_str(text, k + 1) is .None
         let data = r.bytes(40)
         k = 0
         while shrink_bytes(data, k) is .Some(b) { assert b != data && b.len() <= data.len(); k += 1 }
         assert k <= 6 * 40 + 2
     }
+}
+
+fn all_steps(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    while shrink_str(s, out.len()) is .Some(small) { out.push(small.clone()) }
+    out
+}
+
+/// Every part that a plain reading of the rule leaves out, also the same text twice.
+fn plain_steps(s: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for part in s.split("\n") { lines.push("$part\n") }
+    let last = lines.len() - 1
+    lines[last] = lines[last][0..lines[last].len() - 1].clone()
+    if lines[last].is_empty() { lines.truncate(last) }
+    let chars = [std.text.from_scalar(c) for c in s.chars()]
+    let out: Vec<str> = []
+    for items in [lines, chars] {
+        let size = items.len()
+        while size > 0 {
+            let from: u64 = 0
+            while from < items.len() { out.push(std.text.join([items[i].clone() for i in 0..items.len() if i < from || i >= from + size], "")); from += size }
+            size /= 2
+        }
+    }
+    out
+}
+
+test "prop: no step of shrink_str comes twice, and none is missing" {
+    assert all_steps("").is_empty() && all_steps("a") == [""] && all_steps("aaaa") == ["", "aa", "aaa"]
+    assert all_steps("a\nb") == ["", "b", "a\n", "\nb", "ab", "aab", "a0b", "a\na", "a\n0", "a\n\n"]
+    for run in 0u64..300 {
+        let r = Rng.for_run(4, run)
+        // Few different characters, so that parts often look alike. One has two bytes.
+        let text = if run % 3 == 0 { r.utf8_string(24) } else { std.text.join([["a", "b", "\n", "\u{E9}"][r.range_u64(0, 2 + run % 3)].clone() for _ in 0..r.range_u64(0, 20)], "") }
+        let steps = all_steps(text)
+        let seen: Set<str> = Set.new()
+        for s in steps { if !seen.insert(s.clone()) { std.test.assert_eq(quoted(text), quoted(s), "once") } }
+        // The parts that are left out come first and in the plain order.
+        let want: Vec<str> = []
+        for s in plain_steps(text) { if !want.contains(s) { want.push(s.clone()) } }
+        assert steps.len() >= want.len()
+        for i in 0..want.len() { std.test.assert_eq("${quoted(text)}, step $i", quoted(steps[i]), quoted(want[i])) }
+    }
+    // Equal characters are the worst case for the search of the leftmost place.
+    let long = std.text.repeat("a", 20_000)
+    let start = std.perf.now_ns()
+    assert shrink_str(long, 1_000_000) is .None && std.perf.now_ns() - start < 1_000_000_000
 }
 
 test "prop: planted failures shrink to the exact smallest value" {

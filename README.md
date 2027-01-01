@@ -189,7 +189,8 @@ pub fn RedactKind.label(kind: RedactKind) -> str
 ```
 
 `redact_with_report` gives the text of `redact`, and says which rules found something and how many marks they left. Two secrets
-behind one mark count once, and a mark that was there before does not count. The report holds no part, length or place of a secret.
+behind one mark count once. A mark that was there before does not count, also when it stood inside a secret and went with it. The
+report holds no part, length or place of a secret.
 
 For a stream, `feed` takes chunks cut anywhere and `finish` ends it. Output comes one line late or more, because a secret
 must be seen whole. Above its default 8 MiB limit (or any `with_max_line` of at least 64 KiB), `Redactor` flushes longer
@@ -427,14 +428,15 @@ scope popping.
 `extract_file_facts` gives `.None` for a path that the default `bsafe.fence` refuses, and for one that is absolute or holds `..`,
 an empty segment, `\` or a control character. A binary file, a file over 4 MiB and an unknown language give an entry without
 facts. Broken code gives fewer facts, never an endless loop. Signatures show strings as `"…"`, and names that come from strings
-are redacted. In Python, `is_pub` is false for a function, class or constant whose name begins with `_`.
+are redacted. In Python, `is_pub` is false for a function, class or constant whose name begins with `_`. What a Rust trait
+declares is as public as the trait. The signature of a Go variable or constant is its name and its type, without the value.
 
 | Language | Symbols | Imports |
 |---|---|---|
 | Blood | functions, methods, structs, enums, traits, services, constants, types, tests | `Dep` in `package.blood` |
 | Python | functions, methods, classes, upper-case constants, `test_*`, routes from decorators | `import`, `from`, relative ones resolved |
 | TypeScript, JavaScript | functions, arrow functions, methods, classes, interfaces, enums, types, constants, tests, router calls | `import`, `export from`, `require`, relative ones resolved |
-| Go | functions, methods, structs, interfaces and their methods, types, constants, variables, `Test*` in `_test.go` | `import`, also in a list |
+| Go | functions, methods, structs, interfaces and their methods, types, constants, variables, `Test*`, `Benchmark*`, `Fuzz*` and `Example*` in `_test.go` | `import`, also in a list |
 | Rust | functions, methods of `impl` and `trait`, structs, enums, traits, constants, types, modules, macros, `#[test]` | `use` with one edge for each name, `mod x;`, `extern crate` |
 | C and its headers | functions, prototypes in a header, structs, enums, typedefs, constants, `#define` with a value | `#include`, `"../x.h"` resolved |
 | Vue | the component, and its scripts as TypeScript | as TypeScript |
@@ -461,8 +463,8 @@ tree-sitter on public packages:
 The differences in C that were looked at are C++ in a `.c` file, macros at the top of a declaration, and one body under two
 heads in `#if` and `#else`.
 
-Paths are written with dots in all languages: `net::http::get` is `net.http.get`, and `a->b` is `a.b`. In a Vue file, a
-`<script>` in a comment or a string is not taken for one.
+Paths are written with dots in all languages: `net::http::get` is `net.http.get`, and `a->b` is `a.b`. In a Vue file, only a
+`<script>` at the top counts, and not one in a comment, a string, an attribute, or a block such as `<template>` or `<docs>`.
 
 ### Files
 
@@ -567,11 +569,14 @@ pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str>
 ```
 
 - **A query** names symbols as the index does (`save`, `Store.save`), routes (`/users/{id}`, `GET /users/{id}`) and files. The
-  name of a removed function still finds the calls that are left.
+  name of a removed function still finds the calls that are left. The order of the names does not matter.
+- **`from_overlay`** names the files that changed. Ask a view that was merged with the same overlay: it knows which symbols the
+  deleted and changed files had before. Their callers and tests are in the answer with `by_name_only`, because nothing is left to
+  tie the calls to. `cause` then names a symbol that is gone.
 - **`affected_symbols`** lists the nearest first. `depth` 0 is what the query named. `cause` and `edge` say which call led there.
 - **`affected_tests`** keeps two lists apart: tests that reach the change through calls, and test files that only import it.
-- **`contract_diff`** compares public symbols, routes and tables of the changed files. An overlay for another commit fails
-  `StaleOverlay`.
+- **`contract_diff`** compares public symbols, routes and tables of the changed files, also the methods of a Go interface or a
+  public Rust trait and the types of Go variables. An overlay for another commit fails `StaleOverlay`.
 - **`is_cut`** says that `max_depth` or `max_results` left something out. Then the list is no proof that nothing else is reached.
 
 No file is read again. In an index of 1,200 files each question takes less than 1 ms on an Apple silicon Mac, and a test holds it
@@ -583,7 +588,8 @@ to 2 ms.
 - A test that uses a fixture by its parameter, or that starts a program, is not found. Run all tests before a release.
 - A route whose path is put together from parts in other places is not matched.
 - Signatures hide the text of strings and end after 240 bytes, and a table has only its name. So a new default text, a change far
-  behind in a long signature, or a new column is no change of contract.
+  behind in a long signature, or a new column is no change of contract. Nor is a new type that only the value of a Go variable
+  tells, as in `var Limit = 10`.
 
 ## `bsafe.prop`
 
@@ -628,7 +634,7 @@ pub fn Rng.for_run(seed: u64, run: u64) -> Rng
 - **Values:** `utf8_string` mixes words with what parsers stumble over: characters of several bytes, combining marks, CRLF, LF and
   CR, NUL, quotes, escapes, paths and made-up tokens. `cuts` gives places to cut a stream into chunks, also inside a character.
   Ranges leave out `hi`.
-- **Shrinkers:** `shrink_u64`, `shrink_i64`, `shrink_bytes`, `shrink_str` (never cuts a character), `shrink_none`,
+- **Shrinkers:** `shrink_u64`, `shrink_i64`, `shrink_bytes`, `shrink_str` (never cuts a character or repeats a value), `shrink_none`,
   `shrink_vec(xs, k, item)` and `shrink_pair(pair, k, first, second)`. Your own gives the `k`th simpler value, the boldest first,
   and `.None` after the last.
 - **The end:** one failure runs its law at most `MAX_SHRINK_TRIES` times more, which is 500. When that is not enough, `is_minimal`

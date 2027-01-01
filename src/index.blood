@@ -615,6 +615,9 @@ pub struct MergedIndexView {
     /// The same symbols, each behind the one around it, and for each the place of the nearest one that reaches as far as its
     /// beginning. A symbol without one names itself.
     priv nested: Vec<u64>, priv around: Vec<u64>,
+    /// What the overlay took out of the snapshot: the symbols of its deleted files, and those that a changed file no longer
+    /// has. By file.
+    priv removed: Vec<SymbolEntry>,
     priv changed_files: u64, priv deleted_files: u64,
 }
 
@@ -634,9 +637,16 @@ pub fn merge_snapshot_and_overlay(move snap: CodeSnapshot, move overlay: Worktre
     for p in overlay.deleted_paths { gone.insert(p.clone()) }
     let CodeSnapshot { commit_sha, tree_hash, files, symbols, imports, calls, .. } = move snap
     let WorktreeOverlay { worktree_hash, added_files, modified_files, symbols: new_symbols, imports: new_imports, calls: new_calls, .. } = move overlay
+    let removed: Vec<SymbolEntry> = []
     if gone.len() > 0 {
         files.retain { f => !gone.contains(f.rel_path) }
-        symbols.retain { s => !gone.contains(s.file_path) }
+        let kept: Vec<SymbolEntry> = Vec.with_capacity(symbols.len())
+        for s in move symbols { if gone.contains(s.file_path) { removed.push(move s) } else { kept.push(move s) } }
+        symbols = kept
+        let still: Set<str> = Set.new()
+        for s in new_symbols { still.insert(place_key(s)) }
+        removed.retain { s => !still.contains(place_key(s)) }
+        removed.sort_by { a, b => std.text.cmp(a.file_path, b.file_path) }
         imports.retain { m => !gone.contains(m.file_path) }
         calls.retain { c => !gone.contains(c.file_path) }
     }
@@ -649,10 +659,13 @@ pub fn merge_snapshot_and_overlay(move snap: CodeSnapshot, move overlay: Worktre
     let (by_file, from) = group_by_file(files, symbols)
     let (nested, around) = nest(symbols, by_file, from)
     MergedIndexView {
-        commit_sha, tree_hash, worktree_hash, files, symbols, by_file, from, nested, around, changed_files, deleted_files,
+        commit_sha, tree_hash, worktree_hash, files, symbols, by_file, from, nested, around, removed, changed_files, deleted_files,
         imports: merged(move imports, move new_imports, order_imports), calls: merged(move calls, move new_calls, order_calls),
     }
 }
+
+/// Equal for two symbols with one name in one file. No path holds a NUL.
+priv fn place_key(s: SymbolEntry) -> str { "${s.file_path}\0${s.qualified_name}" }
 
 /// An overlay without changes.
 pub fn WorktreeOverlay.empty(worktree_hash: str, base_commit_sha: str) -> WorktreeOverlay {
@@ -791,6 +804,14 @@ pub fn MergedIndexView.file_symbols(v: MergedIndexView, rel_path: str) -> Vec<vi
     let found: Vec<view SymbolEntry> = []
     for k in v.from[i]..v.from[i + 1] { let one: view SymbolEntry = v.symbols[v.by_file[k]]; found.push(move one) }
     found
+}
+
+/// The symbols that a file had in the snapshot and does not have any more. Calls of them may be left in other files.
+fn MergedIndexView.removed_symbols(v: MergedIndexView, rel_path: str) -> [SymbolEntry] from { v } {
+    let from = first_not(v.removed.len()) { at => std.text.cmp(v.removed[at].file_path, rel_path) == .Less }
+    let to = from
+    while to < v.removed.len() && v.removed[to].file_path == rel_path { to += 1 }
+    v.removed.view_of()[from..to]
 }
 
 /// The innermost symbol that covers `line` of a file. Takes time with the logarithm of the symbols in the file and with how

@@ -6,11 +6,13 @@ namespace bsafe.fabric
 
 /// Where to begin and how far to go. A symbol is named as in the index (`save`, `Store.save`, `app.db.Store.save`), a route as
 /// `/users/{id}` or `GET /users/{id}`. A name that is in no file any more, such as that of a removed function, still finds the
-/// calls that are left. A file stands for everything in it.
+/// calls that are left. A file stands for everything in it, and for what the overlay of the view took out of it: a deleted file
+/// still leads to those who call what it had.
 @derive(Eq, Show)
 pub struct FabricQuery { symbols: Vec<str> = [], files: Vec<str> = [], max_depth: u64 = 16, max_results: u64 = 1000 }
 
-/// The files that an overlay brings or takes away.
+/// The files that an overlay brings or takes away. Ask a view that was merged from the same overlay: only that one knows what
+/// the deleted files had.
 pub fn FabricQuery.from_overlay(overlay: bsafe.index.WorktreeOverlay) -> FabricQuery {
     let q = FabricQuery {}
     for f in overlay.added_files { q.files.push(f.rel_path.clone()) }
@@ -231,7 +233,8 @@ priv fn aim_of(call: bsafe.index.CallEdge, symbols: [bsafe.index.SymbolEntry], s
     .Any { loose: count != 1 || has_owner }
 }
 
-/// What the walk looks for next.
+/// What the walk looks for next. `place` is `NOWHERE` for what is in no file any more, and `kind` is `.None` when nobody knows
+/// what it was.
 priv struct Target { name: str, qualified_name: str, kind: Option<bsafe.index.SymbolKind>, file_path: str, place: u64, depth: u64, by_name_only: bool }
 
 priv fn route_calls(v: bsafe.index.MergedIndexView) -> Vec<(u64, RouteKey)> {
@@ -263,7 +266,7 @@ priv fn spread(mut w: Walk, v: bsafe.index.MergedIndexView, t: Target) {
         let call = calls[from + k]
         let by_name = t.by_name_only
         let hits = match w.row_list[row].aims[k] {
-            .Nothing => t.kind.is_none(),
+            .Nothing => t.place == NOWHERE,
             .One { place } => place == t.place,
             .Written => ends_as(t.qualified_name, bare_call(call.callee_name)),
             .Here => t.file_path == call.file_path && !(t.kind is .Some(.Method)),
@@ -314,18 +317,22 @@ priv fn add(mut w: Walk, v: bsafe.index.MergedIndexView, place: u64, depth: u64,
     w.places.push(place)
 }
 
-/// Adds what the query names, and what calls the names that no symbol has.
-priv fn begin(mut w: Walk, v: bsafe.index.MergedIndexView, q: FabricQuery) {
+/// Adds what the query names, all of it at depth 0 before anything is followed: else a symbol that calls another one of the
+/// query would be found at depth 1, or not, by the order of the names. Returns what is in no file any more.
+priv fn begin(mut w: Walk, v: bsafe.index.MergedIndexView, q: FabricQuery) -> Vec<Target> {
     let symbols = v.symbols()
+    let gone: Vec<Target> = []
     for path in q.files {
         // The list of a file holds views, and the walk wants places: they are where the name stands.
         for s in v.file_symbols(path) { if s.kind != .Heading { add_entry(mut w, v, s) } }
+        if !bsafe.index.is_indexable(path) { continue }
+        // No symbol is left that could tie a call to one of these, so only the name does.
+        for s in v.removed_symbols(path) { gone.push(Target { name: s.name.clone(), qualified_name: s.qualified_name.clone(), kind: .Some(s.kind), file_path: s.file_path.clone(), place: NOWHERE, depth: 1, by_name_only: true }) }
     }
     for name in q.symbols {
         if name.is_empty() { continue }
         let route: str = std.text.from_utf8_lossy(route_path(name))
         let key: str = if route.is_empty() { std.text.from_utf8_lossy(bsafe.index.last_name(name)) } else { route.clone() }
-        let before = w.found.len()
         let known = false
         let k = first_symbol(v, key)
         while k < symbols.len() && symbols[k].name == key {
@@ -340,10 +347,11 @@ priv fn begin(mut w: Walk, v: bsafe.index.MergedIndexView, q: FabricQuery) {
             }
             k += 1
         }
-        if known || w.found.len() > before { continue }
+        if known { continue }
         let kind: Option<bsafe.index.SymbolKind> = if route.is_empty() { .None } else { .Some(.Route) }
-        spread(mut w, v, Target { name: key, qualified_name: name.clone(), kind, file_path: "", place: NOWHERE, depth: 1, by_name_only: false })
+        gone.push(Target { name: key, qualified_name: name.clone(), kind, file_path: "", place: NOWHERE, depth: 1, by_name_only: false })
     }
+    gone
 }
 
 /// `add` at depth 0 for a symbol that is known by its entry.
@@ -356,20 +364,25 @@ priv fn add_entry(mut w: Walk, v: bsafe.index.MergedIndexView, s: bsafe.index.Sy
     }
 }
 
+/// Adds what calls the one at `at` in the list.
+priv fn follow(mut w: Walk, v: bsafe.index.MergedIndexView, at: u64) {
+    let place = w.places[at]
+    if place == NOWHERE { return }
+    let s = v.symbols()[place]
+    let t = Target { name: s.name.clone(), qualified_name: s.qualified_name.clone(), kind: .Some(s.kind), file_path: s.file_path.clone(), place, depth: w.found[at].depth + 1, by_name_only: w.found[at].by_name_only }
+    spread(mut w, v, t)
+}
+
 priv fn walk(v: bsafe.index.MergedIndexView, q: FabricQuery) -> Walk {
     let w = Walk { found: [], places: [], seen: Set.new(), seen_files: Set.new(), rows: Map.new(), row_list: [], routes: .None, max_depth: q.max_depth, max_results: q.max_results, is_cut: false }
-    begin(mut w, v, q)
-    // The list grows while it is read, nearest first.
-    let at: u64 = 0
-    while at < w.found.len() {
-        let place = w.places[at]
-        if place != NOWHERE {
-            let s = v.symbols()[place]
-            let t = Target { name: s.name.clone(), qualified_name: s.qualified_name.clone(), kind: .Some(s.kind), file_path: s.file_path.clone(), place, depth: w.found[at].depth + 1, by_name_only: w.found[at].by_name_only }
-            spread(mut w, v, t)
-        }
-        at += 1
-    }
+    let gone = begin(mut w, v, q)
+    // The list grows while it is read, nearest first. Those who call what is gone are at depth 1 too, and come behind the calls
+    // of what is there, because those are surer.
+    let named = w.found.len()
+    for at in 0..named { follow(mut w, v, at) }
+    for t in gone { spread(mut w, v, t) }
+    let at = named
+    while at < w.found.len() { follow(mut w, v, at); at += 1 }
     w
 }
 

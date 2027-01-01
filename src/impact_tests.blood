@@ -107,6 +107,68 @@ test "fabric: names that are gone, and calls outside every symbol" {
     expect("constant", ask(v, ["build"]), ["0 build", "1 table < build"])
 }
 
+/// The view of `files` after `change`, and what `from_overlay` asks of it.
+fn after(files: [(str, str)], added: [(str, str)], deleted: [str]) -> (bsafe.index.MergedIndexView, FabricQuery) fails { std.NotFound } {
+    let o = bsafe.index.WorktreeOverlay.empty("w", "c")
+    for f in added { o.upsert_file(facts(f.0, f.1)?) }
+    for p in deleted { o.delete_file(p) }
+    let q = FabricQuery.from_overlay(o)
+    let v = bsafe.index.merge_snapshot_and_overlay(snapshot(files)?, move o) catch { _ => fail std.NotFound {} }
+    (move v, move q)
+}
+
+test "fabric: what a deleted file had still leads to its callers and tests" {
+    let (v, q) = after([("p/a.go", "package p\nfunc Save() {}\n"), ("p/a_test.go", "package p\nfunc TestSave(t *testing.T) { Save() }\n"), ("p/b.go", "package p\nfunc Other() {}\n")], [], ["p/a.go"])?
+    expect("go", shown(affected_symbols(v, q)), ["1 p.TestSave < p.Save ?"])
+    let t = affected_tests(v, q)
+    assert [s.qualified_name.clone() for s in t.tests] == ["p.TestSave"] && t.files == ["p/a_test.go"] && !t.is_cut
+    // What the limits leave out is said here too.
+    assert affected_tests(v, FabricQuery { files: q.files.clone(), max_depth: 0 }).is_cut && affected_tests(v, FabricQuery { files: q.files.clone(), max_results: 0 }).is_cut
+
+    // Callers of callers, a method, a route and a table. Another language with the same name has nothing to do with it.
+    let (v, q) = after([
+        ("api/store.py", "class Store:\n    def save(self): pass\n\n@router.get(\"/users/{id}\")\ndef read(): pass\n"), ("db/x.sql", "CREATE TABLE users (id int);\n"),
+        ("api/use.py", "def mid(s):\n    s.save()\n"), ("api/sql.py", "def rows():\n    run(\"SELECT id FROM users WHERE 1\")\n"), ("web/a.ts", "function screen() { fetch('/users/1') }\nfunction far() { save() }\n"), ("tests/test_use.py", "def test_mid():\n    mid(1)\n"),
+    ], [], ["api/store.py", "db/x.sql"])?
+    expect("kinds", shown(affected_symbols(v, q)), ["1 screen < GET /users/{id} ?", "1 api.use.mid < api.store.Store.save ?", "1 api.sql.rows < users ?", "2 tests.test_use.test_mid < api.use.mid ?"])
+
+    // A file that stays and loses a function. What is still there comes first and is sure.
+    let (v, q) = after([("a.ts", "export function keep() {}\nexport function gone() {}\n"), ("b.ts", "function x() { keep() }\nfunction y() { gone() }\n")], [("a.ts", "export function keep(n) {}\n")], [])?
+    expect("changed", shown(affected_symbols(v, q)), ["0 keep", "1 x < keep", "1 y < gone ?"])
+    // One that moved is found where it is now.
+    let (v, q) = after([("p/a.go", "package p\nfunc Save() {}\n"), ("p/u.go", "package p\nfunc Use() { Save() }\n")], [("p/b.go", "package p\nfunc Save() {}\n")], ["p/a.go"])?
+    expect("moved", shown(affected_symbols(v, q)), ["0 p.Save", "1 p.Use < p.Save"])
+    // A name that is free in one file and taken in another: the call may mean either.
+    let (v, q) = after([("a.py", "def run(): pass\n"), ("b.py", "def run(): pass\n"), ("c.py", "def use():\n    run()\n")], [], ["a.py"])?
+    expect("taken", shown(affected_symbols(v, q)), ["1 c.use < a.run ?"])
+    // A path that the fence refuses gives nothing away.
+    let snap = bsafe.index.CodeSnapshot { commit_sha: "c", tree_hash: "t", built_epoch_ms: 0 }
+    snap.symbols.push(bsafe.index.SymbolEntry { name: "f", qualified_name: ".aws.f", kind: .Fn, file_path: ".aws/a.py", start_line: 1, end_line: 2, signature: "", is_pub: true, is_test: false })
+    let one = facts("b.py", "def g():\n    f()\n")?
+    snap.files.push(one.file.clone())
+    snap.symbols.push(one.symbols[0].clone())
+    snap.calls.push(one.calls[0].clone())
+    let o = bsafe.index.WorktreeOverlay.empty("w", "c")
+    o.delete_file(".aws/a.py")
+    let q = FabricQuery.from_overlay(o)
+    assert affected_symbols(bsafe.index.merge_snapshot_and_overlay(move snap, move o)?, q) == Affected {}
+}
+
+test "fabric: the order of a query changes nothing" {
+    let files = [("a.py", "def gone(): pass\ndef current():\n    gone()\n"), ("tests/test_a.py", "def test_current():\n    current()\n")]
+    let v = view_of(files)?
+    for names in [["a.gone", "a.current"], ["a.current", "a.gone"]] {
+        let t = affected_tests(v, FabricQuery { symbols: names.to_vec(), max_depth: 1 })
+        assert [s.qualified_name.clone() for s in t.tests] == ["tests.test_a.test_current"] && t.tests[0].depth == 1 && !t.is_cut
+    }
+    // The same when `gone` is in no file any more.
+    let v = view_of([("a.py", "def current():\n    gone()\n"), ("tests/test_a.py", "def test_current():\n    current()\n")])?
+    for names in [["gone", "current"], ["current", "gone"]] {
+        let a = affected_symbols(v, FabricQuery { symbols: names.to_vec(), max_depth: 1 })
+        expect("${names[0]} first", shown(a), ["0 a.current", "1 tests.test_a.test_current < a.current"])
+    }
+}
+
 test "fabric: circles end, and random graphs agree with a plain search" {
     expect("circle", ask(view_of([("a.py", "def a():\n    b()\ndef b():\n    a()\n    b()\n")])?, ["a.a"]), ["0 a.a", "1 a.b < a.a"])
     for run in 0u64..40 {
@@ -221,6 +283,23 @@ test "contracts: two with one name are held against the right one" {
     o.upsert_file(facts("p/b.go", "package p\nfunc F() {}\n")?)
     o.delete_file("p/a.go")
     expect("go", listed(contract_diff(base, o)?), [])
+}
+
+test "contracts: methods of traits and interfaces, and the types of variables" {
+    for (path, before, now, want) in [
+        ("src/a.rs", "pub trait R { fn read(&self); }\n", "pub trait R { fn read(&self, n: i32); }\n", "Changed a.R.read src/a.rs:1"), ("src/a.rs", "pub trait R {\n    fn read(&self) -> i32;\n}\n", "pub trait R {\n    fn read(&self) -> i64;\n}\n", "Changed a.R.read src/a.rs:2"),
+        ("src/a.rs", "pub trait R { fn read(&self); }\n", "pub trait R { }\n", "Removed a.R.read src/a.rs:1"), ("src/a.rs", "trait R { fn read(&self); }\n", "trait R { fn read(&self, n: i32); }\n", ""),
+        ("p/a.go", "type Reader interface { Read() int }\n", "type Reader interface { Read(n int) int }\n", "Changed p.Reader.Read p/a.go:2"), ("p/a.go", "type Reader interface { Read() int }\n", "type Reader interface {\n\tRead() int\n}\n", ""),
+        ("p/a.go", "type Reader interface { Read() int; read() }\n", "type Reader interface { Read() int; read(n int) }\n", ""),
+        ("p/a.go", "var Limit int\n", "var Limit string\n", "Changed p.Limit p/a.go:2"), ("p/a.go", "const Limit int = 1\n", "const Limit uint8 = 1\n", "Changed p.Limit p/a.go:2"), ("p/a.go", "var Limit int\n", "var limit int\n", "Removed p.Limit p/a.go:2"),
+        // A new value, a list around it and a new name beside it change nothing for others.
+        ("p/a.go", "var Limit int = 1\n", "var Limit int = 2\n", ""), ("p/a.go", "var Limit int\n", "var (\n\tLimit int\n)\n", ""), ("p/a.go", "var Limit int\n", "var Limit, other int\n", ""), ("p/a.go", "var limit int\n", "var limit string\n", ""),
+    ] {
+        let head = if path.ends_with(".go") { "package p\n" } else { "" }
+        let o = bsafe.index.WorktreeOverlay.empty("w", "c")
+        o.upsert_file(facts(path, "$head$now")?)
+        std.test.assert_eq(now, listed(contract_diff(snapshot([(path.clone(), "$head$before")])?, o)?), want)
+    }
 }
 
 // ---- Time

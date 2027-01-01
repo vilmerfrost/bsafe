@@ -151,11 +151,35 @@ priv fn read_go_item(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
     let k = i + 2
     while k < end {
         let next = over(code, k)
-        if code.toks[k].first || is_mark(code, k - 1, ';') || k == i + 2 { read_go_spec(mut c, code, i, k); () }
+        // A line behind `,` goes on with the list of names before it.
+        if (code.toks[k].first && !is_mark(code, k - 1, ',')) || is_mark(code, k - 1, ';') || k == i + 2 { read_go_spec(mut c, code, i, k); () }
         k = next
     }
     // The values of constants and variables may hold calls. Their names stand there without `(`.
     .Some(if is_any(code, i, ["const", "var"]) { i + 2 } else { end + 1 })
+}
+
+/// The type behind the last name `i` of a `var` or `const`, with a space before it: ` int` in `var Limit int = 3`. Empty when
+/// the value alone tells the type. The value is not shown.
+priv fn go_type(code: Code, i: u64) -> str {
+    let end = statement_end(code, i)
+    let k = i + 1
+    while k <= end && !is_mark(code, k, '=') && !is_mark(code, k, ';') { k = over(code, k) }
+    if k == i + 1 { "" } else { " ${signature(code, i + 1, k)}" }
+}
+
+/// The methods in the body `b` of an interface, each on a line of its own or behind `;`.
+priv fn read_go_methods(mut c: Ctx, code: Code, holder: str, b: u64, end: u64) {
+    let m = b + 1
+    while m < end {
+        let begins = code.toks[m].first || m == b + 1 || is_mark(code, m - 1, ';')
+        if begins && is_kind(code, m, .Word) && is_mark(code, m + 1, '(') {
+            let last = statement_end(code, m)
+            let past = if is_mark(code, last, ';') { last } else { last + 1 }
+            add_symbol(mut c, word_text(code, m), "$holder.${word_text(code, m)}", .Method, code.toks[m].line, line_at(code, last), signature(code, m, past), starts_upper(code, m))
+        }
+        m = over(code, m)
+    }
 }
 
 /// One line behind the keyword `at`. Returns where reading goes on.
@@ -175,13 +199,18 @@ priv fn read_go_spec(mut c: Ctx, code: Code, at: u64, i: u64) -> u64 {
     let line = code.toks[from].line
     if !is_word(code, at, "type") {
         let end = line_at(code, statement_end(code, i))
+        let last = i
+        while is_mark(code, last + 1, ',') && is_kind(code, last + 2, .Word) { last += 2 }
+        // Each name is shown alone, so that a new name beside it or a list around it is no change of this one.
+        let kind = word_text(code, at)
+        let type_text = go_type(code, last)
         let k = i
-        loop {
-            let full = qualified(c, word_text(code, k))
-            if !is_word(code, k, "_") { add_symbol(mut c, word_text(code, k), move full, .Const, line, end, signature(code, from, k + 1), starts_upper(code, k)) }
-            if !is_mark(code, k + 1, ',') || !is_kind(code, k + 2, .Word) { return k + 1 }
+        while k <= last {
+            let name = word_text(code, k)
+            if name != "_" { add_symbol(mut c, name.clone(), qualified(c, name), .Const, line, end, cut_text("$kind $name$type_text", MAX_SIGNATURE), starts_upper(code, k)) }
             k += 2
         }
+        return last + 1
     }
     // `type List[T any] struct {`, `type Id = string` and `type Handler func(x int)`.
     let k = if is_mark(code, i + 1, '[') && !is_mark(code, i + 2, ']') && !is_kind(code, i + 2, .Number) { over(code, i + 1) } else { i + 1 }
@@ -190,16 +219,7 @@ priv fn read_go_spec(mut c: Ctx, code: Code, at: u64, i: u64) -> u64 {
     let end = match body { .Some(b) => std.num.min(code.toks[b].mate, code.toks.len() - 1), .None => statement_end(code, i) }
     let full = qualified(c, word_text(code, i))
     add_symbol(mut c, word_text(code, i), full.clone(), kind, line, line_at(code, end), signature(code, from, body ?? end + 1), starts_upper(code, i))
-    if kind == .Trait {
-        let m = k + 2
-        while m < end {
-            if code.toks[m].first && is_kind(code, m, .Word) && is_mark(code, m + 1, '(') {
-                let last = statement_end(code, m)
-                add_symbol(mut c, word_text(code, m), "$full.${word_text(code, m)}", .Method, code.toks[m].line, line_at(code, last), signature(code, m, last + 1), starts_upper(code, m))
-            }
-            m = over(code, m)
-        }
-    }
+    if kind == .Trait { read_go_methods(mut c, code, full, k + 1, end) }
     end + 1
 }
 
@@ -226,7 +246,8 @@ priv fn read_go_func(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
         if is_mark(code, k, ';') || is_close(code, k) { break }
         k = over(code, k)
     }
-    let proves = c.is_test && holder.is_empty() && go_test_name(text_of(code, name))
+    // `go test` reads only these files, and not every file in a folder `tests`.
+    let proves = c.path.ends_with("_test.go") && holder.is_empty() && go_test_name(text_of(code, name))
     let kind: SymbolKind = if proves { .Test } else if holder.is_empty() { .Fn } else { .Method }
     let full = qualified(c, if holder.is_empty() { word_text(code, name) } else { "$holder.${word_text(code, name)}" })
     let end = match body { .Some(b) => code.toks[b].mate, .None => k - 1 }
@@ -283,7 +304,9 @@ priv fn read_rust(mut c: Ctx, code: Code) {
     let file_is_test = c.is_test
     let skip: u64 = 0
     let test_end: u64 = 0
-    let mark = RustMark.Nothing
+    // What the attributes above the next item say. They add up: `#[test]` stays when `#[cfg(test)]` or `#[ignore]` follows.
+    let proves = false
+    let test_only = false
     for i in 0..n {
         close_scopes(mut c, i)
         if i < skip { continue }
@@ -291,22 +314,21 @@ priv fn read_rust(mut c: Ctx, code: Code) {
         let t = code.toks[i]
         if t.kind == .Text { read_sql_text(mut c, code, i); continue }
         if t.kind == .Mark {
-            if t.ch == ';' || t.ch == '{' || t.ch == '}' { mark = .Nothing }
+            if t.ch == ';' || t.ch == '{' || t.ch == '}' { proves = false; test_only = false }
             if t.ch != '#' { continue }
             let open = if is_mark(code, i + 1, '!') { i + 2 } else { i + 1 }
             if !is_mark(code, open, '[') || code.toks[open].mate >= n { continue }
-            let found = if open == i + 1 { rust_mark(code, open) } else { RustMark.Nothing }
-            if found != .Nothing { mark = found }
+            if open == i + 1 { match rust_mark(code, open) { .Test => { proves = true }, .TestOnly => { test_only = true }, .Nothing => () } }
             skip = code.toks[open].mate + 1
             continue
         }
         if t.kind != .Word { continue }
-        if mark == .TestOnly && rust_begins(code, rust_from(code, i)) {
+        if test_only && rust_begins(code, rust_from(code, i)) {
             c.is_test = true
             test_end = std.num.max(test_end, match native_body(code, i) { .Some(b) => code.toks[b].mate, .None => native_end(code, i) })
         }
-        match read_rust_item(mut c, code, i, mark == .Test) {
-            .Some(next) => { skip = next; mark = .Nothing },
+        match read_rust_item(mut c, code, i, proves) {
+            .Some(next) => { skip = next; proves = false; test_only = false },
             .None => read_native_call(mut c, code, i),
         }
     }
@@ -359,15 +381,18 @@ priv fn read_rust_item(mut c: Ctx, code: Code, i: u64, proves: bool) -> Option<u
     let kind: SymbolKind = if is_word(code, i, "fn") { if proves { .Test } else if holder { .Method } else { .Fn } }
         else if macro_def { .Fn } else if is_any(code, i, ["struct", "union"]) { .Struct } else if is_word(code, i, "enum") { .Enum }
         else if is_word(code, i, "trait") { .Trait } else if fixed { .Const } else { .Other }
-    // `pub(crate)` stays inside the crate.
-    let is_pub = is_word(code, from, "pub") && !is_mark(code, from + 1, '(')
+    // `pub(crate)` stays inside the crate. What a trait declares has no `pub` of its own and is as public as the trait.
+    let shared = !c.scopes.is_empty() && c.scopes[c.scopes.len() - 1].shared
+    let is_pub = shared || (is_word(code, from, "pub") && !is_mark(code, from + 1, '('))
     if !is_word(code, name, "_") { add_symbol(mut c, word_text(code, name), full.clone(), kind, code.toks[from].line, line_at(code, end), signature(code, from, body ?? end), is_pub) }
     // The fields of a type are written like calls: `Line(Point)`.
     if kind == .Struct || kind == .Enum || alias { return .Some(std.num.min(end, code.toks.len() - 1) + 1) }
     match body {
         .Some(b) => {
             open_body(mut c, code, move full, kind == .Trait, b)
-            if is_word(code, i, "mod") { let last = c.scopes.len() - 1; c.scopes[last].module = true }
+            let last = c.scopes.len() - 1
+            if is_word(code, i, "mod") { c.scopes[last].module = true }
+            if kind == .Trait { c.scopes[last].shared = is_pub }
             .Some(b + 1)
         },
         .None => {
