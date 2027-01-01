@@ -158,6 +158,24 @@ test "home paths: a URL of another machine is not a home path" {
     }
 }
 
+test "home paths: a URL goes on behind its own brackets, and its host may be called file" {
+    for url in [
+        "https://file/home/ada/x", "http://file/Users/ada", "HTTPS://FILE/home/ada", "git+ssh://file/home/ada/x", "ws://file/home/ada", "https://files/home/ada", "https://host/home/ada", "https://file:80/home/ada",
+        "https://example.com/a(b)/home/ada", "https://h/a(b)/home/ada/x", "https://h/a(b(c))/home/ada", "https://h/(a)(b)/Users/ada", "https://h/{id}/home/ada", "https://h/a[0]/home/ada", "https://[::1]/home/ada", "https://h/x?a=f(b)/home/ada", "https://h/f(x?y)/home/ada", "https://h/#a(b)/home/ada",
+        "https://h/x?u=(https://g/home/ada)/home/ada",
+    ] {
+        for text in [url.clone(), "see $url now", "($url)", "[a]($url)", "[$url]", "{$url}", "\"$url\", next", "<$url>", "a\n$url\nb"] { std.test.assert_eq("changed to ${strip_home_paths(text)}", strip_home_paths(text), text) }
+        for (text, want) in [("$url /Users/ada/x", "$url [HOME]"), ("($url) (/Users/ada/p)", "($url) ([HOME])"), ("($url)/Users/ada/p", "($url)[HOME]"), ("\"$url\":\"/home/ada/p\"", "\"$url\":\"[HOME]\"")] { std.test.assert_eq(text, strip_home_paths(text), want) }
+    }
+    for (text, want) in [
+        ("(/Users/ada/p)", "([HOME])"), ("\"/home/ada/p\"", "\"[HOME]\""), ("file:///Users/ada/p", "file:[HOME]"), ("vscode://file/home/ada/x", "vscode://file[HOME]"), ("vscode-insiders://file/home/ada/x", "vscode-insiders://file[HOME]"), ("cursor://file/Users/ada/x", "cursor://file[HOME]"),
+        ("a(b)/home/ada", "a(b)[HOME]"), ("https://h/x?file=(/Users/ada/x)", "https://h/x?file=([HOME])"), ("https://h/a(b)?file=/Users/ada/x", "https://h/a(b)?file=[HOME]"), ("https://h/a(b /home/ada", "https://h/a(b [HOME]"),
+    ] {
+        std.test.assert_eq(text, strip_home_paths(text), want)
+        std.test.assert_eq("twice: $text", strip_home_paths(want), want)
+    }
+}
+
 test "home paths: what names a file of this machine is one" {
     for (text, want) in [
         ("file:///Users/ada/src", "file:[HOME]"), ("file://localhost/home/ada/x", "file:[HOME]"), ("/USERS/ada", "[HOME]"), ("/users/ada", "[HOME]"), ("file:/Users/ada", "file:[HOME]"), ("/Users/ada", "[HOME]"), ("/home/ada/a b", "[HOME] b"), ("/root", "[HOME]"), ("/root/x", "[HOME]"),
@@ -172,7 +190,7 @@ test "home paths: what names a file of this machine is one" {
 
 test "audit export: long hostile text takes time in proportion to its length" {
     let start = std.perf.now_ns()
-    for piece in ["/", "%2F", "~a", "/Users", "-Users-", "\\", "C:", "a/home/", "/home/a ", "%2", "a://", "http://a/users/b?", "http://a?b=/", "file:", "x:", "/mnt/", "http://a/users/b"] {
+    for piece in ["/", "%2F", "~a", "/Users", "-Users-", "\\", "C:", "a/home/", "/home/a ", "%2", "a://", "http://a/users/b?", "http://a?b=/", "file:", "x:", "/mnt/", "http://a/users/b", "http://a/(", "http://a?b=(", "http://a?b=(/Users/x)", "http://a?(http://b?)", "http://a/(b)[", "x-http://file/"] {
         let _ = strip_home_paths(std.text.repeat(piece, 200_000 / piece.len()))
     }
     assert std.perf.now_ns() - start < 5_000_000_000

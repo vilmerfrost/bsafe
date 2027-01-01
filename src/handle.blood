@@ -336,6 +336,19 @@ priv enum UrlHead {
     Remote { from: u64 },
 }
 
+/// Schemes that always name another machine. Any other one may belong to a program that opens local files.
+const NETWORK: [str; 22] = [
+    "http", "https", "ws", "wss", "ftp", "ftps", "sftp", "ssh", "git", "svn", "s3", "gs", "smb", "ldap", "ldaps", "postgres", "postgresql", "mysql", "mongodb", "redis", "amqp", "amqps",
+]
+
+/// Whether the scheme `s[name..end]` is in `NETWORK`, also at the end of one such as `git+ssh`.
+priv fn is_network(s: [u8], name: u64, end: u64) -> bool {
+    let from = end
+    while from > name && std.text.is_ascii_alnum(s[from - 1]) { from -= 1 }
+    for scheme in NETWORK { if end - from == scheme.len() && word_at(s, from, scheme) { return true } }
+    false
+}
+
 priv fn url_head(s: [u8], at: u64) -> UrlHead {
     let wide = s[at] == '%'
     if wide && !(at + 2 < s.len() && s[at + 1] == '3' && std.text.ascii_lower(s[at + 2]) == 'a') { return .None }
@@ -353,17 +366,27 @@ priv fn url_head(s: [u8], at: u64) -> UrlHead {
         if slashes > 2 { return .None }
         from += separator(s, from)
     }
-    // Editors open local files with `vscode://file/home/<name>/x`.
-    if slashes == 2 && folder_at(s, from, "file") { return .Local { from: from + 4 } }
+    // Editors open local files with `vscode://file/home/<name>/x`. In `https://file/home/<name>` it is the name of a host.
+    if slashes == 2 && folder_at(s, from, "file") && !is_network(s, name, at) { return .Local { from: from + 4 } }
     if slashes != 2 || from >= s.len() || ends_path(s[from]) { return .None }
     .Remote { from }
 }
 
+/// Whether `b` ends a URL. `open` counts the `(`, `[` and `{` in it so far: what closes one of them belongs to the URL, as in
+/// `https://host/a(b)/c`. The `)` in `(https://host/a)` does not.
+priv fn ends_url(b: u8, mut open: [u64; 3]) -> bool {
+    match b { '(' => { open[0] += 1 }, '[' => { open[1] += 1 }, '{' => { open[2] += 1 }, _ => () }
+    let kind: u64 = match b { ')' => 0, ']' => 1, '}' => 2, _ => return ends_path(b) }
+    if open[kind] == 0 { return true }
+    open[kind] -= 1
+    false
+}
+
 /// The end of a URL, or of its part before `?` when `query` counts as an end.
-priv fn url_end(s: [u8], from: u64, query: bool) -> u64 {
+priv fn url_end(s: [u8], from: u64, query: bool, mut open: [u64; 3]) -> u64 {
     let i = from
     let stops = query
-    while i < s.len() && !ends_path(s[i]) && !(stops && s[i] == '?') {
+    while i < s.len() && !(stops && s[i] == '?') && !ends_url(s[i], mut open) {
         // A `?` behind `#` opens no query.
         if s[i] == '#' { stops = false }
         i += 1
@@ -382,6 +405,8 @@ pub fn strip_home_paths(text: str) -> str {
     let shown: u64 = 0
     let w = word_from(0, false)
     let in_query = false
+    // The brackets that are open in the URL around `i`.
+    let open: [u64; 3] = [0, 0, 0]
     let i: u64 = 0
     while i < s.len() {
         if i == w.start {
@@ -394,7 +419,9 @@ pub fn strip_home_paths(text: str) -> str {
         if s[i] == ':' || s[i] == '%' {
             match url_head(s, i) {
                 .Remote { from } => {
-                    i = url_end(s, from, true)
+                    // A URL in the query of another one is a part of it, and stands in its brackets.
+                    if !in_query { open = [0, 0, 0] }
+                    i = url_end(s, from, true, mut open)
                     in_query = i < s.len() && s[i] == '?'
                     if in_query { i += 1 }
                     w = word_from(i, false)
@@ -404,7 +431,7 @@ pub fn strip_home_paths(text: str) -> str {
                 .None => (),
             }
         }
-        if in_query && s[i] == '#' { i = url_end(s, i, false); w = word_from(i, false); in_query = false; continue }
+        if in_query && s[i] == '#' { i = url_end(s, i, false, mut open); w = word_from(i, false); in_query = false; continue }
         if separator(s, i) > 0 {
             let next = separators(s, i)
             // In a query, `/users/alice` is a page of the site. A home folder on disk is spelled `Users`.
@@ -426,7 +453,11 @@ pub fn strip_home_paths(text: str) -> str {
             continue
         }
         i += 1
-        if opens_path(s[i - 1]) { w = word_from(i, false); if ends_path(s[i - 1]) { in_query = false } }
+        let b = s[i - 1]
+        if in_query {
+            if ends_url(b, mut open) { in_query = false } else if ends_path(b) { continue }
+        }
+        if opens_path(b) { w = word_from(i, false) }
     }
     if shown == 0 { return text.clone() }
     out.push_bytes(s[shown..])

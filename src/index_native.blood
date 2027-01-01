@@ -218,11 +218,15 @@ priv fn read_go_spec(mut c: Ctx, code: Code, at: u64, i: u64) -> u64 {
     let kind: SymbolKind = if body.is_none() { .Other } else if is_word(code, k, "struct") { .Struct } else { .Trait }
     let end = match body { .Some(b) => std.num.min(code.toks[b].mate, code.toks.len() - 1), .None => statement_end(code, i) }
     let full = qualified(c, word_text(code, i))
-    let head = signature(code, from, body ?? end + 1)
+    // The head of an interface is whole, for the hash in `whole_signature`.
+    let head = spaced(code, from, body ?? end + 1, if kind == .Trait { std.u64.MAX } else { MAX_SIGNATURE })
     // The methods are symbols of their own. `io.Reader` and `~int | ~string` are not, so they stand here.
     let parts: Vec<(str, u64)> = if kind == .Trait { type_parts(code, k + 2, end, k + 1, .Go) } else { [] }
     parts.retain { p => !(is_kind(code, p.1, .Word) && is_mark(code, p.1 + 1, '(')) }
-    add_symbol(mut c, word_text(code, i), full.clone(), kind, line, line_at(code, end), if parts.is_empty() { head } else { with_members(head, parts) }, starts_upper(code, i))
+    // Their order changes nothing for others.
+    let embedded: Vec<str> = [p.0.clone() for p in parts]
+    embedded.sort()
+    add_symbol(mut c, word_text(code, i), full.clone(), kind, line, line_at(code, end), if embedded.is_empty() { whole_signature(head) } else { with_members(head, embedded) }, starts_upper(code, i))
     if kind == .Trait { read_go_methods(mut c, code, full, k + 1, end) }
     end + 1
 }

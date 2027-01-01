@@ -414,9 +414,10 @@ const HOME_HEADS: [str; 14] = [
     "/Users/", "/home/", "file:///Users/", "file:///home/", "C:\\Users\\", "c:/Users/", "/mnt/c/Users/", "/var/home/", "-I/home/", "PATH=/bin:/Users/", "/private/var/home/", "sqlite:///home/", "/tmp/-Users-", "%2FUsers%2F",
 ]
 /// The same words in a place that is nobody's home.
-const OTHER_HEADS: [str; 16] = [
+const OTHER_HEADS: [str; 20] = [
     "https://example.com/users/", "http://localhost:3000/Users/", "https://example.com/home/", "https://example.com/root/", "wss://example.com/home/", "ws://h/users/", "ftp://example.com/home/", "ssh://git@example.com/home/",
     "postgres://db:5432/users/", "s3://bucket/home/", "/var/www/users/", "/srv/data/home/", "src/home/", "src/Users/", "https://example.com/a?next=/users/", "https://example.com/#/users/",
+    "https://file/home/", "https://example.com/a(b)/home/", "https://[::1]/home/", "https://example.com/a?b=c(d)/home/",
 ]
 
 pub fn Rng.path_case(mut r: Rng) -> PathCase {

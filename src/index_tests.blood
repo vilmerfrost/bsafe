@@ -298,7 +298,7 @@ test "extract: broken and hostile text ends, in time" {
         "#define A(", "#define A \\\n", "#if a\n{\n#else\n{\n", "#include <", "#\n", "typedef struct ", "typedef int (*", "struct a { ", "int f(", "int f() {\n", "a->", "__attribute__((", "const a = ", "}\n", "\u{FEFF}",
         "<!-- ", "<script></script>", "<script>`", "<script x=\"", "</script>",
         "<template>", "<template><a>", "<template></template>", "</template>", "<style>", "<docs><a>", "{{", "<template>{{", "<a \">\"", "<a '\">", "<textarea>", "type A interface { B(", "type A interface { B(); ", "type A interface {\nB()\n", "var (\na,\n", "var A int;", "var A []", "pub trait A { fn b(); ", "#[test]\n#[cfg(test)]\n",
-        "export interface A {\n", "{{export interface A { b: C<", "export interface A extends B<", "export type A = { b: ", "{ export type A = B<", "type A interface { b.C | ", "type A interface {\n~b\n", "pub trait A { const B: <", "pub trait A { type B: C<D = "]
+        "export interface A {\n", "{{export interface A { b: C<", "export interface A extends B<", "export type A = { b: ", "{ export type A = B<", "export {", "export { a, b as c }\n", "export { a as ", "export { type a, ", "export default a\n", "export\n", "export\ninterface A {}\n", "interface A\n", "interface A<", "class A<B = {}, ", "export type A<", "export type A = {\n", "export type A = | B\n", "export type A =\n", "export interface A { a\n(", "export interface A { [a: ", "export interface A { new\n<", "type A interface { b.C | ", "type A interface {\n~b\n", "pub trait A { const B: <", "pub trait A { type B: C<D = "]
     for piece in pieces {
         let text = std.text.repeat(piece, 24_000 / piece.len())
         for path in ["a.blood", "a.py", "a.ts", "a.vue", "a.sql", "a.sh", "a.md", "a.c", "a.h", "a.go", "a.rs"] {
@@ -316,6 +316,28 @@ test "extract: broken and hostile text ends, in time" {
         }
     }
     assert std.perf.now_ns() - start < 60_000_000_000
+}
+
+test "extract: what a list exports, and an export on a line of its own" {
+    expect("a.ts", "export { A, b as c, type D }\ninterface A {}\nfunction b() {}\ntype D = 1\nclass E {}\nnamespace N {\n  interface A {}\n}\nconst f = 1\nexport default f\n", [
+        "Trait A 2-2 pub", "Fn b 3-3 pub", "Other D 4-4 pub", "Class E 5-5", "Trait A 7-7", "Const f 9-9 pub",
+    ])
+    expect("a.ts", "export\ninterface A {}\nexport\n  async function b() {}\nasync\nfunction c() {}\nclass D {\n  export\n  m() {}\n}\n", ["Trait A 1-2 pub", "Fn b 3-4 pub", "Fn c 6-6", "Class D 7-10", "Method D.m 9-9 pub"])
+    expect("a.vue", "<script>\nexport { a }\nfunction a() {}\n</script>\n<script setup>\nfunction a() {}\n</script>\n", ["Class a 1-7 pub", "Fn a.a 3-3 pub", "Fn a.a 6-6"])
+    // A head with more parameters than any scan looked ahead before.
+    let many = std.text.join(["P$i = A" for i in 0..300u64], ", ")
+    expect("a.ts", "interface A<$many> {}\nclass B<$many> extends C<{ a: A }> {}\n", ["Trait A 1-1", "Class B 2-2"])
+}
+
+test "extract: long runs of words before a declaration take time in proportion to their length" {
+    // Each `interface A` looks up to `MAX_AHEAD` steps ahead for its body, so it gets a shorter text.
+    for (piece, size) in [("export\n", 400_000u64), ("export ", 400_000), ("async ", 400_000), ("export default\n", 400_000), ("export { a }\n", 400_000), ("export type A<", 400_000), ("interface A\n", 100_000)] {
+        let text = std.text.repeat(piece, size / piece.len())
+        let from = std.perf.now_ns()
+        let _ = facts("a.ts", text)?
+        let ms = (std.perf.now_ns() - from) / 1_000_000
+        if ms > 2000 { std.test.assert_eq(piece, "$ms ms", "less") }
+    }
 }
 
 /// Each of these once went back to the open bracket for ever.
@@ -756,7 +778,7 @@ test "extract: any order of pieces ends, and every step goes forward" (seed: u64
         "create", "table", "select", "join", "with", "r#", "r\"", "r#\"", "br#\"", "f\"", "f\"{", "f'''", "'a", "'a'", "'''", "/*", "*/", "<<A", "<script>", "</script>", "```", "##",
         "package", "func", "var", "range", "go", "use", "mod", "trait", "enum", "crate", "self", "super", "where", "macro_rules", "!", "#[", "cfg(test)", "::", "->", "-", "&",
         "#include", "#define", "#else", "#if", "typedef", "union", "int", "static", "\\\n", "<!--", "-->", "\u{FEFF}",
-        "<template>", "</template>", "<style", "</style>", "/>", "{{", "}}", "#[test]", "~", "|", "?", "export interface A {", "pub trait A {", "type A interface {"]
+        "<template>", "</template>", "<style", "</style>", "/>", "{{", "}}", "#[test]", "~", "|", "?", "readonly", "keyof", "get", "new", "extends", "export { a", "export interface A {", "pub trait A {", "type A interface {"]
     let text = ""
     for _ in 0..t.pick(40) { text.push(pieces[t.pick(pieces.len())]); if t.pick(3) > 0 { text.push(" ") } }
     for path in ["a.blood", "a.py", "a.ts", "a.test.ts", "a.vue", "a.sql", "a.sh", "a.md", "a.c", "a.h", "a.go", "a.rs"] {

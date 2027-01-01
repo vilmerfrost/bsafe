@@ -186,6 +186,28 @@ test "fabric: the order of the files does not choose which importing tests a lim
     }
 }
 
+test "fabric: no place for a result is said aloud, and nothing to find is not" {
+    let v = view_of([("api/a.py", "def a(): pass\n"), ("lib/x.ts", "\n"), ("lib/y.ts", "\n"), ("lib/use.ts", "import './y'\n"), ("tests/test_a.py", "import api.a\n"), ("tests/test_b.py", "import api.a\n")])?
+    let both = ["tests/test_b.py", "tests/test_a.py"].to_vec()
+    let none: Vec<str> = []
+    for (files, symbols) in [(both.clone(), none.clone()), (["tests/test_a.py"].to_vec(), none.clone()), (["api/a.py"].to_vec(), none.clone()), (["lib/y.ts"].to_vec(), none.clone()), (none.clone(), ["api.a.a"].to_vec())] {
+        let t = affected_tests(v, FabricQuery { files: files.clone(), symbols: symbols.clone(), max_results: 0 })
+        if t != (AffectedTests { is_cut: true }) { std.test.assert_eq(std.text.join(files, " "), "$t", "only cut") }
+    }
+    for path in ["none.py", "tests/test_none.py", "", "lib/x.ts", "lib/use.ts", ".aws/a.py"] {
+        let q = FabricQuery { files: [path.clone()], max_results: 0 }
+        if affected_tests(v, q) != (AffectedTests {}) { std.test.assert_eq(path, "${affected_tests(v, q)}", "nothing") }
+        assert affected_symbols(v, q) == Affected {}
+    }
+    // One place, and two that want it. What nobody can find takes none.
+    let t = affected_tests(v, FabricQuery { files: both.clone(), max_results: 1 })
+    assert t.importing_files == ["tests/test_a.py"] && t.is_cut
+    let t = affected_tests(v, FabricQuery { files: ["a.py", "tests/test_a.py"], max_results: 1 })
+    assert t.importing_files == ["tests/test_a.py"] && !t.is_cut
+    let t = affected_tests(v, FabricQuery { files: both.clone(), max_results: 2 })
+    assert t.importing_files == ["tests/test_a.py", "tests/test_b.py"] && !t.is_cut
+}
+
 test "fabric: of equally near calls the surest is the cause, in any order of the query" {
     let v = view_of([
         ("a.py", "def shared(): pass\ndef direct(): pass\ndef ambig(): pass\ndef exact(): pass\n"), ("b.py", "def shared(): pass\ndef ambig(): pass\n"),
@@ -407,6 +429,134 @@ test "contracts: the members of TypeScript interfaces and types" {
     ] { std.test.assert_eq(now, listed(compared("a.ts", before, now)?), "") }
     let d = compared("a.ts", "export interface User { b: 'x'; a(): A }\n", "export interface User { b: 'x'; a(): B }\n")?
     std.test.assert_eq("", d.items[0].after, "export interface User { a(): B; b: \"…\" }")
+}
+
+/// Each pair of TypeScript texts differs for others, and the change is one of `User`.
+fn expect_broken(pairs: [(str, str)]) needs { std.test.Asserts } fails { bsafe.index.IndexErr, std.NotFound } {
+    for (before, now) in pairs {
+        for (a, b) in [(before.clone(), now.clone()), (now.clone(), before.clone())] {
+            let d = compared("a.ts", a, b)?
+            std.test.assert_eq("$a\nto\n$b", std.text.join(d.broken_names(), " "), "User")
+            assert d.is_breaking()
+            for i in d.items { assert i.before.len() <= 240 && i.after.len() <= 240 }
+        }
+    }
+}
+
+/// Nobody who uses the first text of a pair sees that it became the second.
+fn expect_same(pairs: [(str, str)]) needs { std.test.Asserts } fails { bsafe.index.IndexErr, std.NotFound } {
+    for (before, now) in pairs {
+        for (a, b) in [(before.clone(), now.clone()), (now.clone(), before.clone())] { std.test.assert_eq("$a\nto\n$b", listed(compared("a.ts", a, b)?), "") }
+    }
+}
+
+test "contracts: what a list exports is public" {
+    for list in ["export { User }", "export type { User }", "export { type User }", "export { User as PublicUser }", "export type { User as PublicUser }", "export { Other, User }", "export {\n  Other,\n  User,\n}", "export\n{ User }", "export { User as default }", "export default User", "export { User as 'a b' }"] {
+        for (before, now) in [
+            ("interface User { a: number }", "interface User { a: string }"), ("type User = { a: number }", "type User = { a: string }"), ("function User(a: number) {}", "function User(a: string) {}"),
+            ("class User<A> {}", "class User<B> {}"), ("const User: A = 1", "const User: B = 1"), ("let User: A = 1", "let User: B = 1"), ("const User = (a: A) => a", "const User = (a: B) => a"), ("enum User { A }", "const enum User { A }"),
+        ] {
+            // The list may stand before or behind what it names.
+            expect_broken([("$before\n$list\n", "$now\n$list\n"), ("$list\n$before\n", "$list\n$now\n"), ("$before; $list\n", "$now; $list\n")])?
+        }
+    }
+    expect_broken([("interface User { a: A } export { User }\n", "interface User { a: B } export { User }\n")])?
+    // An export that goes, and a name for others that is a different one.
+    for list in ["export { User }", "export { User as A }"] {
+        assert compared("a.ts", "interface User {}\n$list\n", "interface User {}\n")?.broken_names() == ["User"]
+        // A new one breaks nobody.
+        assert !compared("a.ts", "interface User {}\n", "interface User {}\n$list\n")?.is_breaking()
+    }
+    expect_broken([("interface User {}\nexport { User as A }\n", "interface User {}\nexport { User as B }\n"), ("interface User {}\nexport { User }\n", "interface User {}\nexport { User as B }\n")])?
+    // A class that is exported as a type only makes no objects for others.
+    expect_broken([("class User {}\nexport { User }\n", "class User {}\nexport type { User }\n")])?
+    // The same export, written in another way.
+    expect_same([
+        ("export interface User { a: A }\n", "interface User { a: A }\nexport { User }\n"), ("export interface User { a: A }\n", "interface User { a: A }\nexport type { User }\n"), ("export function User(a: A) {}\n", "function User(a: A) {}\nexport { User }\n"),
+        ("export default class User {}\n", "class User {}\nexport { User as default }\n"), ("export default class User {}\n", "class User {}\nexport default User;\n"), ("interface User {}\nexport { User, User as A }\n", "interface User {}\nexport { User as A }\nexport { User }\n"),
+        // What another file exports, and what stands in a namespace, is not the one here.
+        ("interface User { a: A }\nexport { User } from './b'\n", "interface User { a: B }\nexport { User } from './b'\n"), ("interface User { a: A }\nexport { Other as User }\n", "interface User { a: B }\nexport { Other as User }\n"),
+        ("namespace N { interface User { a: A } }\nexport { User }\n", "namespace N { interface User { a: B } }\nexport { User }\n"), ("interface User { a: A }\nx.export\n{ User }\n", "interface User { a: B }\nx.export\n{ User }\n"),
+        ("interface User { a: A }\nexport default User()\n", "interface User { a: B }\nexport default User()\n"),
+    ])?
+    std.test.assert_eq("", compared("a.ts", "", "interface User { a: A }\nexport { User as A, User }\n")?.items[0].after, "export { User, User as A } interface User { a: A }")
+}
+
+test "contracts: export on a line of its own" {
+    for (before, now) in [("interface User { a: number }", "interface User { a: string }"), ("type User = number", "type User = string"), ("function User(a: A) {}", "function User(a: B) {}"), ("async function User(a: A) {}", "async function User(a: B) {}"), ("class User<A> {}", "class User<B> {}"), ("const User: A = 1", "const User: B = 1"), ("enum User { A }", "const enum User { A }")] {
+        for head in ["export\n", "export // public\n\n"] {
+            expect_broken([("$head$before\n", "$head$now\n"), ("f()\n$head$before\n", "f()\n$head$now\n")])?
+            expect_same([("$head$before\n", "export $before\n")])?
+        }
+    }
+    expect_broken([("export default\nclass User<A> {}\n", "export default\nclass User<B> {}\n"), ("export\ndefault\nclass User<A> {}\n", "export\ndefault\nclass User<B> {}\n")])?
+    expect_same([("x.export\ninterface User { a: A }\n", "x.export\ninterface User { a: B }\n")])?
+}
+
+test "contracts: a change far behind in a long head is seen" {
+    for count in [38u64, 400] {
+        let names = std.text.join(["Param$i = number" for i in 0..count], ", ")
+        for (head, body) in [("export interface User<$names, Last = A>", "{ x: Last }"), ("export interface User<$names, Last = A>", "{}"), ("export interface User extends Base<$names, A>", "{ x: Last }"), ("export type User<$names, Last = A> =", "{ x: Last }"), ("export type User<$names, Last = A> =", "Last[]")] {
+            // The names of the base are no defaults there.
+            let head = if head.contains(" extends ") { head.replace(" = number", "") } else { head.clone() }
+            expect_broken([("$head $body\n", "${head.replace(" A>", " B>")} $body\n")])?
+        }
+    }
+    // Longer than a declaration without an export is read ahead.
+    let many = std.text.join(["  | Choice$i" for i in 0..2000u64], "\n")
+    expect_broken([("export type User =\n$many\n  | A\n", "export type User =\n$many\n  | B\n")])?
+    let d = compared("p/a.go", "package p\ntype Port[${std.text.join(["Param$i any" for i in 0..40u64], ", ")}, Last ~int] interface { io.Reader }\n", "package p\ntype Port[${std.text.join(["Param$i any" for i in 0..40u64], ", ")}, Last ~uint] interface { io.Reader }\n")?
+    std.test.assert_eq("go", listed(d), "Changed p.Port p/a.go:2")
+}
+
+test "contracts: the order of overloads counts, and that of other members does not" {
+    for (a, b) in [
+        ("pick(v: unknown): string", "pick(v: number): number"), ("(v: unknown): string", "(v: number): number"), ("new (v: unknown): A", "new (v: number): B"), ("<T>(v: T): string", "(v: number): number"), ("new <T>(v: T): A", "new (v: number): B"),
+        ("'pick'(v: unknown): string", "pick(v: number): number"), ("[Symbol.iterator](v: unknown): A", "[Symbol.iterator](v: number): B"), ("pick?(v: unknown): string", "pick?(v: number): number"), ("readonly pick: A", "pick: B"), ("get(v: unknown): A", "get(v: number): B"),
+    ] {
+        for (from, to) in [("export interface User {", "}"), ("export type User = {", "}"), ("export type User = {", "};"), ("interface User {", "}\nexport { User }")] {
+            expect_broken([("$from\n  $a;\n  $b;\n$to\n", "$from\n  $b;\n  $a;\n$to\n"), ("$from $a; id: A; $b $to\n", "$from $b; id: A; $a $to\n")])?
+            // Another member between them, before them or behind them moves nothing.
+            expect_same([("$from\n  $a;\n  $b;\n  id: A\n$to\n", "$from\n  $a\n  id: A\n  $b\n$to\n"), ("$from $a; $b; id: A; zz: B $to\n", "$from zz: B, id: A, $a, $b $to\n")])?
+        }
+    }
+    // Members that are no overloads of each other.
+    for (a, b) in [
+        ("a: A", "b: B"), ("b(x: A): void", "a(x: A): void"), ("'b c': A", "'a c': B"), ("get a(): A", "set a(v: A)"), ("[k: string]: A", "[k: number]: A"), ("(x: A): void", "new (x: A): B"), ("readonly b: A", "readonly a: A"), ("get: A", "set: A"), ("[Symbol.b]: A", "[Symbol.a]: A"), ("new: A", "new (): A"), ("1: A", "2: B"),
+    ] { expect_same([("export interface User { $a; $b }\n", "export interface User { $b; $a }\n"), ("export type User = { $a; $b }\n", "export type User = { $b; $a }\n")])? }
+}
+
+test "contracts: the members of an object type in an alias have no order" {
+    expect_same([
+        ("export type User = { a: number; b: string }\n", "export type User = { b: string; a: number }\n"), ("export type User = { a: number, b: string };\n", "export type User =\n  | {\n      b: string\n      a: number\n    }\n"),
+        ("export type User<T = { x: A }, F = (a: A) => B> = { a: T; b: F }\n", "export type User<T = { x: A }, F = (a: A) => B> = { b: F; a: T }\n"), ("type User = { a: A; b: B }\nexport type { User }\n", "type User = { b: B; a: A }\nexport type { User }\n"), ("export type User = {}\n", "export type User = {\n}\n"),
+        ("export type User = { a: A }\nconst x = 1\n", "export type User = { a: A }\nconst x = 2\n"), ("export type User = { [K in Keys]: A }\n", "export type User = {\n  [K in Keys]: A\n}\n"),
+    ])?
+    expect_broken([
+        ("export type User = { a: number; b: string }\n", "export type User = { b: string; a: string }\n"), ("export type User = { a: A; b: B }\n", "export type User = { a: A; b?: B }\n"), ("export type User = { a: A; b: B }\n", "export type User = { a: A }\n"), ("export type User = { a: A }\n", "export type User = { a: A }[]\n"),
+        ("export type User = { a: A } & B\n", "export type User = { a: A } & C\n"), ("export type User = { [K in Keys]: A }\n", "export type User = { [K in Keys]?: A }\n"), ("export type User = { -readonly [K in Keys]: A }\n", "export type User = { readonly [K in Keys]: A }\n"),
+    ])?
+}
+
+test "contracts: a formatter changes no TypeScript type" {
+    expect_same([
+        ("export interface User extends Pair<K,V> { id: A }\n", "export interface User extends Pair<K, V> { id: A }\n"), ("export interface User<K,V=A> extends Pair< K,V >,Base{ id: A }\n", "export interface User<\n  K,\n  V = A,\n>\n  extends Pair<K, V>, Base\n{\n  id: A\n}\n"),
+        ("export interface User { at: Pair<K,V>; f(a:A,b?:B):C|D }\n", "export interface User { at : Pair<K, V>; f( a: A, b?: B ): C | D }\n"), ("export type User<K,V>=Pair<K,V>|A&B\n", "export type User<K, V> = Pair<K, V> | A & B\n"),
+        // A line break ends a member, also before `(`, `<` and `[`.
+        ("export interface User { id: number; (x: number): void }\n", "export interface User {\n  id: number\n  (x: number): void\n}\n"), ("export type User = { id: number; (x: number): void }\n", "export type User = {\n  id: number\n  (x: number): void\n}\n"),
+        ("export interface User { (x: A): B; (x: C): D; <T>(x: T): T; [k: string]: A; [Symbol.iterator](): B; new (x: A): B; id?; f?(): A }\n", "export interface User {\n  (x: A): B\n  (x: C): D\n  <T>(x: T): T\n  [k: string]: A\n  [Symbol.iterator](): B\n  new (x: A): B\n  id?\n  f?(): A\n}\n"),
+        ("export interface User { at: { id: number; (x: number): void } }\n", "export interface User {\n  at: {\n    id: number\n    (x: number): void\n  }\n}\n"),
+        // One that goes on does not end: parameters, choices, conditions, and a name before its parameters.
+        ("export interface User { f(a: A, b: B): C; id: A | (() => B) }\n", "export interface User {\n  f(\n    a: A,\n    b: B,\n  ): C\n  id:\n    | A\n    | (() => B)\n}\n"), ("export interface User { f<T>(a: A): C; g?(): A; new (): B }\n", "export interface User {\n  f<\n    T\n  >\n  (a: A): C\n  g?\n  (): A\n  new\n  (): B\n}\n"),
+        ("export interface User { at: A extends B ? C : D; k: keyof (A | B); z: Map<A, [B]>; n: new () => A }\n", "export interface User {\n  at: A extends B\n    ? C\n    : D\n  k: keyof\n    (A | B)\n  z: Map<\n    A,\n    [B]\n  >\n  n: new\n    () => A\n}\n"),
+        ("export type User = keyof A\n", "export type User = keyof\n  A\n"), ("export type User = A\n;(f)()\n", "export type User = A\n;(g)()\n"), ("export type User = A\n(f)()\n", "export type User = A\n(g)()\n"),
+    ])?
+    // What looks alike and is not.
+    expect_broken([
+        ("export interface User { id: number; (x: number): void }\n", "export interface User {\n  id: number\n  (x: string): void\n}\n"), ("export interface User { id: (x: A) => void }\n", "export interface User { id: A; (x: A): void }\n"), ("export interface User extends Pair<K, V> {}\n", "export interface User extends Pair<K, W> {}\n"),
+        ("export type User = keyof\n  A\n", "export type User = keyof\n  B\n"),
+    ])?
+    std.test.assert_eq("", compared("a.ts", "", "export interface User<K,V> extends Pair<K,V>,Base<A> { a:A }\n")?.items[0].after, "export interface User<K, V> extends Pair<K, V>, Base<A> { a: A }")
 }
 
 test "contracts: embedded interfaces in Go" {

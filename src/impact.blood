@@ -307,7 +307,7 @@ priv fn arrive(mut w: Walk, v: bsafe.index.MergedIndexView, i: u64, t: Target, b
         },
         .None => {
             if w.seen_files.get_view_str(call.file_path) is .Some(at) { settle(mut w, at, t, call, by_name_only); return }
-            if !has_room(mut w, t.depth) || !bsafe.index.is_indexable(call.file_path) { return }
+            if !bsafe.index.is_indexable(call.file_path) || !has_room(mut w, t.depth) { return }
             w.seen_files.insert(call.file_path.clone(), w.found.len())
             w.found.push(AffectedSymbol {
                 qualified_name: "", kind: .Other, file_path: call.file_path.clone(), start_line: call.line, end_line: call.line,
@@ -324,10 +324,11 @@ priv fn has_room(mut w: Walk, depth: u64) -> bool {
     room
 }
 
-/// Adds the symbol at `place`. An index that somebody filled by hand may hold a path that the fence refuses: it stays out.
+/// Adds the symbol at `place`. An index that somebody filled by hand may hold a path that the fence refuses: it stays out, and no
+/// limit is to blame.
 priv fn add(mut w: Walk, v: bsafe.index.MergedIndexView, place: u64, depth: u64, cause: str, edge: Option<bsafe.index.EdgeKind>, by_name_only: bool) {
     let s = v.symbols()[place]
-    if w.seen.contains(place) || !has_room(mut w, depth) || !bsafe.index.is_indexable(s.file_path) { return }
+    if w.seen.contains(place) || !bsafe.index.is_indexable(s.file_path) || !has_room(mut w, depth) { return }
     w.seen.insert(place, w.found.len())
     w.found.push(AffectedSymbol {
         qualified_name: s.qualified_name.clone(), kind: s.kind, file_path: s.file_path.clone(), start_line: s.start_line, end_line: s.end_line,
@@ -421,6 +422,9 @@ pub fn affected_symbols(v: bsafe.index.MergedIndexView, q: FabricQuery) -> Affec
     Affected { symbols: found, is_cut }
 }
 
+/// Whether `path` is a test file of the index that may be named in an answer.
+priv fn is_known_test(v: bsafe.index.MergedIndexView, path: str) -> bool { bsafe.index.is_test_path(path) && bsafe.index.is_indexable(path) && v.file(path) is .Some(_) }
+
 /// The tests to run after a change. A test that reaches the code in a way that no call shows, such as a fixture or a program
 /// that it starts, is not in the list. Run all tests before a release.
 pub fn affected_tests(v: bsafe.index.MergedIndexView, q: FabricQuery) -> AffectedTests {
@@ -437,12 +441,18 @@ pub fn affected_tests(v: bsafe.index.MergedIndexView, q: FabricQuery) -> Affecte
     paths.sort()
     let seen: Set<str> = Set.new()
     let next: Vec<(str, u64)> = []
-    for path in paths { if seen.insert(path.clone()) { next.push((path.clone(), 0)) } }
+    for path in paths {
+        // A file that leads to no test takes no place.
+        if seen.contains(path) || !(is_known_test(v, path) || !v.find_importers(path).is_empty()) { continue }
+        if next.len() >= q.max_results { w.is_cut = true; break }
+        seen.insert(path.clone())
+        next.push((path.clone(), 0))
+    }
     let at: u64 = 0
     while at < next.len() {
         let (path, depth) = next[at].clone()
         at += 1
-        if bsafe.index.is_test_path(path) && bsafe.index.is_indexable(path) && v.file(path) is .Some(_) && files.insert(path.clone()) { out.importing_files.push(path.clone()) }
+        if is_known_test(v, path) && files.insert(path.clone()) { out.importing_files.push(path.clone()) }
         for m in v.find_importers(path) {
             if seen.contains(m.file_path) { continue }
             if depth >= q.max_depth || next.len() >= q.max_results { w.is_cut = true; break }
@@ -526,8 +536,8 @@ priv fn is_path_bound(path: str) -> bool { family(bsafe.index.language_of(path))
 
 /// Compares the public symbols of the changed files before and after. Signatures show strings as `"…"` and end after 240 bytes,
 /// and a table has only its name, so a new default text or column is not seen. An exported TypeScript interface or type and a Go
-/// interface with embedded ones end with a hash when they are longer, so there a change far behind is seen too. Fails
-/// `StaleOverlay` when the overlay was made for another commit.
+/// interface end with a hash of all of it when they are longer, so there a change far behind is seen too. Fails `StaleOverlay` when
+/// the overlay was made for another commit.
 pub fn contract_diff(base: bsafe.index.CodeSnapshot, overlay: bsafe.index.WorktreeOverlay) -> ContractDiff fails { bsafe.index.IndexErr } {
     if base.commit_sha != overlay.base_commit_sha { fail .StaleOverlay }
     let changed: Set<str> = Set.new()

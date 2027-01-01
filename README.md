@@ -335,8 +335,10 @@ changed byte is refused. The limit is `MAX_ENVELOPE_BYTES`, 8 MiB.
 `strip_home_paths` knows `/Users/<name>`, `/home/<name>`, `/root`, `C:\Users\<name>` and `~name/`, also percent-encoded, with
 doubled separators, in a `file:` URL, or as a folder name like `-Users-<name>-src`. The path goes to its end. What only looks
 like a home folder stays: a relative path such as `src/home/index.ts`, a folder further inside such as `/var/www/users/alice`,
-and a URL with a host such as `https://example.com/users/alice`. In the query of such a URL, a value that is a home path goes
-all the same: `?file=/Users/<name>/x`. The [limits of `redact`](#limits) hold here too: a secret with no known shape and no
+and a URL with a host such as `https://example.com/users/alice`. A URL goes on behind brackets that it opened itself, as in
+`https://example.com/a(b)/home/x`. `https://file/home/x` names a host called `file`, but behind the scheme of an editor, as in
+`vscode://file/home/<name>/x`, that is a local file. In the query of a URL, a value that is a home path goes all the same:
+`?file=/Users/<name>/x`. The [limits of `redact`](#limits) hold here too: a secret with no known shape and no
 telling name is not found.
 
 ### Cursors
@@ -430,6 +432,9 @@ an empty segment, `\` or a control character. A binary file, a file over 4 MiB a
 facts. Broken code gives fewer facts, never an endless loop. Signatures show strings as `"…"`, and names that come from strings
 are redacted. In Python, `is_pub` is false for a function, class or constant whose name begins with `_`. What a Rust trait
 declares is as public as the trait. The signature of a Go variable or constant is its name and its type, without the value.
+In TypeScript and JavaScript, `is_pub` is true for what has `export` before it, also on the line above, and for what the same file
+names at its top in `export { a }`, `export type { a }`, `export { a as b }` or `export default a`. The signature then begins as if
+`export` stood there, and with `export { a as b }` when others know it by another name.
 
 | Language | Symbols | Imports |
 |---|---|---|
@@ -579,12 +584,17 @@ pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str>
 - **`affected_tests`** keeps two lists apart: tests that reach the change through calls, and test files that only import it.
 - **`contract_diff`** compares public symbols, routes and tables of the changed files, also the methods of a Go interface or a
   public Rust trait and the types of Go variables. The signature of an exported TypeScript interface or type holds its members, and
-  that of a Go interface holds the interfaces and types it embeds. Layout and the order of members change nothing there, except
-  the order inside of an inner `{ }` or of a union. An overlay for another commit fails `StaleOverlay`.
+  that of a Go interface holds the interfaces and types it embeds. Layout changes nothing there. Nor does the order of the members
+  of an interface or of an alias that is one object type, `type A = { .. }`. The order of overloads, which are members with one
+  name, call signatures or `new` signatures, does count, and so does the order inside of an inner `{ }`, an intersection or a
+  union. An overlay for another commit fails `StaleOverlay`.
 - **`is_breaking`** is true when something is gone, moved or different, and for an added item with `is_required`: a method of a Go
   interface, or an item of a public Rust trait without a default, when the interface or trait was public before. `broken_names`
   then gives the item and its interface or trait. A Rust method with a default body breaks nothing.
 - **`is_cut`** says that `max_depth` or `max_results` left something out. Then the list is no proof that nothing else is reached.
+  With `max_results: 0` the lists are empty, and `is_cut` tells whether there was anything to find. In `affected_tests` the limit
+  holds for the walk over calls and for the walk over imports, each on its own. A file of the query that is a test or is imported
+  takes one place in the second.
 
 No file is read again. In an index of 1,200 files each question takes less than 1 ms on an Apple silicon Mac, and a test holds it
 to 2 ms.
@@ -596,8 +606,11 @@ to 2 ms.
 - A route whose path is put together from parts in other places is not matched.
 - Signatures hide the text of strings and end after 240 bytes, and a table has only its name. So a new default text, a change far
   behind in a long signature, or a new column is no change of contract. Nor is a new type that only the value of a Go variable
-  tells, as in `var Limit = 10`. A longer exported TypeScript interface or type, or Go interface with embedded ones, ends with a
-  hash of all of it, so there a change far behind is seen. A string in it is still hidden: `'a'` may become `'b'` unseen.
+  tells, as in `var Limit = 10`. A longer exported TypeScript interface or type, or Go interface, ends with a hash of all of it, its
+  head too, so there a change far behind is seen. A string in it is still hidden: `'a'` may become `'b'` unseen.
+- The head of a function, class or constant shows line breaks as spaces and is not written in one way, so a formatter may change it.
+- `broken_names` gives the name that a symbol has in its own file. Who imports it as `b` from `export { a as b }` is not found by it.
+  One more name for others in such a list counts as a change.
 - A TypeScript interface counts as changed also when it only got an optional member. The fields of classes and the members of
   enums are not compared, nor is a method of a Go interface that is not exported.
 
