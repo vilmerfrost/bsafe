@@ -569,11 +569,12 @@ pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str>
 ```
 
 - **A query** names symbols as the index does (`save`, `Store.save`), routes (`/users/{id}`, `GET /users/{id}`) and files. The
-  name of a removed function still finds the calls that are left. The order of the names does not matter.
+  name of a removed function still finds the calls that are left. The order of the names and files changes nothing in the answer.
 - **`from_overlay`** names the files that changed. Ask a view that was merged with the same overlay: it knows which symbols the
   deleted and changed files had before. Their callers and tests are in the answer with `by_name_only`, because nothing is left to
   tie the calls to. `cause` then names a symbol that is gone.
 - **`affected_symbols`** lists the nearest first. `depth` 0 is what the query named. `cause` and `edge` say which call led there.
+  Of several calls that are equally near, a sure one comes before one with `by_name_only`, and then the first name in the alphabet.
 - **`affected_tests`** keeps two lists apart: tests that reach the change through calls, and test files that only import it.
 - **`contract_diff`** compares public symbols, routes and tables of the changed files, also the methods of a Go interface or a
   public Rust trait and the types of Go variables. An overlay for another commit fails `StaleOverlay`.
@@ -634,9 +635,10 @@ pub fn Rng.for_run(seed: u64, run: u64) -> Rng
 - **Values:** `utf8_string` mixes words with what parsers stumble over: characters of several bytes, combining marks, CRLF, LF and
   CR, NUL, quotes, escapes, paths and made-up tokens. `cuts` gives places to cut a stream into chunks, also inside a character.
   Ranges leave out `hi`.
-- **Shrinkers:** `shrink_u64`, `shrink_i64`, `shrink_bytes`, `shrink_str` (never cuts a character or repeats a value), `shrink_none`,
-  `shrink_vec(xs, k, item)` and `shrink_pair(pair, k, first, second)`. Your own gives the `k`th simpler value, the boldest first,
-  and `.None` after the last.
+- **Shrinkers:** `shrink_u64`, `shrink_i64`, `shrink_bytes`, `shrink_str` (never cuts a character), `shrink_none`,
+  `shrink_vec(xs, k, item)` and `shrink_pair(pair, k, first, second)`. None of them gives a value twice, also when items are equal,
+  as long as `item`, `first` and `second` do not. The items of `shrink_vec` need `Eq` for that. Your own shrinker gives the `k`th
+  simpler value, the boldest first, and `.None` after the last.
 - **The end:** one failure runs its law at most `MAX_SHRINK_TRIES` times more, which is 500. When that is not enough, `is_minimal`
   is false and the message says so. There is no limit on time, because that would give other results on a slower machine.
 - **Minimal** means that no single step of the shrinker still fails. A smaller value may exist that takes two steps at once.

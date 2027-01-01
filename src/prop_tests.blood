@@ -151,6 +151,96 @@ test "prop: no step of shrink_str comes twice, and none is missing" {
     assert shrink_str(long, 1_000_000) is .None && std.perf.now_ns() - start < 1_000_000_000
 }
 
+fn all_lists(xs: Vec<u64>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    while shrink_vec(xs, out.len(), shrink_u64) is .Some(small) { out.push(small.clone()) }
+    out
+}
+
+/// Every list that leaves out a part of `xs`, in the plain order and each once.
+fn plain_cuts<T: std.Clone + std.Eq + std.Storable>(xs: Vec<T>) -> Vec<Vec<T>> {
+    let out: Vec<Vec<T>> = []
+    let size = xs.len()
+    while size > 0 {
+        let from: u64 = 0
+        while from < xs.len() {
+            let rest = [xs[i].clone() for i in 0..xs.len() if i < from || i >= from + size]
+            if !out.contains(rest) { out.push(rest) }
+            from += size
+        }
+        size /= 2
+    }
+    out
+}
+
+test "prop: no step of shrink_vec or shrink_bytes comes twice when items are equal" {
+    assert all_lists([1, 1]) == [[], [1], [0, 1], [1, 0]]
+    assert all_lists([1, 1, 1]) == [[], [1, 1], [0, 1, 1], [1, 0, 1], [1, 1, 0]]
+    // The two halves are equal, and so are both ends.
+    assert all_lists([0, 1, 0, 1]) == [[], [0, 1], [1, 0, 1], [0, 0, 1], [0, 1, 1], [0, 1, 0], [0, 0, 0, 1], [0, 1, 0, 0]]
+    let data: Vec<Vec<u8>> = []
+    while shrink_bytes(['b', 'b'], data.len()) is .Some(small) { data.push(small.clone()) }
+    assert data == [[], ['b'], ['a', 'b'], ['0', 'b'], ['\n', 'b'], ['b', 'a'], ['b', '0'], ['b', '\n']]
+
+    let repeated: u64 = 0
+    for run in 0u64..64 {
+        let r = Rng.for_run(6, run)
+        let xs = [r.range_u64(0, 2 + run % 3) for _ in 0..r.range_u64(2, 24)]
+        let distinct: Set<u64> = Set.new()
+        for x in xs { distinct.insert(x) }
+        if distinct.len() < xs.len() { repeated += 1 }
+        let steps = all_lists(xs)
+        let seen: Set<str> = Set.new()
+        for s in steps { if s == xs || !seen.insert("$s") { std.test.fail_msg("$xs gives $s twice") } }
+        // Nothing is missing: first all parts, then every smaller item in its place.
+        let cuts = plain_cuts(xs)
+        let smaller: u64 = 0
+        for x in xs { smaller += count_steps(200, { k => shrink_u64(x, k) is .Some(_) }) }
+        assert steps.len() == cuts.len() + smaller
+        for i in 0..cuts.len() { assert steps[i] == cuts[i] }
+
+        let bytes: Vec<u8> = []
+        for x in xs { bytes.push(if x == 0 { 'a' } else if x == 1 { 'b' } else { 0 }) }
+        let cuts = plain_cuts(bytes)
+        let k: u64 = 0
+        seen.clear()
+        while shrink_bytes(bytes, k) is .Some(s) {
+            if s == bytes || !seen.insert(quoted_bytes(s)) { std.test.fail_msg("${quoted_bytes(bytes)} gives ${quoted_bytes(s)} twice") }
+            assert k >= cuts.len() || s == cuts[k]
+            k += 1
+        }
+        assert k == cuts.len() + 3 * bytes.filter { b => b != 'a' }.len()
+    }
+    assert repeated > 50
+}
+
+/// Shrinks `xs`, which breaks `law`.
+fn smallest(xs: Vec<u64>, law: |Vec<u64>| -> bool) -> Counterexample<Vec<u64>> fails { std.NotFound } {
+    let r = prop_check("list", 1, 1, { mut _ => xs.clone() }, { x, k => shrink_vec(x, k, shrink_u64) }, { x => holds(law(x), "wrong") })
+    match r.failure { .Some(c) => c, .None => fail std.NotFound {} }
+}
+
+test "prop: 256 items with few values shrink to the smallest within the tries" {
+    let half = [if i < 128 { 1u64 } else { 2 } for i in 0..256u64]
+    // 17 different parts can go, and then the items get smaller.
+    for k in 0..18u64 { assert shrink_vec(half, k, shrink_u64) is .Some(x) && (x.len() < 256) == (k < 17) }
+    // This law needs all 256 items, so no part may go, and 500 tries have to be enough to reach the items behind the parts.
+    for at in [0u64, 100, 255] {
+        let c = smallest(half, { x => x.len() < 256 || x[at] == 0 })?
+        assert c.minimal == [if i == at { 1u64 } else { 0 } for i in 0..256u64] && c.shrink_tries <= MAX_SHRINK_TRIES
+        // For 100 the tries end before all smaller values are seen to pass.
+        assert c.is_minimal == (at != 100)
+    }
+    let r = Rng.new(8)
+    let mixed = [r.range_u64(1, 4) for _ in 0..256u64]
+    for xs in [half, mixed] {
+        let few = smallest(xs, { x => x.filter { n => n > 1 }.len() < 5 })?
+        assert few.minimal == [2u64, 2, 2, 2, 2] && few.is_minimal && few.shrink_tries < 100
+        let both = smallest(xs, { x => !(x.contains(1) && x.contains(2)) })?
+        assert both.minimal == [1u64, 2] && both.is_minimal && both.shrink_tries < 100
+    }
+}
+
 test "prop: planted failures shrink to the exact smallest value" {
     for seed in 0u64..40 {
         let .Some(text) = find_secret(seed).failure else { std.test.fail_msg("not found"); return }

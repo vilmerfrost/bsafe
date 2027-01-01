@@ -86,7 +86,8 @@ test "fabric: a name leads only where the call can mean it" {
         ("c/x.sql", "CREATE TABLE save (id int);\n"), ("c/y.py", "def q():\n    run(\"SELECT id FROM save WHERE 1\")\n"),
     ])?
     expect("function", ask(v, ["a.one.save"]), ["0 a.one.save", "1 a.one.here < a.one.save", "1 a.two.use < a.one.save ?"])
-    expect("Store", ask(v, ["a.one.Store.save"]), ["0 a.one.Store.save", "1 a.two.use < a.one.Store.save ?"])
+    // `use` has `x.save()` too, but the call that names the owner is sure.
+    expect("Store", ask(v, ["a.one.Store.save"]), ["0 a.one.Store.save", "1 a.two.use < a.one.Store.save"])
     expect("Box.check", ask(v, ["Box.check"]), ["0 a.two.Box.check", "1 a.two.Box.save < a.two.Box.check", "1 a.two.use < a.two.Box.check ?"])
     // The class stands for its methods.
     assert ask(v, ["Box"]).starts_with("0 a.two.Box\n0 a.two.Box.save\n0 a.two.Box.check\n")
@@ -166,6 +167,62 @@ test "fabric: the order of a query changes nothing" {
     for names in [["gone", "current"], ["current", "gone"]] {
         let a = affected_symbols(v, FabricQuery { symbols: names.to_vec(), max_depth: 1 })
         expect("${names[0]} first", shown(a), ["0 a.current", "1 tests.test_a.test_current < a.current"])
+    }
+}
+
+test "fabric: of equally near calls the surest is the cause, in any order of the query" {
+    let v = view_of([
+        ("a.py", "def shared(): pass\ndef direct(): pass\ndef ambig(): pass\ndef exact(): pass\n"), ("b.py", "def shared(): pass\ndef ambig(): pass\n"),
+        ("tests/test_a.py", "def test_both():\n    shared()\n    direct()\n"), ("tests/test_b.py", "def two():\n    ambig()\n    exact()\n    direct()\n\ndef test_weak():\n    ambig()\n"),
+        ("tests/test_c.py", "ambig()\nexact()\ndirect()\n"), ("tests/test_d.py", "def test_far():\n    two()\n"),
+    ])?
+    for names in [["a.shared", "a.direct"], ["a.direct", "a.shared"]] {
+        let t = affected_tests(v, FabricQuery { symbols: names.to_vec() }).tests
+        assert t[0].qualified_name == "tests.test_a.test_both" && t[0].cause == "a.direct" && t[0].edge == .Some(.Direct) && !t[0].by_name_only
+    }
+    // The weak cause comes first in every order of the names here, and the sure one takes its place, with its line. What comes
+    // after it is sure too. Of two that are sure, the first name counts.
+    for names in [["a.ambig", "a.exact", "a.direct"], ["a.exact", "a.direct", "a.ambig"], ["a.direct", "a.ambig", "a.exact"]] {
+        let a = affected_symbols(v, FabricQuery { symbols: names.to_vec() })
+        for (name, want) in [("tests.test_b.two", "a.direct"), ("tests.test_b.test_weak", "a.ambig"), ("", "a.direct"), ("tests.test_d.test_far", "tests.test_b.two")] {
+            let got = a.symbols.filter { s => s.qualified_name == name && s.depth > 0 }
+            assert got.len() == 1 && got[0].cause == want && got[0].by_name_only == (want == "a.ambig")
+            if name.is_empty() { assert got[0].start_line == 3 && got[0].end_line == 3 }
+        }
+    }
+    // A list that is full takes nothing new, but still learns the surer cause.
+    for names in [["a.ambig", "a.exact"], ["a.exact", "a.ambig"]] {
+        expect("full", shown(affected_symbols(v, FabricQuery { symbols: names.to_vec(), max_results: 3 })), ["0 a.ambig", "0 a.exact", "1 tests.test_b.two < a.exact", "cut"])
+    }
+}
+
+test "fabric: the whole answer is the same for every order of the query" {
+    for run in 0u64..40 {
+        let r = bsafe.prop.Rng.for_run(17, run)
+        // Four names in six files, so that most calls may mean several.
+        let files: Vec<(str, str)> = []
+        for i in 0..6u64 {
+            let body: str = ""
+            for name in 0..4u64 {
+                if r.bool() { continue }
+                body.push("def f$name():\n    pass\n")
+                for _ in 0..r.range_u64(0, 4) { body.push("    f${r.range_u64(0, 4)}()\n") }
+            }
+            for _ in 0..r.range_u64(0, 3) { body.push("f${r.range_u64(0, 4)}()\n") }
+            files.push(("m$i.py", body))
+        }
+        let v = view_of(files)?
+        let names = ["m${r.range_u64(0, 6)}.f${r.range_u64(0, 4)}" for _ in 0..4u64]
+        let paths = ["m${r.range_u64(0, 6)}.py" for _ in 0..r.range_u64(0, 3)]
+        for max_results in [1000u64, 7, 4] {
+            let want = affected_symbols(v, FabricQuery { symbols: names.clone(), files: paths.clone(), max_results })
+            for turn in 1..4u64 {
+                let q = FabricQuery { symbols: [names[(i + turn) % 4].clone() for i in 0..4u64], files: [paths[paths.len() - 1 - i].clone() for i in 0..paths.len()], max_results }
+                let got = affected_symbols(v, q)
+                if got != want { std.test.assert_eq("run $run, $max_results results", shown(got), shown(want)) }
+                assert affected_tests(v, q) == affected_tests(v, FabricQuery { symbols: names.clone(), files: paths.clone(), max_results })
+            }
+        }
     }
 }
 

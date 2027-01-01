@@ -152,32 +152,51 @@ priv enum Cut { Drop { from: u64, to: u64 }, Past { k: u64 } }
 
 priv fn pieces_of(n: u64, size: u64) -> u64 { (n + size - 1) / size }
 
-/// All items, then each half, each quarter, and so on down to each item alone, and no part twice.
-priv fn cut(n: u64, k: u64) -> Cut {
+/// The `k`th part to leave out of `len` items: for each list of `marks` all of it, then each half, each quarter, and so on down
+/// to one alone. A list holds the places where its parts may begin, with `len` behind them. `same` says whether two items are equal.
+/// A part that leaves the same as an earlier one does not count, such as the second of two equal items. Two parts do that when
+/// they are equally long and one can slide to the other over equal items, so the leftmost place names them all.
+priv fn cut(len: u64, marks: [Vec<u64>], k: u64, same: |u64, u64| -> bool) -> Cut {
     let left = k
-    let size = n
-    while size > 0 {
-        let parts = pieces_of(n, size)
-        // The rest at the end may be one that a larger size has left out already.
-        let again = false
-        let larger = n
-        while larger > size { if (pieces_of(n, larger) - 1) * larger == (parts - 1) * size { again = true }; larger /= 2 }
-        let fresh = if again { parts - 1 } else { parts }
-        if left < fresh { return .Drop { from: left * size, to: std.num.min(n, (left + 1) * size) } }
-        left -= fresh
-        size /= 2
+    let seen: Set<u64> = Set.new()
+    for list in marks {
+        let n = list.len() - 1
+        let size = n
+        while size > 0 {
+            // The part before this one, and its leftmost place. A slide that meets it ends there, so a size reads the items once.
+            let (last_from, last_size, last_first) = (len, 0u64, 0u64)
+            for part in 0..pieces_of(n, size) {
+                let from = list[part * size]
+                let to = list[std.num.min(n, (part + 1) * size)]
+                let first = from
+                while first > 0 && same(first - 1, first - 1 + to - from) {
+                    first -= 1
+                    if first == last_from && to - from == last_size { first = last_first; break }
+                }
+                last_from = from
+                last_size = to - from
+                last_first = first
+                if !seen.insert(first * (len + 1) + to - from) { continue }
+                if left == 0 { return .Drop { from, to } }
+                left -= 1
+            }
+            size /= 2
+        }
     }
     .Past { k: left }
 }
+
+/// The marks of `n` items that may each go alone.
+priv fn each_of(n: u64) -> Vec<u64> { [i for i in 0..n + 1] }
 
 const PLAIN: [u8; 3] = ['a', '0', '\n']
 
 /// How many bytes of `PLAIN` are simpler than `b`.
 priv fn rank(b: u8) -> u64 { match b { 'a' => 0, '0' => 1, '\n' => 2, _ => 3 } }
 
-/// Leaves out slices, then single bytes, then puts `a`, `0` or a line end in place of each other byte.
+/// Leaves out slices, then single bytes, then puts `a`, `0` or a line end in place of each other byte. No result comes twice.
 pub fn shrink_bytes(data: Vec<u8>, k: u64) -> Option<Vec<u8>> {
-    match cut(data.len(), k) {
+    match cut(data.len(), [each_of(data.len())], k, { a, b => data[a] == data[b] }) {
         .Drop { from, to } => {
             let out: Vec<u8> = Vec.with_capacity(data.len())
             out.push_bytes(data.view_of()[0..from])
@@ -204,41 +223,6 @@ priv fn spliced(s: str, from: u64, to: u64, new: str) -> str {
     out
 }
 
-/// The `k`th part that `shrink_str` leaves out of `s`: lines before characters, each from all of them down to one alone. `marks`
-/// holds where the lines begin and where the characters do, each list with the end of `s` behind them.
-/// A part that leaves the same text as an earlier one does not count, such as the last line of `a\nb` and the `b`. Two parts do
-/// that when they are equally long and one can slide to the other over equal bytes, so the leftmost place names them all.
-priv fn str_cut(s: [u8], marks: [Vec<u64>], k: u64) -> Cut {
-    let left = k
-    let seen: Set<u64> = Set.new()
-    for list in marks {
-        let n = list.len() - 1
-        let size = n
-        while size > 0 {
-            // The part before this one, and its leftmost place. A slide that meets it ends there, so a size reads `s` once.
-            let (last_from, last_len, last_first) = (s.len(), 0u64, 0u64)
-            for part in 0..pieces_of(n, size) {
-                let from = list[part * size]
-                let to = list[std.num.min(n, (part + 1) * size)]
-                let len = to - from
-                let first = from
-                while first > 0 && s[first - 1] == s[first - 1 + len] {
-                    first -= 1
-                    if first == last_from && len == last_len { first = last_first; break }
-                }
-                last_from = from
-                last_len = len
-                last_first = first
-                if !seen.insert(first * (s.len() + 1) + len) { continue }
-                if left == 0 { return .Drop { from, to } }
-                left -= 1
-            }
-            size /= 2
-        }
-    }
-    .Past { k: left }
-}
-
 /// Leaves out lines, then runs of characters, then single characters, then puts `a`, `0` or a line end in place of each
 /// other character. It never cuts a character, so every result is valid UTF-8. No result comes twice.
 pub fn shrink_str(s: str, k: u64) -> Option<str> {
@@ -252,7 +236,7 @@ pub fn shrink_str(s: str, k: u64) -> Option<str> {
     let n = chars.len()
     chars.push(bytes.len())
     lines.push(bytes.len())
-    let left = match str_cut(bytes, [lines, chars.clone()], k) {
+    let left = match cut(bytes.len(), [lines, chars.clone()], k, { a, b => bytes[a] == bytes[b] }) {
         .Drop { from, to } => return .Some(spliced(s, from, to, "")),
         .Past { k: rest } => rest,
     }
@@ -285,10 +269,11 @@ priv fn steps_of<T: std.Clone + std.Storable>(xs: Vec<T>, limit: u64, item: |T, 
 }
 
 /// Leaves out runs of items, then single items, then makes the items smaller with `item`, all of them in turn. An item that
-/// has no step left drops out, so that no value comes twice.
-pub fn shrink_vec<T: std.Clone + std.Storable>(xs: Vec<T>, k: u64, item: |T, u64| -> Option<T>) -> Option<Vec<T>> {
+/// has no step left drops out. No value comes twice, also when items are equal, as long as `item` gives none twice. Two equal
+/// items still get smaller one by one: `[0, 1]` and `[1, 0]` are two values, and a law may break for one of them only.
+pub fn shrink_vec<T: std.Clone + std.Eq + std.Storable>(xs: Vec<T>, k: u64, item: |T, u64| -> Option<T>) -> Option<Vec<T>> {
     let n = xs.len()
-    match cut(n, k) {
+    match cut(n, [each_of(n)], k, { a, b => xs[a] == xs[b] }) {
         .Drop { from, to } => .Some([xs[i].clone() for i in 0..n if i < from || i >= to]),
         .Past { k: rest } => {
             // Nobody has more than `rest` steps before this one, so a longer list does not need its full count.

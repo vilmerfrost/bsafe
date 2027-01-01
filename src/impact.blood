@@ -26,7 +26,8 @@ pub fn FabricQuery.from_overlay(overlay: bsafe.index.WorktreeOverlay) -> FabricQ
 pub struct AffectedSymbol {
     /// Empty for a call that stands in no symbol. `start_line` is then the line of the call.
     qualified_name: str, kind: bsafe.index.SymbolKind, file_path: str, start_line: u64, end_line: u64, is_test: bool, depth: u64,
-    /// The name of what it calls, one step nearer to the change, and how. Both are empty at depth 0.
+    /// The name of what it calls, one step nearer to the change, and how. Both are empty at depth 0. When several calls are equally
+    /// near, one that is not `by_name_only` counts before one that is, and then the first name in the order of bytes.
     cause: str, edge: Option<bsafe.index.EdgeKind>,
     /// Somewhere on the way only the last name tied a call to its target: other symbols have that name too, or the call names
     /// an owner that is not the one of the symbol. Such a result may be wrong.
@@ -156,7 +157,8 @@ priv struct Walk {
     found: Vec<AffectedSymbol>,
     /// The place in `symbols()` of each, or `NOWHERE`.
     places: Vec<u64>,
-    seen: Set<u64>, seen_files: Set<str>, rows: Map<str, u64>, row_list: Vec<Row>,
+    /// Where a symbol, by its place in `symbols()`, and the calls of a file outside every symbol stand in `found`.
+    seen: Map<u64, u64>, seen_files: Map<str, u64>, rows: Map<str, u64>, row_list: Vec<Row>,
     /// Every call of a route, by its place in `calls()`. Filled when the walk meets its first route.
     routes: Option<Vec<(u64, RouteKey)>>,
     max_depth: u64, max_results: u64, is_cut: bool,
@@ -250,7 +252,10 @@ priv fn route_calls(v: bsafe.index.MergedIndexView) -> Vec<(u64, RouteKey)> {
 
 /// Adds everything that calls the target.
 priv fn spread(mut w: Walk, v: bsafe.index.MergedIndexView, t: Target) {
-    if t.kind is .Some(.Heading | .Test) || w.is_cut && w.found.len() >= w.max_results { return }
+    if t.kind is .Some(.Heading | .Test) { return }
+    // A full list takes nothing new, but a call from this depth may still be a surer cause for what it holds.
+    let count = w.found.len()
+    if w.is_cut && count >= w.max_results && (count == 0 || t.depth > w.found[count - 1].depth) { return }
     let calls = v.calls()
     if t.kind is .Some(.Route) {
         if w.routes.is_none() { w.routes = .Some(route_calls(v)) }
@@ -279,17 +284,31 @@ priv fn spread(mut w: Walk, v: bsafe.index.MergedIndexView, t: Target) {
     }
 }
 
+/// Takes the call for the cause of what stands at `at` when it is as near as the one there and says more. Whoever is at a depth is
+/// followed only when all calls that lead to that depth are through, so nobody has read the old cause by then.
+priv fn settle(mut w: Walk, at: u64, t: Target, call: bsafe.index.CallEdge, by_name_only: bool) {
+    let s = w.found[at]
+    if s.depth != t.depth { return }
+    let is_better = if s.by_name_only != by_name_only { s.by_name_only } else { std.text.cmp(t.qualified_name, s.cause) == .Less }
+    if !is_better { return }
+    w.found[at].cause = t.qualified_name.clone()
+    w.found[at].edge = .Some(call.edge_kind)
+    w.found[at].by_name_only = by_name_only
+    if w.places[at] == NOWHERE { w.found[at].start_line = call.line; w.found[at].end_line = call.line }
+}
+
 /// Adds the symbol that makes the call `i`, once.
 priv fn arrive(mut w: Walk, v: bsafe.index.MergedIndexView, i: u64, t: Target, by_name_only: bool) {
     let call = v.calls()[i]
     match v.caller_place(call) {
         .Some(place) => {
-            if w.seen.contains(place) { return }
+            if w.seen.get_view(place) is .Some(at) { settle(mut w, at, t, call, by_name_only); return }
             add(mut w, v, place, t.depth, t.qualified_name, .Some(call.edge_kind), by_name_only)
         },
         .None => {
-            if w.seen_files.contains(call.file_path) || !has_room(mut w, t.depth) || !bsafe.index.is_indexable(call.file_path) { return }
-            w.seen_files.insert(call.file_path.clone())
+            if w.seen_files.get_view_str(call.file_path) is .Some(at) { settle(mut w, at, t, call, by_name_only); return }
+            if !has_room(mut w, t.depth) || !bsafe.index.is_indexable(call.file_path) { return }
+            w.seen_files.insert(call.file_path.clone(), w.found.len())
             w.found.push(AffectedSymbol {
                 qualified_name: "", kind: .Other, file_path: call.file_path.clone(), start_line: call.line, end_line: call.line,
                 is_test: bsafe.index.is_test_path(call.file_path), depth: t.depth, cause: t.qualified_name.clone(), edge: .Some(call.edge_kind), by_name_only,
@@ -309,7 +328,7 @@ priv fn has_room(mut w: Walk, depth: u64) -> bool {
 priv fn add(mut w: Walk, v: bsafe.index.MergedIndexView, place: u64, depth: u64, cause: str, edge: Option<bsafe.index.EdgeKind>, by_name_only: bool) {
     let s = v.symbols()[place]
     if w.seen.contains(place) || !has_room(mut w, depth) || !bsafe.index.is_indexable(s.file_path) { return }
-    w.seen.insert(place)
+    w.seen.insert(place, w.found.len())
     w.found.push(AffectedSymbol {
         qualified_name: s.qualified_name.clone(), kind: s.kind, file_path: s.file_path.clone(), start_line: s.start_line, end_line: s.end_line,
         is_test: s.is_test, depth, cause: cause.clone(), edge, by_name_only,
@@ -318,18 +337,22 @@ priv fn add(mut w: Walk, v: bsafe.index.MergedIndexView, place: u64, depth: u64,
 }
 
 /// Adds what the query names, all of it at depth 0 before anything is followed: else a symbol that calls another one of the
-/// query would be found at depth 1, or not, by the order of the names. Returns what is in no file any more.
+/// query would be found at depth 1, or not, by the order of the names. The names are sorted first, so that the order of the
+/// results, and what `max_results` leaves out, do not depend on it either. Returns what is in no file any more.
 priv fn begin(mut w: Walk, v: bsafe.index.MergedIndexView, q: FabricQuery) -> Vec<Target> {
     let symbols = v.symbols()
     let gone: Vec<Target> = []
-    for path in q.files {
+    let (files, names) = (q.files.clone(), q.symbols.clone())
+    files.sort()
+    names.sort()
+    for path in files {
         // The list of a file holds views, and the walk wants places: they are where the name stands.
         for s in v.file_symbols(path) { if s.kind != .Heading { add_entry(mut w, v, s) } }
         if !bsafe.index.is_indexable(path) { continue }
         // No symbol is left that could tie a call to one of these, so only the name does.
         for s in v.removed_symbols(path) { gone.push(Target { name: s.name.clone(), qualified_name: s.qualified_name.clone(), kind: .Some(s.kind), file_path: s.file_path.clone(), place: NOWHERE, depth: 1, by_name_only: true }) }
     }
-    for name in q.symbols {
+    for name in names {
         if name.is_empty() { continue }
         let route: str = std.text.from_utf8_lossy(route_path(name))
         let key: str = if route.is_empty() { std.text.from_utf8_lossy(bsafe.index.last_name(name)) } else { route.clone() }
@@ -374,7 +397,7 @@ priv fn follow(mut w: Walk, v: bsafe.index.MergedIndexView, at: u64) {
 }
 
 priv fn walk(v: bsafe.index.MergedIndexView, q: FabricQuery) -> Walk {
-    let w = Walk { found: [], places: [], seen: Set.new(), seen_files: Set.new(), rows: Map.new(), row_list: [], routes: .None, max_depth: q.max_depth, max_results: q.max_results, is_cut: false }
+    let w = Walk { found: [], places: [], seen: Map.new(), seen_files: Map.new(), rows: Map.new(), row_list: [], routes: .None, max_depth: q.max_depth, max_results: q.max_results, is_cut: false }
     let gone = begin(mut w, v, q)
     // The list grows while it is read, nearest first. Those who call what is gone are at depth 1 too, and come behind the calls
     // of what is there, because those are surer.
@@ -389,7 +412,7 @@ priv fn walk(v: bsafe.index.MergedIndexView, q: FabricQuery) -> Walk {
 // ---- Questions
 
 /// Everything that a change to the symbols or files of the query can reach, nearest first. Names are matched as text and not
-/// resolved: see `by_name_only`.
+/// resolved: see `by_name_only`. The order of the names and files in the query changes nothing in the answer.
 pub fn affected_symbols(v: bsafe.index.MergedIndexView, q: FabricQuery) -> Affected {
     let w = walk(v, q)
     let Walk { found, is_cut, .. } = move w
