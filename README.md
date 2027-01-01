@@ -569,7 +569,8 @@ pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str>
 ```
 
 - **A query** names symbols as the index does (`save`, `Store.save`), routes (`/users/{id}`, `GET /users/{id}`) and files. The
-  name of a removed function still finds the calls that are left. The order of the names and files changes nothing in the answer.
+  name of a removed function still finds the calls that are left. The order of the names and files changes nothing in the answer,
+  also when a limit cuts it.
 - **`from_overlay`** names the files that changed. Ask a view that was merged with the same overlay: it knows which symbols the
   deleted and changed files had before. Their callers and tests are in the answer with `by_name_only`, because nothing is left to
   tie the calls to. `cause` then names a symbol that is gone.

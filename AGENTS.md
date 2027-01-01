@@ -74,7 +74,8 @@ Other Blood tools link `bsafe` 0.5.0. Its public API is in [README.md](README.md
 - **`src/impact.blood` (`bsafe.fabric`):** pure, and it reads the sorted lists of a view only. Never lex or open a file there. When
   only a name ties a call to its target, set `by_name_only`. When a limit ends the walk, set `is_cut`. Everything that a query names
   gets depth 0 before the first call is followed. Of equally near calls `settle` keeps the surest and then the first name, and
-  `begin` sorts the query, so that its order changes nothing. What a deleted file had comes from `removed_symbols` of the view.
+  `begin` sorts the query, so that its order changes nothing. The walk over imports in `affected_tests` sorts the files as well:
+  any new walk that a limit can end has to do so. What a deleted file had comes from `removed_symbols` of the view.
   Keep each question under 2 ms in the `time: a change` test.
 
 ## Property tests

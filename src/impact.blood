@@ -344,7 +344,9 @@ priv fn begin(mut w: Walk, v: bsafe.index.MergedIndexView, q: FabricQuery) -> Ve
     let gone: Vec<Target> = []
     let (files, names) = (q.files.clone(), q.symbols.clone())
     files.sort()
+    files.dedup()
     names.sort()
+    names.dedup()
     for path in files {
         // The list of a file holds views, and the walk wants places: they are where the name stands.
         for s in v.file_symbols(path) { if s.kind != .Heading { add_entry(mut w, v, s) } }
@@ -430,10 +432,12 @@ pub fn affected_tests(v: bsafe.index.MergedIndexView, q: FabricQuery) -> Affecte
         if files.insert(s.file_path.clone()) { out.files.push(s.file_path.clone()) }
         if s.kind == .Test { out.tests.push(s.clone()) }
     }
-    // Imports, file by file.
+    // Imports, file by file. Sorted as in `begin`, because `max_results` may end this walk too.
+    let paths = q.files.clone()
+    paths.sort()
     let seen: Set<str> = Set.new()
     let next: Vec<(str, u64)> = []
-    for path in q.files { if seen.insert(path.clone()) { next.push((path.clone(), 0)) } }
+    for path in paths { if seen.insert(path.clone()) { next.push((path.clone(), 0)) } }
     let at: u64 = 0
     while at < next.len() {
         let (path, depth) = next[at].clone()

@@ -170,6 +170,22 @@ test "fabric: the order of a query changes nothing" {
     }
 }
 
+test "fabric: the order of the files does not choose which importing tests a limit keeps" {
+    let v = view_of([("api/a.py", "def a(): pass\n"), ("api/b.py", "def b(): pass\n"), ("tests/test_a.py", "import api.a\n"), ("tests/test_b.py", "import api.b\n")])?
+    // Two files of the query and one place left for what imports them. A file that is named twice takes no place.
+    for paths in [["api/a.py", "api/b.py"].to_vec(), ["api/b.py", "api/a.py"].to_vec(), ["api/b.py", "api/a.py", "api/b.py"].to_vec()] {
+        let t = affected_tests(v, FabricQuery { files: paths.clone(), max_results: 3 })
+        std.test.assert_eq("cut", std.text.join(t.importing_files, " "), "tests/test_a.py")
+        assert t.is_cut && t.files.is_empty() && t.tests.is_empty()
+        let all = affected_tests(v, FabricQuery { files: paths.clone() })
+        assert all.importing_files == ["tests/test_a.py", "tests/test_b.py"] && !all.is_cut
+        // The names and files that the walk over calls starts from.
+        let a = affected_symbols(v, FabricQuery { files: paths.clone(), max_results: 1 })
+        expect("one symbol", shown(a), ["0 api.a.a", "cut"])
+        assert affected_symbols(v, FabricQuery { symbols: [if p == "api/a.py" { "api.a.a" } else { "api.b.b" } for p in paths], max_results: 1 }) == a
+    }
+}
+
 test "fabric: of equally near calls the surest is the cause, in any order of the query" {
     let v = view_of([
         ("a.py", "def shared(): pass\ndef direct(): pass\ndef ambig(): pass\ndef exact(): pass\n"), ("b.py", "def shared(): pass\ndef ambig(): pass\n"),
