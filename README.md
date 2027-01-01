@@ -433,8 +433,10 @@ facts. Broken code gives fewer facts, never an endless loop. Signatures show str
 are redacted. In Python, `is_pub` is false for a function, class or constant whose name begins with `_`. What a Rust trait
 declares is as public as the trait. The signature of a Go variable or constant is its name and its type, without the value.
 In TypeScript and JavaScript, `is_pub` is true for what has `export` before it, also on the line above, and for what the same file
-names at its top in `export { a }`, `export type { a }`, `export { a as b }` or `export default a`. The signature then begins as if
-`export` stood there, and with `export { a as b }` when others know it by another name.
+names at its top in `export { a }`, `export type { a }`, `export { a as b }`, `export default a` or `export default (a)`. The signature
+then begins as if `export` stood there, and with `export { a as b }` when others know it by another name. Declarations with `declare`
+and without a value count too: `export declare const a: T`, `export let a: T`. A function or class behind `export default` that has
+no name is called `default`, and brackets around it change nothing: `export default (function f() {})` declares `f`.
 
 | Language | Symbols | Imports |
 |---|---|---|
@@ -585,9 +587,15 @@ pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str>
 - **`contract_diff`** compares public symbols, routes and tables of the changed files, also the methods of a Go interface or a
   public Rust trait and the types of Go variables. The signature of an exported TypeScript interface or type holds its members, and
   that of a Go interface holds the interfaces and types it embeds. Layout changes nothing there. Nor does the order of the members
-  of an interface or of an alias that is one object type, `type A = { .. }`. The order of overloads, which are members with one
-  name (`a`, `'a'` and `['a']` are one, and so are `0` and `[0]`), call signatures or `new` signatures, does count, and so does
-  the order inside of an inner `{ }`, an intersection or a union. An overlay for another commit fails `StaleOverlay`.
+  of an interface or of an alias that is one object type, `type A = { .. }` or `type A = ({ .. })`. The order of overloads, which are
+  members with one name (`a`, `'a'`, `['a']` and `'\x61'` are one, and so are `0` and `[0]`), call signatures or `new` signatures,
+  does count, and so does the order inside of an inner `{ }`, an intersection or a union. An overlay for another commit fails
+  `StaleOverlay`.
+- **Several declarations of one name** in a TypeScript or JavaScript file, such as the overloads of an exported function or the parts
+  of a merged interface, are one item. Its signature has all of theirs in the order of the file, one on a line. So another order, one
+  more or one less is `Changed`. The same holds for two Python functions with one name in one module.
+- **Declarations without code:** the signature of `export declare const a: T` holds its type, and that of an exported `declare class`,
+  or of any exported class in a `.d.ts` file, holds its members, as for an interface.
 - **`is_breaking`** is true when something is gone, moved or different, and for an added item with `is_required`: a method of a Go
   interface, or an item of a public Rust trait without a default, when the interface or trait was public before. `broken_names`
   then gives the item and its interface or trait. A Rust method with a default body breaks nothing.
@@ -606,13 +614,20 @@ to 2 ms.
 - A route whose path is put together from parts in other places is not matched.
 - Signatures hide the text of strings and end after 240 bytes, and a table has only its name. So a new default text, a change far
   behind in a long signature, or a new column is no change of contract. Nor is a new type that only the value of a Go variable
-  tells, as in `var Limit = 10`. A longer exported TypeScript interface or type, or Go interface, ends with a hash of all of it, its
-  head too, so there a change far behind is seen. A string in it is still hidden: `'a'` may become `'b'` unseen.
-- The head of a function, class or constant shows line breaks as spaces and is not written in one way, so a formatter may change it.
+  tells, as in `var Limit = 10`. A longer exported TypeScript interface or type, constant without a value or class without
+  code, several declarations of one name, or a Go interface ends with a hash of all of it, its head too, so there a change far
+  behind is seen. A string in it is still hidden: `'a'` may become `'b'` unseen.
+- Numbers as names of TypeScript members are compared as they are written. `0x10` and `16`, `1.0` and `1`, or `1_0` and `10` are one
+  property for the compiler and two here, so another order of overloads that are spelled in both ways is not seen. Escapes in quoted
+  names are read, apart from surrogate pairs such as `'\uD83D\uDE00'`.
+- In TypeScript, overloads inside of a class that has code are not compared, only the head of the method with the body. Of
+  `export const a = 1, b = 2` only `a` is found, and a constant in a `namespace` is not.
+- The head of a function, class or constant with a value shows line breaks as spaces and is not written in one way, so a formatter
+  may change it.
 - `broken_names` gives the name that a symbol has in its own file. Who imports it as `b` from `export { a as b }` is not found by it.
   One more name for others in such a list counts as a change.
-- A TypeScript interface counts as changed also when it only got an optional member. The fields of classes and the members of
-  enums are not compared, nor is a method of a Go interface that is not exported.
+- A TypeScript interface counts as changed also when it only got an optional member. The fields of classes with code and the
+  members of enums are not compared, nor is a method of a Go interface that is not exported.
 
 ## `bsafe.prop`
 

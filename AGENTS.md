@@ -61,7 +61,9 @@ Other Blood tools link `bsafe` 0.5.0. Its public API is in [README.md](README.md
   magic stays `BIDX1`, so that an older reader can say which version it does not know.
 - The fence stands in three places: the extractor, the writer and the reader. Keep all three.
 - **`src/index_lex.blood`, `src/index_extract.blood` and `src/index_native.blood` (Go, Rust, C):** one pass, no failure on broken
-  code, and time in proportion to the length. A loop that looks ahead needs a limit, such as `MAX_AHEAD`. It steps with
+  code, and time in proportion to the length. A loop that looks ahead needs a limit, such as `MAX_AHEAD`. A scan over the head of a
+  TypeScript declaration takes its limit from `ahead`: to the end of the file where no scan was before, so that 500 type parameters
+  are no end, and `MIN_AHEAD` steps elsewhere. It has to move `read_to` to where it stopped, also when it found nothing. It steps with
   `over`, which always goes forward, and ends at a token for which `is_close` holds: that bracket closes around the place where
   the scan began. Never set an index to a `mate` without that check.
   A new shape gets a line in the exact list of its language's test, a piece in the `hostile text` test, and its words in the
@@ -70,11 +72,15 @@ Other Blood tools link `bsafe` 0.5.0. Its public API is in [README.md](README.md
   whatever the layout. `whole_signature` ends a long one with a hash, made after the strings are hidden. Give it the whole text, head
   included: what is cut before is not in the hash. `member_key` sorts the members of a TypeScript type by kind and name with a stable
   sort, so that overloads keep their order. Its key begins with the kind (`call:`, `prop:`), or a name such as `'()'` looks like one.
+  `key_text` reads the escapes in a quoted name.
   `type_goes_on` decides where a line break ends a member, by the rules of the compiler. `goes_on` is for statements. `shown_to` keeps
   a type inside of a type from being read twice. A `;` at the end of an item of a `pub trait` means that it has no default:
   `is_required` in `src/impact.blood` relies on it.
 - `read_export_lists` runs before the other facts of a script are read, because `export { a }` may stand before or behind `a`. `lead_of`
-  joins it with the modifiers, so that both ways to export one name give one signature.
+  joins it with the modifiers, so that both ways to export one name give one signature. `read_js_default` reads what has no name or
+  stands in brackets behind `export default`, and sets `taken`, so that `read_js_symbol` does not add it again.
+- `contracts` in `src/impact.blood` joins the declarations of one name and kind in one file, where `has_order` says that their order
+  counts. Methods stay apart, because `get a` and `set a` share a name.
 - Each of Go, Rust and C has its own list of words that are no calls. A keyword of one is a name in the next, as `select` in C.
 - A Vue file is read block by block. `template_end` and `tag_end` find the end of a block once, and a flag stops the search after
   the first slip, so that broken files stay linear and keep their script.

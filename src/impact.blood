@@ -534,21 +534,61 @@ priv fn contract_key(s: bsafe.index.SymbolEntry) -> str { "${family(bsafe.index.
 /// Whether others name this symbol by the path of its file.
 priv fn is_path_bound(path: str) -> bool { family(bsafe.index.language_of(path)) is .TypeScript | .C }
 
-/// Compares the public symbols of the changed files before and after. Signatures show strings as `"…"` and end after 240 bytes,
-/// and a table has only its name, so a new default text or column is not seen. An exported TypeScript interface or type and a Go
-/// interface end with a hash of all of it when they are longer, so there a change far behind is seen too. Fails `StaleOverlay` when
-/// the overlay was made for another commit.
+/// Whether the order of several declarations with one name in one file says something: the overloads of a function, the parts of a
+/// merged TypeScript interface, and a Python function that is there twice, of which the last counts. Methods are left out, because
+/// `get a` and `set a` share a name, and so do a property and its setter in Python.
+priv fn has_order(s: bsafe.index.SymbolEntry) -> bool {
+    match family(bsafe.index.language_of(s.file_path)) {
+        .TypeScript => !(s.kind is .Method | .Route | .Table),
+        .Python => s.kind == .Fn,
+        _ => false,
+    }
+}
+
+/// The public symbols of the files in `changed`. Declarations of one kind and name whose order counts are one entry, at the place of
+/// the first. Its signature has all of theirs in the order of the file, one on a line, and ends with a hash when that is too long.
+priv fn contracts(symbols: [bsafe.index.SymbolEntry], changed: Set<str>) -> Vec<bsafe.index.SymbolEntry> {
+    let out: Vec<bsafe.index.SymbolEntry> = []
+    // For each entry the places of its declarations in `symbols`.
+    let parts: Vec<Vec<u64>> = []
+    let known: Map<str, u64> = Map.new()
+    for i in 0..symbols.len() {
+        let s = symbols[i]
+        if !is_contract(s) || !changed.contains(s.file_path) { continue }
+        if has_order(s) {
+            let key = "${s.kind}\n${s.file_path}\n${s.qualified_name}"
+            if known.get_view_str(key) is .Some(at) { parts[at].push(i); continue }
+            known.insert(key, out.len())
+        }
+        out.push(s.clone())
+        parts.push([i])
+    }
+    for at in 0..out.len() {
+        if parts[at].len() == 1 { continue }
+        let places = parts[at].clone()
+        places.sort_by { a, b => symbols[a].start_line.cmp(symbols[b].start_line) }
+        out[at] = symbols[places[0]].clone()
+        out[at].signature = bsafe.index.whole_signature(std.text.join([symbols[i].signature.clone() for i in places], "\n"))
+    }
+    out
+}
+
+/// Compares the public symbols of the changed files before and after. Several declarations of one name in a TypeScript file are
+/// compared as one, in their order: see `contracts`. Signatures show strings as `"…"` and end after 240 bytes,
+/// and a table has only its name, so a new default text or column is not seen. An exported TypeScript interface or type, a
+/// constant without a value, a class without code, several declarations of one name and a Go interface end with a hash of all of it when
+/// they are longer, so there a change far behind is seen too. Fails `StaleOverlay` when the overlay was made for another commit.
 pub fn contract_diff(base: bsafe.index.CodeSnapshot, overlay: bsafe.index.WorktreeOverlay) -> ContractDiff fails { bsafe.index.IndexErr } {
     if base.commit_sha != overlay.base_commit_sha { fail .StaleOverlay }
     let changed: Set<str> = Set.new()
     for path in FabricQuery.from_overlay(overlay).files { changed.insert(path.clone()) }
+    let was = contracts(base.symbols, changed)
+    let now = contracts(overlay.symbols, changed)
     let old: Map<str, Vec<u64>> = Map.new()
     let left: Set<u64> = Set.new()
-    for i in 0..base.symbols.len() {
-        let s = base.symbols[i]
-        if !is_contract(s) || !changed.contains(s.file_path) { continue }
+    for i in 0..was.len() {
         left.insert(i)
-        let key = contract_key(s)
+        let key = contract_key(was[i])
         let places: Vec<u64> = old.get(key) ?? []
         places.push(i)
         old.insert(key, places)
@@ -557,34 +597,34 @@ pub fn contract_diff(base: bsafe.index.CodeSnapshot, overlay: bsafe.index.Worktr
     let rest: Vec<u64> = []
     // First what is the same, so that one of two functions with one name is not held against the other.
     for same_file in [true, false] {
-        let todo = if same_file { [i for i in 0..overlay.symbols.len() if is_contract(overlay.symbols[i])] } else { rest.clone() }
+        let todo = if same_file { [i for i in 0..now.len()] } else { rest.clone() }
         rest.clear()
         for i in todo {
-            let s = overlay.symbols[i]
+            let s = now[i]
             let twin: Option<u64> = .None
             for k in old.get(contract_key(s)) ?? [] {
-                let b = base.symbols[k]
+                let b = was[k]
                 if twin is .None && left.contains(k) && is_same(b, s) && (b.file_path == s.file_path) == same_file { twin = .Some(k) }
             }
             match twin {
                 .Some(k) => {
                     left.remove(k)
-                    if !same_file && is_path_bound(s.file_path) { out.items.push(item(.Moved, s, base.symbols[k].signature, s.signature, base.symbols[k].file_path)) }
+                    if !same_file && is_path_bound(s.file_path) { out.items.push(item(.Moved, s, was[k].signature, s.signature, was[k].file_path)) }
                 },
                 .None => rest.push(i),
             }
         }
     }
     for i in rest {
-        let s = overlay.symbols[i]
+        let s = now[i]
         let twin: Option<u64> = .None
         for k in old.get(contract_key(s)) ?? [] {
-            if left.contains(k) && (twin is .None || base.symbols[k].file_path == s.file_path) { twin = .Some(k) }
+            if left.contains(k) && (twin is .None || was[k].file_path == s.file_path) { twin = .Some(k) }
         }
         match twin {
             .Some(k) => {
                 left.remove(k)
-                let b = base.symbols[k]
+                let b = was[k]
                 out.items.push(item(.Changed, s, b.signature, s.signature, if b.file_path == s.file_path { "" } else { b.file_path }))
             },
             .None => {
@@ -592,13 +632,13 @@ pub fn contract_diff(base: bsafe.index.CodeSnapshot, overlay: bsafe.index.Worktr
                 if is_required(s) {
                     // A new interface asks nothing of the types that are there. Only one that was public before does.
                     let holder = "${family(bsafe.index.language_of(s.file_path))} ${holder_of(s.qualified_name)}"
-                    for k in old.get(holder) ?? [] { if base.symbols[k].kind == .Trait { new.is_required = true } }
+                    for k in old.get(holder) ?? [] { if was[k].kind == .Trait { new.is_required = true } }
                 }
                 out.items.push(move new)
             },
         }
     }
-    for i in 0..base.symbols.len() { if left.contains(i) { out.items.push(item(.Removed, base.symbols[i], base.symbols[i].signature, "", "")) } }
+    for i in 0..was.len() { if left.contains(i) { out.items.push(item(.Removed, was[i], was[i].signature, "", "")) } }
     out.items.retain { i => bsafe.index.is_indexable(i.file_path) }
     out.items.sort_by { a, b =>
         let c = std.text.cmp(a.file_path, b.file_path)

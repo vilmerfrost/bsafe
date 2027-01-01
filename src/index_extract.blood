@@ -74,6 +74,10 @@ priv struct Ctx {
     /// Up to this token the members of an exported type are in a signature. A type inside of it, as in broken code, is not read
     /// again, so that the time stays in proportion to the length.
     shown_to: u64 = 0,
+    /// Up to this token the head of a declaration was looked through: see `ahead`.
+    read_to: u64 = 0,
+    /// The `function` or `class` in `export default (function f() {})` that `read_js_default` has added already.
+    taken: Option<u64> = .None,
     /// What the lists of a TypeScript or JavaScript file export, by the name in the file.
     listed: Map<str, Listed> = Map.new(),
 }
@@ -316,22 +320,26 @@ priv fn ordered_members(code: Code, open: u64, lang: IndexLang) -> Vec<str> {
     [r.1.clone() for r in rows]
 }
 
+/// Words before the name of a member. Those in `MEMBER_KINDS` tell two members with one name apart.
+const MEMBER_WORDS: [str; 9] = ["readonly", "get", "set", "static", "public", "protected", "private", "abstract", "accessor"]
+const MEMBER_KINDS: [str; 3] = ["get", "set", "static"]
+
 /// What the member that begins at `at` is called. The kind stands first, so that no name looks like another kind: `call:`, `new:`,
 /// `idx:` and the type of the key for an index signature, `comp:` and the tokens of a computed name, or `prop:` and the name, which
-/// is the same for `a`, `'a'` and `['a']`, and for `0` and `[0]`. `get` and `set` belong to the kind. Members with one key are
-/// overloads. The text of a string is in it, so it is for the order only and never shown.
+/// is the same for `a`, `'a'`, `['a']` and `'\x61'`, and for `0` and `[0]`. `get`, `set` and `static` belong to the kind. Members with
+/// one key are overloads. The text of a string is in it, so it is for the order only and never shown.
 priv fn member_key(code: Code, at: u64) -> str {
     let k = at
     let access = ""
-    while is_any(code, k, ["readonly", "get", "set"]) && !code.toks[std.num.min(k + 1, code.toks.len() - 1)].first && (is_kind(code, k + 1, .Word) || is_kind(code, k + 1, .Text) || is_kind(code, k + 1, .Number) || is_mark(code, k + 1, '[')) {
-        if !is_word(code, k, "readonly") { access = " ${std.text.from_utf8_lossy(text_of(code, k))}" }
+    while is_any(code, k, MEMBER_WORDS) && !code.toks[std.num.min(k + 1, code.toks.len() - 1)].first && (is_kind(code, k + 1, .Word) || is_kind(code, k + 1, .Text) || is_kind(code, k + 1, .Number) || is_mark(code, k + 1, '[')) {
+        if is_any(code, k, MEMBER_KINDS) { access.push(" ${std.text.from_utf8_lossy(text_of(code, k))}") }
         k += 1
     }
     if is_mark(code, k, '(') || is_mark(code, k, '<') { return "call:" }
     if is_word(code, k, "new") && (is_mark(code, k + 1, '(') || is_mark(code, k + 1, '<')) { return "new:" }
-    if !is_mark(code, k, '[') || code.toks[k].mate >= code.toks.len() { return "prop$access:${std.text.from_utf8_lossy(text_of(code, k))}" }
+    if !is_mark(code, k, '[') || code.toks[k].mate >= code.toks.len() { return "prop$access:${key_text(code, k)}" }
     let close = code.toks[k].mate
-    if close == k + 2 && (is_kind(code, k + 1, .Text) || is_kind(code, k + 1, .Number)) { return "prop$access:${std.text.from_utf8_lossy(text_of(code, k + 1))}" }
+    if close == k + 2 && (is_kind(code, k + 1, .Text) || is_kind(code, k + 1, .Number)) { return "prop$access:${key_text(code, k + 1)}" }
     let index = is_kind(code, k + 1, .Word) && is_mark(code, k + 2, ':')
     let out = std.bytes.Bytes.new()
     out.push_str(if index { "idx:" } else { "comp$access:" })
@@ -339,8 +347,46 @@ priv fn member_key(code: Code, at: u64) -> str {
     std.text.from_utf8_lossy(out)
 }
 
+/// The name at `i`, with the escapes of a string read: `'f\u006fo'` is `foo`. Half of a surrogate pair stays as it is written.
+priv fn key_text(code: Code, i: u64) -> str {
+    let s = text_of(code, i)
+    if !is_kind(code, i, .Text) || std.bytes.find_byte(s, 0, s.len(), '\\') == s.len() { return std.text.from_utf8_lossy(s) }
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < s.len() {
+        if s[k] != '\\' || k + 1 == s.len() { out.push_byte(s[k]); k += 1; continue }
+        if hex_escape(s, k) is .Some(found) { out.push_str(std.text.from_scalar(found.0)); k = found.1; continue }
+        match s[k + 1] {
+            'n' => out.push_byte('\n'), 't' => out.push_byte('\t'), 'r' => out.push_byte('\r'), '0' => out.push_byte(0), 'b' => out.push_byte(8), 'v' => out.push_byte(11), 'f' => out.push_byte(12),
+            // A line that goes on.
+            '\n' => (),
+            'u' | 'x' => { out.push_byte('\\'); out.push_byte(s[k + 1]) },
+            b => out.push_byte(b),
+        }
+        k += 2
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The character that `\xXX`, `\uXXXX` or `\u{X}` at `at` stands for, and the place behind it.
+priv fn hex_escape(s: [u8], at: u64) -> Option<(u32, u64)> {
+    let n = s.len()
+    let braced = s[at + 1] == 'u' && at + 2 < n && s[at + 2] == '{'
+    let from = if braced { at + 3 } else { at + 2 }
+    let to = if braced { std.bytes.find_byte(s, from, std.num.min(from + 9, n), '}') } else if s[at + 1] == 'u' { from + 4 } else if s[at + 1] == 'x' { from + 2 } else { return .None }
+    if from == to || to > n || (braced && (to == n || s[to] != '}')) { return .None }
+    let code: u32 = 0
+    for b in s[from..to] {
+        if !std.text.is_ascii_hexdigit(b) { return .None }
+        let digit = if b <= '9' { b - '0' } else { std.text.ascii_lower(b) - 'a' + 10 }
+        code = code * 16 + digit.to_u32()
+    }
+    if code >= 0x110000 || (code >= 0xD800 && code < 0xE000) { return .None }
+    .Some((code, if braced { to + 1 } else { to }))
+}
+
 /// A signature that is too long ends with a hash of all of it, so that a change behind the cut still shows.
-priv fn whole_signature(text: str) -> str { short_text(text, MAX_SIGNATURE) }
+fn whole_signature(text: str) -> str { short_text(text, MAX_SIGNATURE) }
 
 /// `text`, or its beginning and a hash of all of it when it is longer than `max`.
 priv fn short_text(text: str, max: u64) -> str {
@@ -383,6 +429,12 @@ priv fn line_at(code: Code, i: u64) -> u64 { code.toks[std.num.min(i, code.toks.
 
 /// How far a declaration is read ahead for its body or its end. A bracket counts as one step, whatever is in it.
 const MAX_AHEAD: u64 = 2000
+
+/// How many steps a scan from `from` may take. Behind `read_to`, where no scan was before, it may go to the end, so that a head of any
+/// length is read whole. Each such scan moves `read_to` to where it ended. Before `read_to`, as in broken code, there is a limit, so that
+/// the time stays in proportion to the length.
+priv fn ahead(code: Code, from: u64, read_to: u64) -> u64 { if from >= read_to { code.toks.len() } else { MIN_AHEAD } }
+const MIN_AHEAD: u64 = 60
 
 /// Whether the line that begins at `k` goes on with the one before it.
 priv fn goes_on(code: Code, k: u64) -> bool {
@@ -843,8 +895,24 @@ priv struct Listed {
     type_only: bool = true,
 }
 
-/// How the signature of a declaration begins: `text`, and then the tokens behind `from`.
-priv struct Lead { text: str, from: u64, is_pub: bool }
+/// How the signature of a declaration begins: `text`, and then the tokens behind `from`. `value` is the first token behind the `=` of
+/// a type alias.
+priv struct Lead { text: str, from: u64, is_pub: bool, value: Option<u64> = .None }
+
+/// Whether the statement before `k` ends there.
+priv fn ends_here(code: Code, k: u64) -> bool { k >= code.toks.len() || is_mark(code, k, ';') || (code.toks[k].first && !goes_on(code, k)) }
+
+/// The first token inside of the brackets around all that `export default` exports, as in `export default (a)`. `at` itself for
+/// `(a) => b` and `(a)()`.
+priv fn unwrapped(code: Code, at: u64) -> u64 {
+    let k = at
+    while is_mark(code, k, '(') && code.toks[k].mate < code.toks.len() {
+        let past = code.toks[k].mate + 1
+        if !ends_here(code, past) && !(k > at && is_close(code, past)) { break }
+        k += 1
+    }
+    k
+}
 
 /// Reads the export lists at the top of a file, which may stand behind what they name. `export { a } from "m"` names nothing here.
 priv fn read_export_lists(code: Code) -> Map<str, Listed> {
@@ -853,8 +921,10 @@ priv fn read_export_lists(code: Code) -> Map<str, Listed> {
     let k: u64 = 0
     while k < n {
         if is_word(code, k, "export") && !(k > 0 && is_mark(code, k - 1, '.')) {
-            let ends = k + 3 >= n || is_mark(code, k + 3, ';') || (code.toks[k + 3].first && !goes_on(code, k + 3))
-            if is_word(code, k + 1, "default") && is_kind(code, k + 2, .Word) && ends { add_listed(mut out, code, k + 2, "default", false) }
+            if is_word(code, k + 1, "default") {
+                let at = unwrapped(code, k + 2)
+                if is_kind(code, at, .Word) && (ends_here(code, at + 1) || (at > k + 2 && is_close(code, at + 1))) { add_listed(mut out, code, at, "default", false) }
+            }
             let typed = is_word(code, k + 1, "type")
             let open = if typed { k + 2 } else { k + 1 }
             if is_mark(code, open, '{') && code.toks[open].mate < n { read_export_list(mut out, code, open, typed) }
@@ -926,6 +996,10 @@ priv fn leads_export(code: Code, k: u64) -> bool {
 
 priv fn read_js(mut c: Ctx, code: Code) {
     c.listed = read_export_lists(code)
+    // A Vue file has several scripts, each with tokens of its own.
+    c.shown_to = 0
+    c.read_to = 0
+    c.taken = .None
     let skip = std.u64.MAX
     for i in 0..code.toks.len() {
         close_scopes(mut c, i)
@@ -990,55 +1064,63 @@ priv fn add_js_import(mut c: Ctx, target: [u8], move alias: str, line: u64) {
 }
 
 /// What follows the type parameters at `i`: `<T extends (x: A) => B = C>`. `i` itself when they do not end.
-priv fn over_types(code: Code, i: u64) -> u64 {
+priv fn over_types(code: Code, i: u64, mut read_to: u64) -> u64 {
     let depth: u64 = 0
     let k = i
-    let limit = std.num.min(i + 300, code.toks.len())
-    while k < limit {
+    let past = i
+    for _ in 0..ahead(code, i, read_to) {
+        if k >= code.toks.len() || is_mark(code, k, ';') || is_close(code, k) { break }
         if is_arrow(code, k) { k += 2; continue }
-        if is_mark(code, k, ';') || is_close(code, k) { return i }
         if is_mark(code, k, '<') { depth += 1 }
-        if is_mark(code, k, '>') { depth -= 1; if depth == 0 { return k + 1 } }
+        if is_mark(code, k, '>') { depth -= 1; if depth == 0 { past = k + 1; break } }
         k = over(code, k)
     }
-    i
+    read_to = std.num.max(read_to, k)
+    past
+}
+
+/// Whether the line at `k` begins a declaration, so that the head before it has no end.
+priv fn begins_next(code: Code, k: u64) -> bool {
+    code.toks[k].first && is_any(code, k, ["interface", "enum", "class", "function", "export"]) && !is_word(code, k - 1, "extends")
 }
 
 /// The `{` of a class, an interface or an enum whose head goes on at `from`. The one in `extends Base<{ id: string }>` is not it,
 /// unless that `<` never closes. A line that begins the next declaration ends a head without a body.
-priv fn js_type_body(code: Code, from: u64) -> Option<u64> {
+priv fn js_type_body(code: Code, from: u64, mut read_to: u64) -> Option<u64> {
     let angles: u64 = 0
     let inside: Option<u64> = .None
     let k = from
-    for _ in 0..MAX_AHEAD {
-        if k >= code.toks.len() || is_mark(code, k, ';') || is_close(code, k) { break }
-        if code.toks[k].first && is_any(code, k, ["interface", "enum", "class", "function", "export"]) && !is_word(code, k - 1, "extends") { break }
-        if angles == 0 && is_mark(code, k, '=') { return .None }
+    for _ in 0..ahead(code, from, read_to) {
+        if k >= code.toks.len() || is_mark(code, k, ';') || is_close(code, k) || (angles == 0 && is_mark(code, k, '=')) { break }
+        if begins_next(code, k) { break }
         if is_arrow(code, k) { k += 2; continue }
         if is_mark(code, k, '<') { angles += 1 }
         if is_mark(code, k, '>') && angles > 0 { angles -= 1 }
         if is_mark(code, k, '{') {
-            if angles == 0 { return .Some(k) }
+            if angles == 0 { inside = .Some(k); break }
             if inside.is_none() { inside = .Some(k) }
         }
         k = over(code, k)
     }
-    inside
+    read_to = std.num.max(read_to, k)
+    if angles == 0 && is_mark(code, k, '=') { .None } else { inside }
 }
 
 /// The first token behind the `=` in `type Name<T = A> = B`, from the token after the name.
-priv fn alias_value(code: Code, from: u64) -> Option<u64> {
+priv fn alias_value(code: Code, from: u64, mut read_to: u64) -> Option<u64> {
     let angles: u64 = 0
     let k = from
-    for _ in 0..MAX_AHEAD {
-        if k >= code.toks.len() || is_mark(code, k, ';') || is_close(code, k) { break }
+    let value: Option<u64> = .None
+    for _ in 0..ahead(code, from, read_to) {
+        if k >= code.toks.len() || is_mark(code, k, ';') || is_close(code, k) || begins_next(code, k) { break }
         if is_arrow(code, k) { k += 2; continue }
-        if angles == 0 && is_mark(code, k, '=') { return .Some(k + 1) }
+        if angles == 0 && is_mark(code, k, '=') { value = .Some(k + 1); break }
         if is_mark(code, k, '<') { angles += 1 }
         if is_mark(code, k, '>') && angles > 0 { angles -= 1 }
         k = over(code, k)
     }
-    .None
+    read_to = std.num.max(read_to, k)
+    value
 }
 
 /// `statement_end` for the type that begins at `from`, at most `max` steps ahead.
@@ -1054,14 +1136,16 @@ priv fn type_end(code: Code, from: u64, max: u64) -> u64 {
 }
 
 /// The `(` of the parameters after the name `i` of a declaration.
-priv fn js_open(code: Code, i: u64) -> Option<u64> {
-    let k = if is_mark(code, i + 1, '<') { over_types(code, i + 1) } else { i + 1 }
+priv fn js_open(code: Code, i: u64, mut read_to: u64) -> Option<u64> {
+    let k = if is_mark(code, i + 1, '<') { over_types(code, i + 1, mut read_to) } else { i + 1 }
     if is_mark(code, k, '(') { .Some(k) } else { .None }
 }
 
 /// The place of the declared name when a declaration begins at `i`.
 priv fn read_js_symbol(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
     let n = code.toks.len()
+    if c.taken == .Some(i) { return .Some(if is_mark(code, i + 1, '*') { i + 2 } else { i + 1 }) }
+    if is_word(code, i, "default") && leads_export(code, i) && code.toks[i].up == n { read_js_default(mut c, code, i); return .Some(i) }
     let member = !c.scopes.is_empty() && c.scopes[c.scopes.len() - 1].holder && c.scopes[c.scopes.len() - 1].body == code.toks[i].up
     let from = i
     // Nothing stands before `export`. Without that end and the limit, many of these words in a row would be read again for each.
@@ -1072,7 +1156,7 @@ priv fn read_js_symbol(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
     if member {
         let sharp = i > 0 && is_mark(code, i - 1, '#')
         if !begins && !sharp && !is_mark(code, i - 1, '*') { return .None }
-        let body: Option<u64> = if is_mark(code, i + 1, '=') { js_arrow(code, i + 2) } else { match js_open(code, i) { .Some(open) => js_body(code, over(code, open)), .None => .None } }
+        let body: Option<u64> = if is_mark(code, i + 1, '=') { js_arrow(code, i + 2, mut c.read_to) } else { match js_open(code, i, mut c.read_to) { .Some(open) => js_body(code, over(code, open), mut c.read_to), .None => .None } }
         let .Some(b) = body else { return .None }
         add_js(mut c, code, .Method, Lead { text: "", from, is_pub: !hidden && !sharp }, from, i, b)
         return .Some(i)
@@ -1080,9 +1164,10 @@ priv fn read_js_symbol(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
     if is_word(code, i, "function") {
         let name = if is_mark(code, i + 1, '*') { i + 2 } else { i + 1 }
         if !is_kind(code, name, .Word) { return .None }
-        let .Some(open) = js_open(code, name) else { return .None }
+        let .Some(open) = js_open(code, name, mut c.read_to) else { return .None }
         let lead = lead_of(c, code, from, i, name)
-        add_js(mut c, code, .Fn, move lead, from, name, js_body(code, over(code, open)) ?? statement_end(code, i))
+        let body = js_body_or_end(code, over(code, open), mut c.read_to)
+        add_js(mut c, code, .Fn, move lead, from, name, body)
         return .Some(name)
     }
     if c.is_test && is_any(code, i, ["test", "it", "describe"]) && !(i > 0 && is_mark(code, i - 1, '.')) {
@@ -1098,7 +1183,7 @@ priv fn read_js_symbol(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
     if !begins || !is_kind(code, i + 1, .Word) { return .None }
     let name = i + 1
     if is_any(code, i, ["class", "interface", "enum"]) && !is_any(code, name, ["extends", "implements"]) {
-        let .Some(b) = js_type_body(code, name + 1) else { return .None }
+        let .Some(b) = js_type_body(code, name + 1, mut c.read_to) else { return .None }
         let lead = lead_of(c, code, from, i, name)
         add_js(mut c, code, if is_word(code, i, "class") { .Class } else if is_word(code, i, "enum") { .Enum } else { .Trait }, move lead, from, name, b)
         return .Some(name)
@@ -1107,14 +1192,26 @@ priv fn read_js_symbol(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
         let lead = lead_of(c, code, from, i, name)
         // The whole of an exported type is read, once: see `shown_to`.
         let max = if lead.is_pub && from >= c.shown_to { n } else { MAX_AHEAD }
-        let end = match alias_value(code, name + 1) { .Some(value) => type_end(code, value, max), .None => statement_end(code, i) }
+        lead.value = alias_value(code, name + 1, mut c.read_to)
+        let end = match lead.value { .Some(value) => type_end(code, value, max), .None => name }
         add_js(mut c, code, .Other, move lead, from, name, end)
         return .Some(name)
     }
-    if !is_any(code, i, ["const", "let", "var"]) { return .None }
-    let value = js_value(code, name + 1) ?? return .None
+    if !is_any(code, i, ["const", "let", "var"]) || is_word(code, name, "enum") { return .None }
+    // `let a!: T` says that `a` gets its value later.
+    let past = if is_mark(code, name + 1, '!') { name + 2 } else { name + 1 }
+    let value = js_value(code, past, mut c.read_to) ?? {
+        // `declare const a: T` and `export let a: T` have a type only.
+        let alone = past >= n || code.toks[past].first || is_mark(code, past, ':') || is_mark(code, past, ';') || is_mark(code, past, ',')
+        if code.toks[i].up != n || !alone { return .None }
+        let lead = lead_of(c, code, from, i, name)
+        if !lead.is_pub && !is_word(code, i, "const") { return .None }
+        let end = type_end(code, name, if lead.is_pub && from >= c.shown_to { n } else { MIN_AHEAD })
+        add_js(mut c, code, .Const, move lead, from, name, end)
+        return .Some(name)
+    }
     let lead = lead_of(c, code, from, i, name)
-    if js_arrow(code, value) is .Some(b) { add_js(mut c, code, .Fn, move lead, from, name, b); return .Some(name) }
+    if js_arrow(code, value, mut c.read_to) is .Some(b) { add_js(mut c, code, .Fn, move lead, from, name, b); return .Some(name) }
     if code.toks[i].up == n && (lead.is_pub || is_word(code, i, "const")) {
         let full = qualified(c, std.text.from_utf8_lossy(text_of(code, name)))
         add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, name)), move full, .Const, code.toks[from].line, line_at(code, statement_end(code, i)), cut_text("${lead.text}${signature(code, lead.from, value)}", MAX_SIGNATURE), lead.is_pub)
@@ -1122,78 +1219,141 @@ priv fn read_js_symbol(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
     .Some(name)
 }
 
-/// The `{` of a type alias that is one object type and nothing else, as in `type A = { a: B }`. `stop` is the end of the alias.
-priv fn alias_object(code: Code, name: u64, stop: u64) -> Option<u64> {
-    let .Some(value) = alias_value(code, name + 1) else { return .None }
-    let open = if is_mark(code, value, '|') || is_mark(code, value, '&') { value + 1 } else { value }
-    if is_mark(code, open, '{') && code.toks[open].mate + 1 == stop { .Some(open) } else { .None }
+/// `export default` at `i` before a function or a class that has no name or stands in brackets: `export default (a) => b` and
+/// `export default (function f() {})`. Without a name it is called `default`. `read_js_symbol` finds the other ones by itself.
+priv fn read_js_default(mut c: Ctx, code: Code, i: u64) {
+    let at = unwrapped(code, i + 1)
+    let k = if is_any(code, at, ["async", "abstract"]) { at + 1 } else { at }
+    let own = if is_mark(code, k + 1, '*') { k + 2 } else { k + 1 }
+    let is_class = is_word(code, k, "class")
+    let is_function = is_word(code, k, "function")
+    let named = (is_class || is_function) && is_kind(code, own, .Word) && !is_any(code, own, ["extends", "implements"])
+    if named && at == i + 1 { return }
+    let before = if named { own } else { own - 1 }
+    let body: Option<u64> = if is_class { js_type_body(code, before + 1, mut c.read_to) }
+        else if is_function { match js_open(code, before, mut c.read_to) { .Some(open) => .Some(js_body_or_end(code, over(code, open), mut c.read_to)), .None => .None } }
+        else { js_arrow(code, at, mut c.read_to) }
+    let .Some(b) = body else { return }
+    // `(function f() {}())` exports what `f` gives.
+    let past = if is_mark(code, b, '{') { over(code, b) } else { b + 1 }
+    if at > i + 1 && !is_close(code, past) && !is_any(code, past, ["as", "satisfies"]) { return }
+    add_js(mut c, code, if is_class { .Class } else { .Fn }, Lead { text: "export default ", from: at, is_pub: true }, i - 1, if named { own } else { i }, b)
+    if named { c.taken = .Some(k) }
+}
+
+/// The value of a type alias and its `{`, when it is one object type and nothing else, as in `type A = { a: B }` and `type A = ({ a: B })`.
+/// `stop` is the end of the alias.
+priv fn alias_object(code: Code, lead: Lead, stop: u64) -> Option<(u64, u64)> {
+    let .Some(value) = lead.value else { return .None }
+    let (open, end) = (value, stop)
+    loop {
+        if is_mark(code, open, '|') || is_mark(code, open, '&') { open += 1 }
+        if !is_mark(code, open, '(') || code.toks[open].mate + 1 != end { break }
+        end = code.toks[open].mate
+        open += 1
+    }
+    if is_mark(code, open, '{') && code.toks[open].mate + 1 == end { .Some((value, open)) } else { .None }
+}
+
+/// Whether the class at `name` has no code: `declare class A`, and each class of a `.d.ts` file. Its members are no symbols then.
+priv fn is_ambient(c: Ctx, code: Code, from: u64, name: u64) -> bool {
+    for k in from..name { if is_word(code, k, "declare") { return true } }
+    for end in [".d.ts", ".d.mts", ".d.cts"] { if c.path.ends_with(end) { return true } }
+    false
 }
 
 /// `b` is the bracket of the body, or the last token when there is none. `from` is the first token of the declaration.
 priv fn add_js(mut c: Ctx, code: Code, kind: SymbolKind, move lead: Lead, from: u64, name: u64, b: u64) {
     let braced = is_mark(code, b, '{')
     let end = if braced { code.toks[b].mate } else { b }
+    let plain = is_word(code, lead.from, "function") || (name > 0 && is_word(code, name - 1, "function"))
+    // No function stands in one without a body. In broken code such scopes would stand in each other, with ever longer names.
+    while kind == .Fn && plain && !braced && !c.scopes.is_empty() && !is_mark(code, c.scopes[c.scopes.len() - 1].body, '{') { c.scopes.truncate(c.scopes.len() - 1) }
     let full = qualified(c, std.text.from_utf8_lossy(text_of(code, name)))
-    let shown = if braced { b } else { std.num.min(b + 1, name + 40) }
+    // Behind a function without a body stands no code.
+    let shown = if braced { b } else if kind == .Fn && plain { b + 1 } else { std.num.min(b + 1, name + 40) }
     // Others rely on the members of an exported interface or type, and no symbol of their own stands for them.
-    let typed = lead.is_pub && (kind == .Trait || kind == .Other) && from >= c.shown_to
+    let whole = kind == .Trait || kind == .Other || kind == .Const || (kind == .Class && is_ambient(c, code, from, name))
+    let typed = lead.is_pub && whole && from >= c.shown_to
     let stop = if is_mark(code, b, ';') { b } else { b + 1 }
-    let object: Option<u64> = if !typed { .None } else if kind == .Trait { .Some(b) } else { alias_object(code, name, stop) }
+    // Where the head ends, and the `{` of the members.
+    let object: Option<(u64, u64)> = if !typed || kind == .Const { .None } else if kind == .Other { alias_object(code, lead, stop) } else { .Some((b, b)) }
     let text = if !typed { cut_text("${lead.text}${signature(code, lead.from, shown)}", MAX_SIGNATURE) }
-        else if object is .Some(open) { with_members("${lead.text}${type_text(code, lead.from, open, c.lang)}", ordered_members(code, open, c.lang)) }
+        else if object is .Some(found) { with_members("${lead.text}${type_text(code, lead.from, found.0, c.lang)}", ordered_members(code, found.1, c.lang)) }
         else { whole_signature("${lead.text}${type_text(code, lead.from, stop, c.lang)}") }
     if typed { c.shown_to = end + 1 }
     add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, name)), full.clone(), kind, code.toks[from].line, line_at(code, end), move text, lead.is_pub)
-    if kind != .Other { open_scope(mut c, move full, kind == .Class || kind == .Trait || kind == .Enum, b, end) }
+    if kind != .Other && kind != .Const { open_scope(mut c, move full, kind == .Class || kind == .Trait || kind == .Enum, b, end) }
 }
 
 /// The first token of the value in `x = 1` and `x: T = 1`, from the token after the name.
-priv fn js_value(code: Code, from: u64) -> Option<u64> {
+priv fn js_value(code: Code, from: u64, mut read_to: u64) -> Option<u64> {
     let k = from
     if !is_mark(code, k, '=') && !is_mark(code, k, ':') { return .None }
-    while k < code.toks.len() {
+    let value: Option<u64> = .None
+    for _ in 0..ahead(code, from, read_to) {
+        if k >= code.toks.len() || is_mark(code, k, ';') || is_close(code, k) { break }
         if is_arrow(code, k) { k += 2; continue }
-        if is_mark(code, k, '=') { return .Some(k + 1) }
-        if is_mark(code, k, ';') || is_close(code, k) || (code.toks[k].first && is_kind(code, k, .Word)) { return .None }
+        if is_mark(code, k, '=') { value = .Some(k + 1); break }
+        if code.toks[k].first && is_kind(code, k, .Word) && !type_goes_on(code, k, false) { break }
         k = over(code, k)
     }
-    .None
+    read_to = std.num.max(read_to, k)
+    value
 }
 
 /// The body of `(a) => ..`, `a => ..` and `function (a) {..}` at `from`, also inside one wrapper: `useMemo(() => ..)`.
-priv fn js_arrow(code: Code, from: u64) -> Option<u64> {
+priv fn js_arrow(code: Code, from: u64, mut read_to: u64) -> Option<u64> {
     let k = if is_word(code, from, "async") { from + 1 } else { from }
     if is_word(code, k, "function") {
-        while k < code.toks.len() && !is_mark(code, k, '(') { if is_mark(code, k, '{') { return .None }; k += 1 }
-        return if k < code.toks.len() { js_body(code, over(code, k)) } else { .None }
+        if is_mark(code, k + 1, '*') { k += 1 }
+        if is_kind(code, k + 1, .Word) { k += 1 }
+        let .Some(open) = js_open(code, k, mut read_to) else { return .None }
+        return js_body(code, over(code, open), mut read_to)
     }
-    if is_mark(code, k, '<') { k = over_types(code, k) }
+    if is_mark(code, k, '<') { k = over_types(code, k, mut read_to) }
     if is_mark(code, k, '(') { k = over(code, k) } else if is_kind(code, k, .Word) { k += 1 } else { return .None }
     if is_mark(code, k, ':') {
-        let limit = std.num.min(k + 40, code.toks.len())
-        while k < limit && !is_arrow(code, k) { if is_mark(code, k, ';') || is_close(code, k) { return .None }; k = over(code, k) }
+        for _ in 0..ahead(code, k, read_to) {
+            if k >= code.toks.len() || is_arrow(code, k) || is_mark(code, k, ';') || is_close(code, k) { break }
+            k = over(code, k)
+        }
+        read_to = std.num.max(read_to, k)
     }
     if !is_arrow(code, k) || k + 2 >= code.toks.len() { return .None }
     if is_mark(code, k + 2, '{') { .Some(k + 2) } else { .Some(statement_end(code, k + 2)) }
 }
 
 /// The `{` of a body after the parameters, past a return type such as `: { a: string }`.
-priv fn js_body(code: Code, from: u64) -> Option<u64> {
-    if is_mark(code, from, '{') { return .Some(from) }
-    if !is_mark(code, from, ':') { return .None }
+priv fn js_body(code: Code, from: u64, mut read_to: u64) -> Option<u64> {
+    let at = js_head_end(code, from, mut read_to)
+    if is_mark(code, at, '{') { .Some(at) } else { .None }
+}
+
+/// The `{` of the body, as `js_body` finds it, or the last token of a function that has none.
+priv fn js_body_or_end(code: Code, from: u64, mut read_to: u64) -> u64 {
+    let at = js_head_end(code, from, mut read_to)
+    if is_mark(code, at, '{') || is_mark(code, at, ';') { at } else { at - 1 }
+}
+
+/// Where the head of a function ends whose parameters stand before `from`: at the `{` of its body, at `;`, or at what follows.
+priv fn js_head_end(code: Code, from: u64, mut read_to: u64) -> u64 {
+    if !is_mark(code, from, ':') { return from }
     let k = from + 1
-    let limit = std.num.min(from + 60, code.toks.len())
-    while k < limit {
-        if is_mark(code, k, ';') { return .None }
+    for _ in 0..ahead(code, from, read_to) {
+        if k >= code.toks.len() { break }
+        // Most words of a type neither end the head nor begin a line.
+        if code.toks[k].kind != .Mark && !code.toks[k].first { k += 1; continue }
+        if is_mark(code, k, ';') || is_close(code, k) { break }
         if is_mark(code, k, '{') {
             let before = code.toks[k - 1]
-            let typed = is_any(code, k - 1, ["is", "extends", "asserts"]) || (before.kind == .Mark && (before.ch == ':' || before.ch == '|' || before.ch == '&' || before.ch == '<' || before.ch == ',' || (before.ch == '>' && is_arrow(code, k - 2))))
-            if !typed { return .Some(k) }
-        }
-        if is_close(code, k) { return .None }
+            let typed = is_any(code, k - 1, ["is", "extends", "asserts"]) || (before.kind == .Mark && (before.ch == ':' || before.ch == '|' || before.ch == '&' || before.ch == '<' || before.ch == ',' || before.ch == '?' || (before.ch == '>' && is_arrow(code, k - 2))))
+            if !typed { break }
+        } else if code.toks[k].first && !type_goes_on(code, k, false) { break }
         k = over(code, k)
     }
-    .None
+    read_to = std.num.max(read_to, k)
+    k
 }
 
 /// Whether the tag at `at` is `word`, such as `<script` or `</script`, and not one with a longer name.
