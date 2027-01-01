@@ -69,15 +69,17 @@ Other Blood tools link `bsafe` 0.5.0. Its public API is in [README.md](README.md
   A new shape gets a line in the exact list of its language's test, a piece in the `hostile text` test, and its words in the
   `any order of pieces` test. Strings do not go into signatures, and names from strings go through `safe_name`.
 - `contract_diff` reads signatures, so what others rely on has to be in one. `type_parts` writes the members of a type in one way,
-  whatever the layout. `whole_signature` ends a long one with a hash, made after the strings are hidden. Give it the whole text, head
-  included: what is cut before is not in the hash. `member_key` sorts the members of a TypeScript type by kind and name with a stable
-  sort, so that overloads keep their order. Its key begins with the kind (`call:`, `prop:`), or a name such as `'()'` looks like one.
+  whatever the layout. `whole_signature` ends a long one with a hash, made after the strings are hidden. Every signature of every
+  language goes through it, most by way of `signature`. Give it the whole text, head included: what is cut before is not in the hash.
+  `head_text` reads the tokens for it and keeps the time linear where heads stand in each other. Never call `cut_text` on a signature.
+  `member_key` sorts the members of a TypeScript type by kind and name with a stable sort, so that overloads keep their order. Its key begins with the kind (`call:`, `prop:`), or a name such as `'()'` looks like one.
   `key_text` reads the escapes in a quoted name.
   `type_goes_on` decides where a line break ends a member, by the rules of the compiler. `goes_on` is for statements. `shown_to` keeps
   a type inside of a type from being read twice. A `;` at the end of an item of a `pub trait` means that it has no default:
   `is_required` in `src/impact.blood` relies on it.
 - `read_export_lists` runs before the other facts of a script are read, because `export { a }` may stand before or behind `a`. `lead_of`
-  joins it with the modifiers, so that both ways to export one name give one signature. `read_js_default` reads what has no name or
+  joins it with the modifiers, so that both ways to export one name give one signature. `Listed` keeps `type` for each name on its own:
+  never one flag for all names of a declaration. `read_js_default` reads what has no name or
   stands in brackets behind `export default`, and sets `taken`, so that `read_js_symbol` does not add it again.
 - `contracts` in `src/impact.blood` joins the declarations of one name and kind in one file, where `has_order` says that their order
   counts. Methods stay apart, because `get a` and `set a` share a name.

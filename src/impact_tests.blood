@@ -483,6 +483,67 @@ test "contracts: what a list exports is public" {
     std.test.assert_eq("", compared("a.ts", "", "interface User { a: A }\nexport { User as A, User }\n")?.items[0].after, "export { User, User as A } interface User { a: A }")
 }
 
+test "contracts: each name in an export list is a type or a value on its own" {
+    for head in ["class User {}", "enum User { A }", "function User(a: A) {}", "const User: A = 1", "const User = (a: A) => a", "declare class User { a: A }"] {
+        for (a, b) in [
+            ("{ User, User as Wire }", "{ User, type User as Wire }"), ("{ User, User as Wire }", "{ type User, User as Wire }"), ("{ User, type User as Wire }", "{ type User, User as Wire }"), ("{ User, User as Wire }", "{ type User, type User as Wire }"),
+            ("{ type User, User as Wire }", "type { User, User as Wire }"), ("{ User }", "{ type User }"), ("{ User }", "type { User }"), ("{ User as A, User as B }", "{ User as A, type User as B }"), ("{ User as A, type User as B }", "{ type User as A, User as B }"),
+            ("{ User as default, User as Wire }", "{ User as default, type User as Wire }"), ("{ User as default, User }", "{ type User as default, User }"), ("{ User, User as 'a b' }", "{ User, type User as 'a b' }"),
+        ] {
+            expect_broken([("$head\nexport $a;\n", "$head\nexport $b;\n"), ("export $a;\n$head\n", "export $b;\n$head\n")])?
+        }
+        // The same, written in another way or order.
+        expect_same([
+            ("$head\nexport { type User, type User as Wire }\n", "$head\nexport type { User as Wire, User }\n"), ("$head\nexport { User, type User as Wire }\n", "$head\nexport { User }\nexport type { User as Wire }\n"),
+            ("$head\nexport { User as A, type User as B }\n", "$head\nexport { type User as B, User as A }\n"), ("$head\nexport { User, type User as Wire }\n", "export $head\nexport { type User as Wire }\n"),
+        ])?
+    }
+    // Each of two names is a declaration of its own.
+    std.test.assert_eq("", listed(compared("a.ts", "class A {}\nclass B {}\nexport { A, B }\n", "class A {}\nclass B {}\nexport { type A, B }\n")?), "Changed A a.ts:1")
+    // Others get an interface or a type as a type either way.
+    for head in ["interface User { a: A }", "type User = A"] { expect_same([("$head\nexport { User, User as Wire }\n", "$head\nexport { User, type User as Wire }\n"), ("$head\nexport { User as A, User as B }\n", "$head\nexport { type User as B, User as A }\n")])? }
+    std.test.assert_eq("", compared("a.ts", "", "class User {}\nexport { User, type User as Wire }\n")?.items[0].after, "export { User, type User as Wire } class User")
+}
+
+test "contracts: every signature that is cut ends with a hash of all of it" {
+    let long = std.text.join(["a$i: T$i" for i in 0..36u64], ", ")
+    // Two overloads that differ only far behind the 240 bytes that are shown.
+    for head in ["export declare function User", "export function User", "declare function User"] {
+        let (a, b, list) = ("$head($long, z: unknown): string;", "$head($long, z: number): number;", if head.starts_with("export") { "" } else { "export { User }\n" })
+        expect_broken([("$a\n$b\n$list", "$b\n$a\n$list"), ("$a\n$list", "$b\n$list"), ("$a\n$b\n$list", "$a\n$a\n$list")])?
+        expect_same([("$a\n$b\n$list", "const x = 1\n$a\n\n$b\n$list")])?
+    }
+    for (before, now) in [
+        ("export function User($long): A {}", "export function User($long): B {}"), ("export async function User($long): A {}", "export async function User($long): B {}"), ("export default function User($long): A {}", "export default function User($long): B {}"),
+        ("export const User = ($long, z: A) => 1", "export const User = ($long, z: B) => 1"), ("export const User = ($long): A => { f() }", "export const User = ($long): B => { f() }"), ("export const User = function ($long): A {}", "export const User = function ($long): B {}"),
+        ("export const User: F<[$long], A> = f", "export const User: F<[$long], B> = f"), ("export let User: F<[$long], A> = f", "export let User: F<[$long], B> = f"), ("export class User<$long, Z = A> {}", "export class User<$long, Z = B> {}"), ("export class User extends F<[$long], A> {}", "export class User extends F<[$long], B> {}"),
+        ("export const User: (x: A) => F<[$long], A> = (x) => x", "export const User: (x: A) => F<[$long], B> = (x) => x"),
+    ] { expect_broken([("$before\n", "$now\n")])? }
+    // Forty tokens, and less than 240 bytes.
+    let short = std.text.join(["a$i: A" for i in 0..12u64], ", ")
+    expect_broken([("export const User = ($short, z: A) => 1\n", "export const User = ($short, z: B) => 1\n")])?
+    // What an arrow function gives back is no part of its head.
+    expect_same([("export const User = ($long) => f(1)\n", "export const User = ($long) => f(2)\n")])?
+    for (path, before, now, want) in [
+        ("a.ts", "export class A { f($long): A {} }", "export class A { f($long): B {} }", "Changed A.f a.ts:1"), ("a.ts", "export class A { f = ($long): A => 1 }", "export class A { f = ($long): B => 1 }", "Changed A.f a.ts:1"),
+        ("a.ts", "export default ($long, z: A) => 1", "export default ($long, z: B) => 1", "Changed default a.ts:1"),
+        ("a.vue", "<script>\nexport function f($long): A {}\n</script>\n<script setup>\nexport function g($long): A {}\n</script>", "<script>\nexport function f($long): B {}\n</script>\n<script setup>\nexport function g($long): B {}\n</script>", "Changed a.f a.vue:2\nChanged a.g a.vue:5"),
+        ("a.py", "def f($long) -> A: pass", "def f($long) -> B: pass", "Changed a.f a.py:1"), ("a.py", "class C:\n    def f($long) -> A: pass", "class C:\n    def f($long) -> B: pass", "Changed a.C.f a.py:2"), ("a.py", "class C($long, A): pass", "class C($long, B): pass", "Changed a.C a.py:1"),
+        ("p/a.go", "package p\nfunc F($long) A {}", "package p\nfunc F($long) B {}", "Changed p.F p/a.go:2"), ("p/a.go", "package p\nfunc (s *S) F($long) A {}", "package p\nfunc (s *S) F($long) B {}", "Changed p.S.F p/a.go:2"), ("p/a.go", "package p\ntype R interface { F($long) A }", "package p\ntype R interface { F($long) B }", "Changed p.R.F p/a.go:2"),
+        ("p/a.go", "package p\nvar F func($long) A", "package p\nvar F func($long) B", "Changed p.F p/a.go:2"), ("p/a.go", "package p\ntype F func($long) A", "package p\ntype F func($long) B", "Changed p.F p/a.go:2"), ("p/a.go", "package p\ntype F[$long, Z A] struct {}", "package p\ntype F[$long, Z B] struct {}", "Changed p.F p/a.go:2"),
+        ("src/a.rs", "pub fn f($long) -> A {}", "pub fn f($long) -> B {}", "Changed a.f src/a.rs:1"), ("src/a.rs", "pub type F = fn($long) -> A;", "pub type F = fn($long) -> B;", "Changed a.F src/a.rs:1"), ("src/a.rs", "pub trait R { fn f($long) -> A; }", "pub trait R { fn f($long) -> B; }", "Changed a.R.f src/a.rs:1"),
+        ("src/a.rs", "pub trait R { fn f($long) -> A { g() } }", "pub trait R { fn f($long) -> B { g() } }", "Changed a.R.f src/a.rs:1"),
+        // A default body asks nothing new, also behind a long head. The body that goes does.
+        ("src/a.rs", "pub trait R { fn f($long) -> A; }", "pub trait R { fn f($long) -> A { g() } }", ""), ("src/a.rs", "pub trait R { fn f($long) -> A { g() } }", "pub trait R { fn f($long) -> A; }", "Changed a.R.f src/a.rs:1"),
+        ("a.h", "int f($long, A z);", "int f($long, B z);", "Changed f a.h:1"), ("a.c", "int f($long, A z) { return 1; }", "int f($long, B z) { return 1; }", "Changed f a.c:1"), ("a.c", "typedef int (*f)($long, A z);", "typedef int (*f)($long, B z);", "Changed f a.c:1"),
+        ("a.blood", "namespace a\npub fn f($long) -> A { g() }", "namespace a\npub fn f($long) -> B { g() }", "Changed a.f a.blood:2"), ("a.blood", "namespace a\npub const F: F<$long, A> = 1", "namespace a\npub const F: F<$long, B> = 1", "Changed a.F a.blood:2"),
+    ] {
+        let d = compared(path, "$before\n", "$now\n")?
+        std.test.assert_eq("$path: $now", listed(d), want)
+        for i in d.items { assert i.before.len() <= 240 && i.after.len() <= 240 && i.before != i.after }
+    }
+}
+
 test "contracts: export on a line of its own" {
     for (before, now) in [("interface User { a: number }", "interface User { a: string }"), ("type User = number", "type User = string"), ("function User(a: A) {}", "function User(a: B) {}"), ("async function User(a: A) {}", "async function User(a: B) {}"), ("class User<A> {}", "class User<B> {}"), ("const User: A = 1", "const User: B = 1"), ("enum User { A }", "const enum User { A }")] {
         for head in ["export\n", "export // public\n\n"] {

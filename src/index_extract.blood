@@ -80,6 +80,8 @@ priv struct Ctx {
     taken: Option<u64> = .None,
     /// What the lists of a TypeScript or JavaScript file export, by the name in the file.
     listed: Map<str, Listed> = Map.new(),
+    /// Up to this token the heads of declarations are in signatures, and how many bytes may still be read there again: see `head_text`.
+    signed_to: u64 = 0, spare: u64 = 0,
 }
 
 /// Reads one file. `.None` when `is_indexable` refuses the path, so that no fact of a secret file gets out. A binary file,
@@ -95,7 +97,7 @@ pub fn extract_file_facts(rel_path: str, content: [u8], size_bytes: u64, mtime_n
     let file = FileEntry { rel_path: rel_path.clone(), size_bytes, mtime_ns, content_hash: std.enc.hex_str(sum[0..16]), lang, is_test, line_count: lines }
     let binary = std.bytes.find_byte(content, 0, std.num.min(content.len(), 8192), 0) < std.num.min(content.len(), 8192)
     if binary || content.len() > MAX_SCAN_BYTES || lang == .Other { return .Some(FileFacts { file }) }
-    let c = Ctx { path: rel_path.clone(), lang, is_test, module: "", scopes: [], symbols: [], imports: [], calls: [] }
+    let c = Ctx { path: rel_path.clone(), lang, is_test, module: "", scopes: [], symbols: [], imports: [], calls: [], spare: content.len() * 4 }
     match lang {
         .Blood => read_blood(mut c, lex(content, .Blood, 1)),
         .Python => { c.module = module_path(rel_path).replace("/", "."); read_python(mut c, lex(content, .Python, 1)) },
@@ -191,10 +193,21 @@ priv fn safe_name(s: [u8]) -> str {
     cut_text(bsafe.redact.redact_bytes(trimmed[0..std.num.min(end, 4 * MAX_NAME)]), MAX_NAME)
 }
 
-/// The tokens `from..to` with single spaces. A string shows as `"…"`: it may hold a secret.
-priv fn signature(code: Code, from: u64, to: u64) -> str { spaced(code, from, to, MAX_SIGNATURE) }
+/// The tokens `from..to` as `spaced` writes them, with a hash of all of them at the end when they are too long.
+priv fn signature(mut c: Ctx, code: Code, from: u64, to: u64) -> str { whole_signature(head_text(mut c, code, from, to)) }
 
-/// `signature` with a limit of its own.
+/// The tokens `from..to`, not cut, for `whole_signature`. Heads stand in each other only when a default holds a function, or in broken
+/// code. What was read before then counts against `spare`, which is in proportion to the file. Once that is used up, such a head
+/// ends after `MAX_SIGNATURE` bytes, so that the time stays in proportion to the length.
+priv fn head_text(mut c: Ctx, code: Code, from: u64, to: u64) -> str {
+    let again = from < c.signed_to
+    let text = spaced(code, from, to, if again { std.num.max(c.spare, MAX_SIGNATURE) } else { std.u64.MAX })
+    if again { c.spare -= std.num.min(c.spare, text.len()) }
+    c.signed_to = std.num.max(c.signed_to, to)
+    text
+}
+
+/// The tokens `from..to` with single spaces, at most `max` bytes. A string shows as `"…"`: it may hold a secret.
 priv fn spaced(code: Code, from: u64, to: u64, max: u64) -> str {
     let out = std.bytes.Bytes.new()
     let k = from
@@ -629,7 +642,8 @@ priv fn read_route(mut c: Ctx, code: Code, start: u64, i: u64, arg: u64) {
     if !declares { add_call(mut c, move path, line, .Route); return }
     let full = "${std.text.ascii_upper_str(std.text.from_utf8_lossy(text_of(code, i)))} $path"
     let open = code.toks[arg].up
-    add_symbol(mut c, move path, full.clone(), .Route, line, line_at(code, code.toks[open].mate), signature(code, start, arg + 1), true)
+    let text = signature(mut c, code, start, arg + 1)
+    add_symbol(mut c, move path, full.clone(), .Route, line, line_at(code, code.toks[open].mate), move text, true)
     // The last argument handles the request when it is a name.
     let last = std.num.min(code.toks[open].mate, code.toks.len()) - 1
     if last > arg && is_kind(code, last, .Word) {
@@ -694,7 +708,8 @@ priv fn read_blood_symbol(mut c: Ctx, code: Code, i: u64) -> bool {
         let name = safe_name(text_of(code, i + 1))
         let body = blood_body(code, i + 2) ?? i + 1
         let full = qualified(c, name)
-        add_symbol(mut c, move name, full.clone(), .Test, t.line, line_at(code, code.toks[body].mate), signature(code, i, i + 2), false)
+        let text = signature(mut c, code, i, i + 2)
+        add_symbol(mut c, move name, full.clone(), .Test, t.line, line_at(code, code.toks[body].mate), move text, false)
         open_scope(mut c, move full, false, body, code.toks[body].mate)
         return true
     }
@@ -728,7 +743,8 @@ priv fn read_blood_symbol(mut c: Ctx, code: Code, i: u64) -> bool {
     let full = qualified(c, chain_text(code, i + 1, last))
     let is_pub = false
     for k in from..i { if is_word(code, k, "pub") { is_pub = true } }
-    add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, last)), full.clone(), kind, code.toks[from].line, line_at(code, end), signature(code, from, body ?? end + 1), is_pub)
+    let text = signature(mut c, code, from, body ?? end + 1)
+    add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, last)), full.clone(), kind, code.toks[from].line, line_at(code, end), move text, is_pub)
     if body is .Some(b) { open_scope(mut c, move full, kind == .Trait, b, end) }
     true
 }
@@ -775,7 +791,8 @@ priv fn read_python(mut c: Ctx, code: Code) {
                     let name = std.text.from_utf8_lossy(text_of(code, i))
                     let full = qualified(c, name)
                     let is_pub = !name.starts_with("_")
-                    add_symbol(mut c, move name, move full, .Const, t.line, line_at(code, end), signature(code, i, end + 1), is_pub)
+                    let text = signature(mut c, code, i, end + 1)
+                    add_symbol(mut c, move name, move full, .Const, t.line, line_at(code, end), move text, is_pub)
                 }
                 route = .None
                 decorated = .None
@@ -830,12 +847,14 @@ priv fn read_python_block(mut c: Ctx, code: Code, i: u64, at: u64, from: u64, ro
     let in_class = !c.scopes.is_empty() && c.scopes[c.scopes.len() - 1].holder
     let kind: SymbolKind = if is_class { .Class } else if name.starts_with("test_") { .Test } else if in_class { .Method } else { .Fn }
     let row = c.symbols.len()
-    add_symbol(mut c, name.clone(), full.clone(), kind, code.toks[from].line, code.toks[at].line, signature(code, i, colon), !name.starts_with("_"))
+    let text = signature(mut c, code, i, colon)
+    add_symbol(mut c, name.clone(), full.clone(), kind, code.toks[from].line, code.toks[at].line, move text, !name.starts_with("_"))
     if route is .Some(at_path) {
         let path = safe_name(text_of(code, at_path))
         let verb = std.text.ascii_upper_str(std.text.from_utf8_lossy(text_of(code, at_path - 2)))
         let label = "$verb $path"
-        add_symbol(mut c, move path, label.clone(), .Route, code.toks[from].line, code.toks[at].line, signature(code, from, at_path + 1), true)
+        let text = signature(mut c, code, from, at_path + 1)
+        add_symbol(mut c, move path, label.clone(), .Route, code.toks[from].line, code.toks[at].line, move text, true)
         c.calls.push(CallEdge { file_path: c.path.clone(), caller_sym: label, callee_name: full.clone(), line: code.toks[at].line, edge_kind: .Route })
     }
     c.scopes.push(Scope { name: full, holder: is_class, body: n, end: n, col: code.toks[i].col, row, rows: c.symbols.len() - row })
@@ -891,13 +910,16 @@ priv struct Listed {
     plain: bool = false, standard: bool = false,
     /// The other names it has for others, as `a as b`. Once the file is read through, the only text here is short and has all of them.
     others: Vec<str> = [],
-    /// Each list says `type`. Then a class is no value for others.
-    type_only: bool = true,
+    /// The same, with `type` before each name that is exported as a type only: `type a as b`.
+    marked: Vec<str> = [],
+    /// Whether its own name, `default` or one of `others` is exported without `type`. Each name stands for itself: a class that is a
+    /// type under one name may be a value under the next.
+    plain_value: bool = false, standard_value: bool = false, other_value: bool = false,
 }
 
 /// How the signature of a declaration begins: `text`, and then the tokens behind `from`. `value` is the first token behind the `=` of
-/// a type alias.
-priv struct Lead { text: str, from: u64, is_pub: bool, value: Option<u64> = .None }
+/// a type alias, and `head` the first one behind the `=>` of an arrow function.
+priv struct Lead { text: str, from: u64, is_pub: bool, value: Option<u64> = .None, head: u64 = 0 }
 
 /// Whether the statement before `k` ends there.
 priv fn ends_here(code: Code, k: u64) -> bool { k >= code.toks.len() || is_mark(code, k, ';') || (code.toks[k].first && !goes_on(code, k)) }
@@ -932,11 +954,18 @@ priv fn read_export_lists(code: Code) -> Map<str, Listed> {
         k = over(code, k)
     }
     out.for_each_mut { _, mut one =>
-        one.others.sort()
-        one.others.dedup()
-        if !one.others.is_empty() { one.others = [short_text(std.text.join(one.others, ", "), 100)] }
+        one.others = one_text(one.others.clone())
+        one.marked = one_text(one.marked.clone())
     }
     out
+}
+
+/// All of `names` in one short text, in order.
+priv fn one_text(move names: Vec<str>) -> Vec<str> {
+    if names.is_empty() { return [] }
+    names.sort()
+    names.dedup()
+    [short_text(std.text.join(names, ", "), 100)]
 }
 
 /// The names in the `{ }` at `open`. A name for others may be a string, which is not shown.
@@ -961,13 +990,23 @@ priv fn add_listed(mut out: Map<str, Listed>, code: Code, name: u64, other: str,
     let text = std.text.from_utf8_lossy(text_of(code, name))
     let at = out.ensure(text.clone(), Listed {})
     out.with_value_mut(at) { mut one =>
-        if !type_only { one.type_only = false }
-        if other.is_empty() || other == text { one.plain = true } else if other == "default" { one.standard = true } else { one.others.push("$text as $other") }
+        if other.is_empty() || other == text {
+            one.plain = true
+            if !type_only { one.plain_value = true }
+        } else if other == "default" {
+            one.standard = true
+            if !type_only { one.standard_value = true }
+        } else {
+            one.others.push("$text as $other")
+            one.marked.push(if type_only { "type $text as $other" } else { "$text as $other" })
+            if !type_only { one.other_value = true }
+        }
     }
 }
 
 /// Joins what the modifiers `from..i` of a declaration say about its export with the lists of the file. `export { A }` behind
-/// `interface A` gives the same text as `export interface A`. Only what stands at the top can be meant by a list.
+/// `interface A` gives the same text as `export interface A`. Only what stands at the top can be meant by a list. `type` says nothing
+/// new of an interface or a type. Of anything else it stands once in front when all names have it, and before its own names otherwise.
 priv fn lead_of(c: Ctx, code: Code, from: u64, i: u64, name: u64) -> Lead {
     let (inline, standard) = (false, false)
     for k in from..i { if is_word(code, k, "export") { inline = true }; if is_word(code, k, "default") { standard = true } }
@@ -978,13 +1017,17 @@ priv fn lead_of(c: Ctx, code: Code, from: u64, i: u64, name: u64) -> Lead {
     let past = from
     while is_any(code, past, ["export", "default"]) { past += 1 }
     let plain = one.plain || (inline && !standard)
+    let plain_value = one.plain_value || (inline && !standard)
+    let standard_value = one.standard_value || (inline && standard)
     let standard = one.standard || (inline && standard)
-    let keyword = if one.type_only && !inline && !is_any(code, i, ["interface", "type"]) { "export type" } else { "export" }
+    let has_value = !is_any(code, i, ["interface", "type"])
+    let mixed = has_value && (plain_value || standard_value || one.other_value)
+    let keyword = if has_value && !mixed { "export type" } else { "export" }
     if one.others.is_empty() && plain != standard { return Lead { text: if plain { "$keyword " } else { "$keyword default " }, from: past, is_pub: true } }
     let names: Vec<str> = []
-    if plain { names.push(text.clone()) }
-    if standard { names.push("$text as default") }
-    for other in one.others { names.push(other.clone()) }
+    if plain { names.push(if mixed && !plain_value { "type $text" } else { text.clone() }) }
+    if standard { names.push(if mixed && !standard_value { "type $text as default" } else { "$text as default" }) }
+    for other in if mixed { one.marked.clone() } else { one.others.clone() } { names.push(other.clone()) }
     Lead { text: "$keyword { ${std.text.join(names, ", ")} } ", from: past, is_pub: true }
 }
 
@@ -999,6 +1042,7 @@ priv fn read_js(mut c: Ctx, code: Code) {
     // A Vue file has several scripts, each with tokens of its own.
     c.shown_to = 0
     c.read_to = 0
+    c.signed_to = 0
     c.taken = .None
     let skip = std.u64.MAX
     for i in 0..code.toks.len() {
@@ -1156,9 +1200,9 @@ priv fn read_js_symbol(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
     if member {
         let sharp = i > 0 && is_mark(code, i - 1, '#')
         if !begins && !sharp && !is_mark(code, i - 1, '*') { return .None }
-        let body: Option<u64> = if is_mark(code, i + 1, '=') { js_arrow(code, i + 2, mut c.read_to) } else { match js_open(code, i, mut c.read_to) { .Some(open) => js_body(code, over(code, open), mut c.read_to), .None => .None } }
-        let .Some(b) = body else { return .None }
-        add_js(mut c, code, .Method, Lead { text: "", from, is_pub: !hidden && !sharp }, from, i, b)
+        let body: Option<(u64, u64)> = if is_mark(code, i + 1, '=') { js_arrow(code, i + 2, mut c.read_to) } else { match js_open(code, i, mut c.read_to) { .Some(open) => js_body(code, over(code, open), mut c.read_to), .None => .None } }
+        let .Some(found) = body else { return .None }
+        add_js(mut c, code, .Method, Lead { text: "", from, is_pub: !hidden && !sharp, head: found.1 }, from, i, found.0)
         return .Some(i)
     }
     if is_word(code, i, "function") {
@@ -1176,7 +1220,8 @@ priv fn read_js_symbol(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
         let name = safe_name(text_of(code, open + 1))
         let full = qualified(c, name)
         let end = code.toks[open].mate
-        add_symbol(mut c, move name, full.clone(), .Test, code.toks[i].line, line_at(code, end), signature(code, i, open + 2), false)
+        let text = signature(mut c, code, i, open + 2)
+        add_symbol(mut c, move name, full.clone(), .Test, code.toks[i].line, line_at(code, end), move text, false)
         open_scope(mut c, move full, false, open, end)
         return .Some(open - 1)
     }
@@ -1211,10 +1256,11 @@ priv fn read_js_symbol(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
         return .Some(name)
     }
     let lead = lead_of(c, code, from, i, name)
-    if js_arrow(code, value, mut c.read_to) is .Some(b) { add_js(mut c, code, .Fn, move lead, from, name, b); return .Some(name) }
+    if js_arrow(code, value, mut c.read_to) is .Some(found) { lead.head = found.1; add_js(mut c, code, .Fn, move lead, from, name, found.0); return .Some(name) }
     if code.toks[i].up == n && (lead.is_pub || is_word(code, i, "const")) {
         let full = qualified(c, std.text.from_utf8_lossy(text_of(code, name)))
-        add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, name)), move full, .Const, code.toks[from].line, line_at(code, statement_end(code, i)), cut_text("${lead.text}${signature(code, lead.from, value)}", MAX_SIGNATURE), lead.is_pub)
+        let text = whole_signature("${lead.text}${head_text(mut c, code, lead.from, value)}")
+        add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, name)), move full, .Const, code.toks[from].line, line_at(code, statement_end(code, i)), move text, lead.is_pub)
     }
     .Some(name)
 }
@@ -1230,14 +1276,15 @@ priv fn read_js_default(mut c: Ctx, code: Code, i: u64) {
     let named = (is_class || is_function) && is_kind(code, own, .Word) && !is_any(code, own, ["extends", "implements"])
     if named && at == i + 1 { return }
     let before = if named { own } else { own - 1 }
+    let head: u64 = 0
     let body: Option<u64> = if is_class { js_type_body(code, before + 1, mut c.read_to) }
         else if is_function { match js_open(code, before, mut c.read_to) { .Some(open) => .Some(js_body_or_end(code, over(code, open), mut c.read_to)), .None => .None } }
-        else { js_arrow(code, at, mut c.read_to) }
+        else { match js_arrow(code, at, mut c.read_to) { .Some(found) => { head = found.1; .Some(found.0) }, .None => .None } }
     let .Some(b) = body else { return }
     // `(function f() {}())` exports what `f` gives.
     let past = if is_mark(code, b, '{') { over(code, b) } else { b + 1 }
     if at > i + 1 && !is_close(code, past) && !is_any(code, past, ["as", "satisfies"]) { return }
-    add_js(mut c, code, if is_class { .Class } else { .Fn }, Lead { text: "export default ", from: at, is_pub: true }, i - 1, if named { own } else { i }, b)
+    add_js(mut c, code, if is_class { .Class } else { .Fn }, Lead { text: "export default ", from: at, is_pub: true, head }, i - 1, if named { own } else { i }, b)
     if named { c.taken = .Some(k) }
 }
 
@@ -1270,15 +1317,15 @@ priv fn add_js(mut c: Ctx, code: Code, kind: SymbolKind, move lead: Lead, from: 
     // No function stands in one without a body. In broken code such scopes would stand in each other, with ever longer names.
     while kind == .Fn && plain && !braced && !c.scopes.is_empty() && !is_mark(code, c.scopes[c.scopes.len() - 1].body, '{') { c.scopes.truncate(c.scopes.len() - 1) }
     let full = qualified(c, std.text.from_utf8_lossy(text_of(code, name)))
-    // Behind a function without a body stands no code.
-    let shown = if braced { b } else if kind == .Fn && plain { b + 1 } else { std.num.min(b + 1, name + 40) }
+    // Behind a function without a body stands no code. Of an arrow function the whole head counts, and the value only when it stands near.
+    let shown = if braced { b } else if kind == .Fn && plain { b + 1 } else { std.num.max(lead.head, std.num.min(b + 1, name + 40)) }
     // Others rely on the members of an exported interface or type, and no symbol of their own stands for them.
     let whole = kind == .Trait || kind == .Other || kind == .Const || (kind == .Class && is_ambient(c, code, from, name))
     let typed = lead.is_pub && whole && from >= c.shown_to
     let stop = if is_mark(code, b, ';') { b } else { b + 1 }
     // Where the head ends, and the `{` of the members.
     let object: Option<(u64, u64)> = if !typed || kind == .Const { .None } else if kind == .Other { alias_object(code, lead, stop) } else { .Some((b, b)) }
-    let text = if !typed { cut_text("${lead.text}${signature(code, lead.from, shown)}", MAX_SIGNATURE) }
+    let text = if !typed { whole_signature("${lead.text}${head_text(mut c, code, lead.from, shown)}") }
         else if object is .Some(found) { with_members("${lead.text}${type_text(code, lead.from, found.0, c.lang)}", ordered_members(code, found.1, c.lang)) }
         else { whole_signature("${lead.text}${type_text(code, lead.from, stop, c.lang)}") }
     if typed { c.shown_to = end + 1 }
@@ -1302,8 +1349,9 @@ priv fn js_value(code: Code, from: u64, mut read_to: u64) -> Option<u64> {
     value
 }
 
-/// The body of `(a) => ..`, `a => ..` and `function (a) {..}` at `from`, also inside one wrapper: `useMemo(() => ..)`.
-priv fn js_arrow(code: Code, from: u64, mut read_to: u64) -> Option<u64> {
+/// The body of `(a) => ..`, `a => ..` and `function (a) {..}` at `from`, and the first token behind the head. Without a `{` the body is
+/// the last token of the value.
+priv fn js_arrow(code: Code, from: u64, mut read_to: u64) -> Option<(u64, u64)> {
     let k = if is_word(code, from, "async") { from + 1 } else { from }
     if is_word(code, k, "function") {
         if is_mark(code, k + 1, '*') { k += 1 }
@@ -1321,13 +1369,13 @@ priv fn js_arrow(code: Code, from: u64, mut read_to: u64) -> Option<u64> {
         read_to = std.num.max(read_to, k)
     }
     if !is_arrow(code, k) || k + 2 >= code.toks.len() { return .None }
-    if is_mark(code, k + 2, '{') { .Some(k + 2) } else { .Some(statement_end(code, k + 2)) }
+    .Some((if is_mark(code, k + 2, '{') { k + 2 } else { statement_end(code, k + 2) }, k + 2))
 }
 
-/// The `{` of a body after the parameters, past a return type such as `: { a: string }`.
-priv fn js_body(code: Code, from: u64, mut read_to: u64) -> Option<u64> {
+/// The `{` of a body after the parameters, past a return type such as `: { a: string }`. The head ends there too, as `js_arrow` gives it.
+priv fn js_body(code: Code, from: u64, mut read_to: u64) -> Option<(u64, u64)> {
     let at = js_head_end(code, from, mut read_to)
-    if is_mark(code, at, '{') { .Some(at) } else { .None }
+    if is_mark(code, at, '{') { .Some((at, at)) } else { .None }
 }
 
 /// The `{` of the body, as `js_body` finds it, or the last token of a function that has none.
@@ -1573,7 +1621,7 @@ priv fn read_sql_create(mut c: Ctx, code: Code, i: u64) -> u64 {
     while end < code.toks.len() && !is_mark(code, end, ';') && !is_close(code, end) { end = over(code, end) }
     if end >= code.toks.len() || is_close(code, end) { end -= 1 }
     let full = chain_text(code, k, last)
-    add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, last)), full.clone(), kind, code.toks[i].line, line_at(code, end), signature(code, i, last + 1), true)
+    add_symbol(mut c, std.text.from_utf8_lossy(text_of(code, last)), full.clone(), kind, code.toks[i].line, line_at(code, end), whole_signature(spaced(code, i, last + 1, std.u64.MAX)), true)
     // Outside SQL files the caller is the function around the string.
     if c.lang == .Sql { open_scope(mut c, move full, false, k, end) }
     last + 1
@@ -1592,7 +1640,8 @@ priv fn read_shell(mut c: Ctx, code: Code) {
             let body = name + 1
             while body < code.toks.len() && !is_mark(code, body, '{') { body += 1 }
             let full = std.text.from_utf8_lossy(text_of(code, name))
-            add_symbol(mut c, full.clone(), full.clone(), .Fn, code.toks[i].line, line_at(code, code.toks[body].mate), signature(code, i, body), true)
+            let text = signature(mut c, code, i, body)
+            add_symbol(mut c, full.clone(), full.clone(), .Fn, code.toks[i].line, line_at(code, code.toks[body].mate), move text, true)
             open_scope(mut c, move full, false, body, code.toks[body].mate)
             continue
         }

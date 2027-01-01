@@ -574,10 +574,9 @@ priv fn contracts(symbols: [bsafe.index.SymbolEntry], changed: Set<str>) -> Vec<
 }
 
 /// Compares the public symbols of the changed files before and after. Several declarations of one name in a TypeScript file are
-/// compared as one, in their order: see `contracts`. Signatures show strings as `"…"` and end after 240 bytes,
-/// and a table has only its name, so a new default text or column is not seen. An exported TypeScript interface or type, a
-/// constant without a value, a class without code, several declarations of one name and a Go interface end with a hash of all of it when
-/// they are longer, so there a change far behind is seen too. Fails `StaleOverlay` when the overlay was made for another commit.
+/// compared as one, in their order: see `contracts`. Signatures show strings as `"…"`, and a table has only its name, so a new
+/// default text or column is not seen. A signature of more than 240 bytes ends with a hash of all of it, so a change far behind is
+/// seen too. Fails `StaleOverlay` when the overlay was made for another commit.
 pub fn contract_diff(base: bsafe.index.CodeSnapshot, overlay: bsafe.index.WorktreeOverlay) -> ContractDiff fails { bsafe.index.IndexErr } {
     if base.commit_sha != overlay.base_commit_sha { fail .StaleOverlay }
     let changed: Set<str> = Set.new()

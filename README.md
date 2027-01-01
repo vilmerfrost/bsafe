@@ -594,6 +594,9 @@ pub fn ContractDiff.broken_names(d: ContractDiff) -> Vec<str>
 - **Several declarations of one name** in a TypeScript or JavaScript file, such as the overloads of an exported function or the parts
   of a merged interface, are one item. Its signature has all of theirs in the order of the file, one on a line. So another order, one
   more or one less is `Changed`. The same holds for two Python functions with one name in one module.
+- **Export lists:** the signature of a declaration names all that the file exports it as, and says `type` for each name on its own.
+  So `export { T, T as Wire }` and `export { T, type T as Wire }` differ for a class, an enum, a function or a constant. For an
+  interface or a type they are the same.
 - **Declarations without code:** the signature of `export declare const a: T` holds its type, and that of an exported `declare class`,
   or of any exported class in a `.d.ts` file, holds its members, as for an interface.
 - **`is_breaking`** is true when something is gone, moved or different, and for an added item with `is_required`: a method of a Go
@@ -612,11 +615,10 @@ to 2 ms.
 - Calls are matched by name and not resolved. `by_name_only` marks a result for which only the last name fits, so it may be wrong.
 - A test that uses a fixture by its parameter, or that starts a program, is not found. Run all tests before a release.
 - A route whose path is put together from parts in other places is not matched.
-- Signatures hide the text of strings and end after 240 bytes, and a table has only its name. So a new default text, a change far
-  behind in a long signature, or a new column is no change of contract. Nor is a new type that only the value of a Go variable
-  tells, as in `var Limit = 10`. A longer exported TypeScript interface or type, constant without a value or class without
-  code, several declarations of one name, or a Go interface ends with a hash of all of it, its head too, so there a change far
-  behind is seen. A string in it is still hidden: `'a'` may become `'b'` unseen.
+- Signatures hide the text of strings, and a table has only its name. So a new default text or a new column is no change of
+  contract: `'a'` may become `'b'` unseen. Nor is a new type that only the value of a Go variable tells, as in `var Limit = 10`.
+- A signature has at most 240 bytes. A longer one, in any language, ends with a hash of all of it, so a change far behind is seen.
+  Only in broken code, where thousands of heads stand in each other, may one end without a hash.
 - Numbers as names of TypeScript members are compared as they are written. `0x10` and `16`, `1.0` and `1`, or `1_0` and `10` are one
   property for the compiler and two here, so another order of overloads that are spelled in both ways is not seen. Escapes in quoted
   names are read, apart from surrogate pairs such as `'\uD83D\uDE00'`.

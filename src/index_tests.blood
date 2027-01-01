@@ -356,6 +356,22 @@ test "extract: long runs of words before a declaration take time in proportion t
     }
 }
 
+test "extract: heads that stand in each other take time in proportion to the length" {
+    for (path, open, close) in [
+        ("a.ts", "function f(a = ", ""), ("a.ts", "function f(a = ", ")"), ("a.ts", "function f(a = {}, b = ", ") {}"), ("a.ts", "export function f(a: A,\n", ""), ("a.ts", "(function f(a = ", ") {})"), ("a.ts", "export default (a = {\n", "}) => 1"),
+        ("a.ts", "const a = (b = {\n", "}) => 1\n"), ("a.ts", "class A { a = (b = ", ") => 1 }"), ("a.blood", "fn f(", ""), ("a.blood", "fn f(\n", ") {}\n"), ("a.blood", "const A = (\n", ")\n"), ("a.py", "def f(a, b):\n", ""), ("a.py", "A = [\n", "]\n"),
+        ("a.go", "func f(", ")"), ("a.go", "type A interface { B(", ") }"), ("a.go", "var a, b A;", ""), ("a.rs", "fn f(", ") {}"), ("a.rs", "pub trait A { fn b(", "); }"), ("a.c", "int f(", ") {}"), ("a.c", "#define A(", ")\n"), ("a.sh", "function a {\n", "}\n"),
+    ] {
+        let count = 200_000 / (open.len() + close.len())
+        let text = "${std.text.repeat(open, count)}${std.text.repeat(close, count)}"
+        let from = std.perf.now_ns()
+        let f = facts(path, text)?
+        let ms = (std.perf.now_ns() - from) / 1_000_000
+        for s in f.symbols { assert s.signature.len() <= MAX_SIGNATURE }
+        if ms > 2000 { std.test.assert_eq("$path: $open", "$ms ms", "less") }
+    }
+}
+
 /// Each of these once went back to the open bracket for ever.
 test "extract: a scan that begins inside a bracket ends with it" {
     expect("a.ts", "declare namespace N {\n  export { B as default }\n}\nf()\n", ["Direct - > f 4"])

@@ -161,11 +161,11 @@ priv fn read_go_item(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
 
 /// The type behind the last name `i` of a `var` or `const`, with a space before it: ` int` in `var Limit int = 3`. Empty when
 /// the value alone tells the type. The value is not shown.
-priv fn go_type(code: Code, i: u64) -> str {
+priv fn go_type(mut c: Ctx, code: Code, i: u64) -> str {
     let end = statement_end(code, i)
     let k = i + 1
     while k <= end && !is_mark(code, k, '=') && !is_mark(code, k, ';') { k = over(code, k) }
-    if k == i + 1 { "" } else { " ${signature(code, i + 1, k)}" }
+    if k == i + 1 { "" } else { " ${signature(mut c, code, i + 1, k)}" }
 }
 
 /// The methods in the body `b` of an interface, each on a line of its own or behind `;`.
@@ -176,7 +176,8 @@ priv fn read_go_methods(mut c: Ctx, code: Code, holder: str, b: u64, end: u64) {
         if begins && is_kind(code, m, .Word) && is_mark(code, m + 1, '(') {
             let last = statement_end(code, m)
             let past = if is_mark(code, last, ';') { last } else { last + 1 }
-            add_symbol(mut c, word_text(code, m), "$holder.${word_text(code, m)}", .Method, code.toks[m].line, line_at(code, last), signature(code, m, past), starts_upper(code, m))
+            let text = signature(mut c, code, m, past)
+            add_symbol(mut c, word_text(code, m), "$holder.${word_text(code, m)}", .Method, code.toks[m].line, line_at(code, last), move text, starts_upper(code, m))
         }
         m = over(code, m)
     }
@@ -203,11 +204,11 @@ priv fn read_go_spec(mut c: Ctx, code: Code, at: u64, i: u64) -> u64 {
         while is_mark(code, last + 1, ',') && is_kind(code, last + 2, .Word) { last += 2 }
         // Each name is shown alone, so that a new name beside it or a list around it is no change of this one.
         let kind = word_text(code, at)
-        let type_text = go_type(code, last)
+        let type_text = go_type(mut c, code, last)
         let k = i
         while k <= last {
             let name = word_text(code, k)
-            if name != "_" { add_symbol(mut c, name.clone(), qualified(c, name), .Const, line, end, cut_text("$kind $name$type_text", MAX_SIGNATURE), starts_upper(code, k)) }
+            if name != "_" { add_symbol(mut c, name.clone(), qualified(c, name), .Const, line, end, whole_signature("$kind $name$type_text"), starts_upper(code, k)) }
             k += 2
         }
         return last + 1
@@ -218,8 +219,8 @@ priv fn read_go_spec(mut c: Ctx, code: Code, at: u64, i: u64) -> u64 {
     let kind: SymbolKind = if body.is_none() { .Other } else if is_word(code, k, "struct") { .Struct } else { .Trait }
     let end = match body { .Some(b) => std.num.min(code.toks[b].mate, code.toks.len() - 1), .None => statement_end(code, i) }
     let full = qualified(c, word_text(code, i))
-    // The head of an interface is whole, for the hash in `whole_signature`.
-    let head = spaced(code, from, body ?? end + 1, if kind == .Trait { std.u64.MAX } else { MAX_SIGNATURE })
+    // The head is whole, for the hash in `whole_signature`.
+    let head = head_text(mut c, code, from, body ?? end + 1)
     // The methods are symbols of their own. `io.Reader` and `~int | ~string` are not, so they stand here.
     let parts: Vec<(str, u64)> = if kind == .Trait { type_parts(code, k + 2, end, k + 1, .Go) } else { [] }
     parts.retain { p => !(is_kind(code, p.1, .Word) && is_mark(code, p.1 + 1, '(')) }
@@ -259,7 +260,8 @@ priv fn read_go_func(mut c: Ctx, code: Code, i: u64) -> Option<u64> {
     let kind: SymbolKind = if proves { .Test } else if holder.is_empty() { .Fn } else { .Method }
     let full = qualified(c, if holder.is_empty() { word_text(code, name) } else { "$holder.${word_text(code, name)}" })
     let end = match body { .Some(b) => code.toks[b].mate, .None => k - 1 }
-    add_symbol(mut c, word_text(code, name), full.clone(), kind, code.toks[i].line, line_at(code, end), signature(code, i, body ?? k), starts_upper(code, name) && !proves)
+    let text = signature(mut c, code, i, body ?? k)
+    add_symbol(mut c, word_text(code, name), full.clone(), kind, code.toks[i].line, line_at(code, end), move text, starts_upper(code, name) && !proves)
     if body is .Some(b) { open_body(mut c, code, move full, false, b) }
     .Some(body ?? k)
 }
@@ -392,12 +394,13 @@ priv fn read_rust_item(mut c: Ctx, code: Code, i: u64, proves: bool) -> Option<u
     // `pub(crate)` stays inside the crate. What a trait declares has no `pub` of its own and is as public as the trait.
     let shared = !c.scopes.is_empty() && c.scopes[c.scopes.len() - 1].shared
     let is_pub = shared || (is_word(code, from, "pub") && !is_mark(code, from + 1, '('))
-    let text = signature(code, from, body ?? end)
-    // In a `pub trait`, a `;` at the end says that each `impl` has to bring this item. One with a body or a value has none.
+    let text = head_text(mut c, code, from, body ?? end)
+    // In a `pub trait`, a `;` at the end says that each `impl` has to bring this item. One with a body or a value has none. It stands
+    // behind the hash, which is the same with and without it: see `is_same` in `src/impact.blood`.
     if shared {
         let required = body.is_none() && is_mark(code, end, ';') && (is_word(code, i, "fn") || !has_value(code, name + 1, end))
-        text = "${cut_text(text, MAX_SIGNATURE - 1)}${if required { ";" } else { "" }}"
-    }
+        text = "${short_text(text, MAX_SIGNATURE - 1)}${if required { ";" } else { "" }}"
+    } else { text = whole_signature(text) }
     if !is_word(code, name, "_") { add_symbol(mut c, word_text(code, name), full.clone(), kind, code.toks[from].line, line_at(code, end), move text, is_pub) }
     // The fields of a type are written like calls: `Line(Point)`.
     if kind == .Struct || kind == .Enum || alias { return .Some(std.num.min(end, code.toks.len() - 1) + 1) }
@@ -603,7 +606,8 @@ priv fn read_c_directive(mut c: Ctx, code: Code, i: u64, end: u64) -> u64 {
     // A name without a value only guards the file or turns something on.
     if past > end { return end + 1 }
     let full = word_text(code, name)
-    add_symbol(mut c, full.clone(), full.clone(), if takes { .Fn } else { .Const }, line, line_at(code, end), signature(code, i, past), true)
+    let text = signature(mut c, code, i, past)
+    add_symbol(mut c, full.clone(), full.clone(), if takes { .Fn } else { .Const }, line, line_at(code, end), move text, true)
     open_scope(mut c, move full, false, name, end)
     past
 }
@@ -635,7 +639,8 @@ priv fn read_c_const(mut c: Ctx, code: Code, begin: u64, at: u64) {
     while k > begin && is_mark(code, k, ']') && code.toks[k].mate > begin && code.toks[k].mate < k { k = code.toks[k].mate - 1 }
     if !is_kind(code, k, .Word) { return }
     let name = word_text(code, k)
-    add_symbol(mut c, name.clone(), move name, .Const, code.toks[begin].line, line_at(code, native_end(code, at)), signature(code, begin, at), !has_word(code, begin, at, "static"))
+    let text = signature(mut c, code, begin, at)
+    add_symbol(mut c, name.clone(), move name, .Const, code.toks[begin].line, line_at(code, native_end(code, at)), move text, !has_word(code, begin, at, "static"))
 }
 
 /// Past `__attribute__((packed))` and `alignas(8)`.
@@ -657,7 +662,10 @@ priv fn read_c_type(mut c: Ctx, code: Code, map: CMap, begin: u64, i: u64) -> Op
         if is_any(code, k, ["struct", "union", "enum"]) && c_type_body(code, k).is_some() { return .None }
         let end = native_end(code, i)
         let name = c_typedef_name(code, i + 1, end)
-        if name is .Some(at) { add_symbol(mut c, word_text(code, at), word_text(code, at), .Other, line, line_at(code, end), signature(code, i, end), true) }
+        if name is .Some(at) {
+            let text = signature(mut c, code, i, end)
+            add_symbol(mut c, word_text(code, at), word_text(code, at), .Other, line, line_at(code, end), move text, true)
+        }
         return .Some(end + 1)
     }
     let .Some(body) = c_type_body(code, i) else { return .None }
@@ -666,10 +674,11 @@ priv fn read_c_type(mut c: Ctx, code: Code, map: CMap, begin: u64, i: u64) -> Op
     let tag = over_attributes(code, if is_any(code, i + 1, ["class", "struct"]) { i + 2 } else { i + 1 })
     let end = if named { native_end(code, close + 1) } else { close }
     let tagged = is_kind(code, tag, .Word) && tag < body
-    if tagged { add_symbol(mut c, word_text(code, tag), word_text(code, tag), kind, line, line_at(code, close), signature(code, begin, body), true) }
+    let text = signature(mut c, code, begin, body)
+    if tagged { add_symbol(mut c, word_text(code, tag), word_text(code, tag), kind, line, line_at(code, close), text.clone(), true) }
     if named && c_typedef_name(code, close + 1, end) is .Some(at) {
         if !tagged || word_text(code, at) != word_text(code, tag) {
-            add_symbol(mut c, word_text(code, at), word_text(code, at), if tagged { .Other } else { kind }, line, line_at(code, end), signature(code, begin, body), true)
+            add_symbol(mut c, word_text(code, at), word_text(code, at), if tagged { .Other } else { kind }, line, line_at(code, end), move text, true)
         }
     }
     .Some(std.num.min(end, n - 1) + 1)
@@ -733,7 +742,8 @@ priv fn read_c_function(mut c: Ctx, code: Code, map: CMap, begin: u64, i: u64, h
     let full = dotted_words(code, start, i)
     let is_pub = !has_word(code, begin, i, "static")
     if has_body || header {
-        add_symbol(mut c, word_text(code, i), full.clone(), if start < i { .Method } else { .Fn }, code.toks[begin].line, line_at(code, end), signature(code, begin, past), is_pub)
+        let text = signature(mut c, code, begin, past)
+        add_symbol(mut c, word_text(code, i), full.clone(), if start < i { .Method } else { .Fn }, code.toks[begin].line, line_at(code, end), move text, is_pub)
     }
     if !has_body { return .Some(after) }
     open_scope(mut c, move full, false, after, end)
