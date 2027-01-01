@@ -381,12 +381,24 @@ pub fn extract_file_facts(rel_path: str, content: [u8], size_bytes: u64, mtime_n
 pub fn is_indexable(rel_path: str) -> bool
 pub fn language_of(rel_path: str) -> IndexLang
 pub fn is_test_path(rel_path: str) -> bool
+pub fn lex_tokens(src: [u8], lang: LexLang) -> Vec<LexToken>
+pub enum LexLang { Python, JsTs, Blood, Go, Rust, Shell }
+pub enum TokKind { Word, Number, Text, Mark }
+pub struct LexToken { kind, ch, first, start, end, inner_start, inner_end, line, last_line, col, mate, up }
 pub struct FileFacts { file: FileEntry, symbols: Vec<SymbolEntry>, imports: Vec<ImportEdge>, calls: Vec<CallEdge> }
 pub struct FileEntry { rel_path, size_bytes, mtime_ns, content_hash, lang, is_test, line_count }
 pub struct SymbolEntry { name, qualified_name, kind, file_path, start_line, end_line, signature, is_pub, is_test }
 pub struct ImportEdge { file_path, target, alias, line, is_relative }
 pub struct CallEdge { file_path, caller_sym, callee_name, line, edge_kind }
 ```
+
+`lex_tokens` cuts source bytes into words, numbers, strings and punctuation marks in one linear `O(N)` pass without
+comments, and never fails or panics on arbitrary bytes or broken syntax. It covers Python (including `#` comments
+anywhere, triple-quoted strings, raw strings and Python 3.12 PEP 701 f-strings), JavaScript/TypeScript/JSX/TSX/Vue
+scripts (regex literals vs division and template literals), Blood (raw strings and nested block comments), Go (backtick
+raw strings, runes and `//`/`/* */` comments), Rust (raw/byte/C strings, nested block comments and char literals vs
+lifetimes) and Shell (quotes, `#` comments and heredocs). Each token carries precomputed `mate` (matching bracket index)
+and `up` (enclosing open-bracket index) links for `O(1)` bracket matching and scope popping.
 
 `extract_file_facts` gives `.None` for a path that the default `bsafe.fence` refuses, and for one that is absolute or holds `..`,
 an empty segment, `\` or a control character. A binary file, a file over 4 MiB and an unknown language give an entry without
@@ -407,8 +419,8 @@ Calls have a kind. `Direct` and `Method` are `f()` and `a.f()`. `Route` goes fro
 function that answers. `Sql` goes to a table, also from SQL in a string. `Queue` covers names such as `enqueue`, `publish` and
 `.delay()`. `StringDispatch` covers `getattr`, `patch`, `import_module` and `emit`.
 
-It matches shapes and does not resolve names or types, so treat the result as a map and not as proof. It does not see calls inside
-Python f-strings, routes that are put together at run time, or component use in templates, and it may take text in JSX for a call.
+It matches shapes and does not resolve names or types, so treat the result as a map and not as proof. It does not see
+routes that are put together at run time, or component use in templates, and it may take text in JSX for a call.
 Two other parsers served as a check. Name and line range agree with Python's `ast` for all 64,392 functions and classes of one
 code base, and with the TypeScript compiler for 4,695 of 4,696 declarations in two others.
 

@@ -290,7 +290,8 @@ test "extract: broken and hostile text ends, in time" {
     let pieces = ["(", ")", "{", "}", "((((}", "\"", "'", "`", "`$${", "/", "/[", "<<A\n", "$$a$$", "$$a$$ (", "r#", "r#\"", "a<", "a.b", "a.", "@", "class A{", "def f(\n", "fn f", "fn f(", "impl a ", "const a = (", "const a = b => ",
         "function f(", "import a from ", "from a import (", "\\", "\u{E5}", "# ", "/*", "'''", "with a as (", "from a, ", "create table a ", "<script>", "a:", "test \"", " \n", "=>", "a => ", "it(\"a\", ", "-", "$$", "a?.", "xoxb-", "&&",
         "{\nexport { a as b } }", "{ let a: b }", "{ class A }", "class A { f<T }", "{ const a = (b): c }", "(create table a)",
-        "(\nimport.meta.env.DEV\n)", "/\"/", "/\\//", "/[\"\']/", "{} /\"/; f()", "const x = +{}\n/ foo() / 2", "if (true) /\"/", "a++ / b / 2", "++ /\"/"]
+        "(\nimport.meta.env.DEV\n)", "/\"/", "/\\//", "/[\"\']/", "{} /\"/; f()", "const x = +{}\n/ foo() / 2", "if (true) /\"/", "a++ / b / 2", "++ /\"/",
+        "f\"{", "f\"{x:", "f\"\"\"{", "r#\"", "/* /*", "'a, 'b", "`a\"b`"]
     for piece in pieces {
         let text = std.text.repeat(piece, 24_000 / piece.len())
         for path in ["a.blood", "a.py", "a.ts", "a.vue", "a.sql", "a.sh", "a.md"] {
@@ -299,6 +300,12 @@ test "extract: broken and hostile text ends, in time" {
             for s in f.symbols { assert s.start_line >= 1 && s.end_line >= s.start_line && s.end_line <= f.file.line_count + 1 }
             let ms = (std.perf.now_ns() - from) / 1_000_000
             if ms > 3000 { std.test.assert_eq("$path: $piece", "$ms ms", "less") }
+        }
+        for lang in [LexLang.Go, .Rust] {
+            let from = std.perf.now_ns()
+            let _ = lex_tokens(text, lang)
+            let ms = (std.perf.now_ns() - from) / 1_000_000
+            if ms > 3000 { std.test.assert_eq("$lang: $piece", "$ms ms", "less") }
         }
     }
     assert std.perf.now_ns() - start < 60_000_000_000
@@ -739,11 +746,11 @@ test "extract: 5000 malformed JS/TS template-delimiter fuzz inputs never panic o
 test "extract: any order of pieces ends, and every step goes forward" (seed: u64, mut t: std.Tape) {
     let pieces = ["(", ")", "[", "]", "{", "}", "<", ">", "=>", "=", ":", ";", ",", ".", "\n", "\n", "$$$$", "$$b$$", "`", "$${", "\"", "'", "\\", "/", "#", "*", "@", "a", "b", "1",
         "import", "export", "default", "from", "as", "type", "class", "interface", "enum", "namespace", "function", "const", "let", "async", "static", "def", "fn", "pub", "impl", "for", "needs", "test", "struct",
-        "create", "table", "select", "join", "with", "r#", "r\"", "'''", "/*", "*/", "<<A", "<script>", "</script>", "```", "##"]
+        "create", "table", "select", "join", "with", "r#", "r\"", "r#\"", "br#\"", "f\"", "f\"{", "f'''", "'a", "'a'", "'''", "/*", "*/", "<<A", "<script>", "</script>", "```", "##"]
     let text = ""
     for _ in 0..t.pick(40) { text.push(pieces[t.pick(pieces.len())]); if t.pick(3) > 0 { text.push(" ") } }
     for path in ["a.blood", "a.py", "a.ts", "a.test.ts", "a.vue", "a.sql", "a.sh", "a.md"] { facts(path, text)? }
-    for d in [Dialect.Blood, .Js, .Jsx, .Python, .Sql, .Shell] {
+    for d in [Dialect.Blood, .Js, .Jsx, .Python, .Go, .Rust, .Sql, .Shell] {
         let code = lex(text, d, 1)
         let past: u64 = 0
         for i in 0..code.toks.len() {
@@ -1102,4 +1109,284 @@ test "time: 200 files in five languages" {
         assert cold - start < 500_000_000
         assert warm - warm_start < 100_000_000
     }
+}
+
+// ---- Public lex_tokens API
+
+fn lex_words(src: str, toks: [LexToken]) -> Vec<str> {
+    let bytes: [u8] = src
+    let out: Vec<str> = []
+    for t in toks {
+        if t.kind == .Word { out.push(std.text.from_utf8_lossy(bytes[t.inner_start..t.inner_end])) }
+    }
+    out
+}
+
+fn lex_texts(src: str, toks: [LexToken]) -> Vec<str> {
+    let bytes: [u8] = src
+    let out: Vec<str> = []
+    for t in toks {
+        if t.kind == .Text { out.push(std.text.from_utf8_lossy(bytes[t.inner_start..t.inner_end])) }
+    }
+    out
+}
+
+fn check_lex_invariants(src: [u8], lang: LexLang) -> bsafe.prop.PropOutcome {
+    let toks = lex_tokens(src, lang)
+    let n = toks.len()
+    let prev_end: u64 = 0
+    let prev_line: u64 = 1
+    for i in 0..n {
+        let t = toks[i]
+        if t.start < prev_end { return .Fail { reason: "$lang tok $i start ${t.start} < prev_end $prev_end" } }
+        if t.end <= t.start || t.end > src.len() { return .Fail { reason: "$lang tok $i bad span ${t.start}..${t.end} (len=${src.len()})" } }
+        if t.inner_start < t.start || t.inner_end < t.inner_start || t.inner_end > t.end {
+            return .Fail { reason: "$lang tok $i bad inner ${t.inner_start}..${t.inner_end} in ${t.start}..${t.end}" }
+        }
+        if t.line < prev_line || t.last_line < t.line {
+            return .Fail { reason: "$lang tok $i bad lines ${t.line}..${t.last_line} (prev=$prev_line)" }
+        }
+        if t.mate > n { return .Fail { reason: "$lang tok $i mate ${t.mate} > n $n" } }
+        if t.mate < n && t.mate != i {
+            let m = toks[t.mate]
+            if m.mate != i { return .Fail { reason: "$lang tok $i mate ${t.mate} not symmetric (back=${m.mate})" } }
+            if t.kind != .Mark || m.kind != .Mark { return .Fail { reason: "$lang tok $i non-mark mate" } }
+            if t.up != m.up { return .Fail { reason: "$lang tok $i and mate ${t.mate} disagree on up" } }
+            if i < t.mate {
+                let ok_pair = (t.ch == '(' && m.ch == ')') || (t.ch == '[' && m.ch == ']') || (t.ch == '{' && m.ch == '}')
+                if !ok_pair { return .Fail { reason: "$lang tok $i bad bracket pair" } }
+            }
+        }
+        if t.up != n {
+            if t.up >= i { return .Fail { reason: "$lang tok $i up ${t.up} >= i" } }
+            let u = toks[t.up]
+            if u.kind != .Mark || !(u.ch == '(' || u.ch == '[' || u.ch == '{') {
+                return .Fail { reason: "$lang tok $i up ${t.up} is not an open bracket" }
+            }
+            if u.mate < n && i >= u.mate {
+                return .Fail { reason: "$lang tok $i outside enclosing bracket ${t.up}..${u.mate}" }
+            }
+        }
+        prev_end = t.end
+        prev_line = t.line
+    }
+    .Pass
+}
+
+test "lex_tokens: Python comments, strings, raw strings, and PEP 701 f-strings" {
+    // No-space comment: `#target()` is stripped completely.
+    let s1 = "pass#target()\n"
+    let t1 = lex_tokens(s1, .Python)
+    assert t1.len() == 1 && lex_words(s1, t1) == ["pass"] && t1[0].line == 1
+
+    let s2 = "x=1#target()\n"
+    let t2 = lex_tokens(s2, .Python)
+    assert lex_words(s2, t2) == ["x"] && t2.len() == 3
+
+    // f-string interpolation keeps code as Word and string literal inside `{...}` as Text.
+    let s3 = "f\"{target()}\""
+    let t3 = lex_tokens(s3, .Python)
+    assert lex_words(s3, t3) == ["target"]
+    assert t3.len() == 5 && t3[2].kind == .Mark && t3[2].ch == '(' && t3[2].mate == 3 && t3[3].mate == 2 && t3[2].up == 5
+
+    let s4 = "f\"{'target()'}\""
+    let t4 = lex_tokens(s4, .Python)
+    assert lex_words(s4, t4).is_empty()
+    assert lex_texts(s4, t4) == ["", "target()", ""]
+
+    // Python 3.12 PEP 701 nested same-quote strings and nested f-strings stay balanced.
+    let s5 = "f\"{\"target()\"}\""
+    let t5 = lex_tokens(s5, .Python)
+    assert lex_words(s5, t5).is_empty()
+    assert lex_texts(s5, t5) == ["", "target()", ""]
+
+    let s6 = "f\"{f\"{target()}\"}\""
+    let t6 = lex_tokens(s6, .Python)
+    assert lex_words(s6, t6) == ["target"]
+    assert check_lex_invariants(s6, .Python) == .Pass
+
+    let s7 = "f\"{d[\"key\"] + target()}\""
+    let t7 = lex_tokens(s7, .Python)
+    assert lex_words(s7, t7) == ["d", "target"]
+    assert lex_texts(s7, t7) == ["", "key", ""]
+    assert t7[2].ch == '[' && t7[2].mate == 4 && t7[3].up == 2 && t7[4].mate == 2
+
+    // Escaped braces `{{...}}` do not interpolate.
+    let s8 = "f\"{{target()}}\""
+    assert lex_words(s8, lex_tokens(s8, .Python)).is_empty()
+
+    // Format specifiers (including `#`, `'`, nested `{width()}`, slices, and walrus).
+    let s9 = "f\"{target():#x}\" + f\"{ok():'>10}\" + f\"{x:{width()}}\" + f\"{a[1:2]}\" + f\"{(y := call())}\""
+    let t9 = lex_tokens(s9, .Python)
+    assert lex_words(s9, t9) == ["target", "ok", "x", "width", "a", "y", "call"]
+    assert check_lex_invariants(s9, .Python) == .Pass
+
+    // PEP 701 multiline expression + `#` comment containing `}` inside single-quoted f-string.
+    let s10 = "f\"{\n  target() # }\n}\" + after()"
+    let t10 = lex_tokens(s10, .Python)
+    assert lex_words(s10, t10) == ["target", "after"]
+    assert t10[1].line == 2
+
+    // Triple-quoted strings, raw strings, and raw f-strings.
+    let s11 = "\"\"\"def fake(): pass\"\"\"\nr\"a\\\"b\" + rf\"\\{real()}\" + fr\"\"\"x\n{also()}\ny\"\"\""
+    let t11 = lex_tokens(s11, .Python)
+    assert lex_words(s11, t11) == ["real", "also"]
+    assert check_lex_invariants(s11, .Python) == .Pass
+}
+
+test "lex_tokens: JS/TS regex literals, division, templates, and JSX" {
+    let s1 = "/foo'bar/; realFn()"
+    let t1 = lex_tokens(s1, .JsTs)
+    assert t1.len() == 5
+    assert t1[0].kind == .Number && t1[0].start == 0 && t1[0].end == 9
+    assert t1[1].kind == .Mark && t1[1].ch == ';'
+    assert t1[2].kind == .Word && lex_words(s1, t1) == ["realFn"]
+    assert t1[3].ch == '(' && t1[3].mate == 4 && t1[4].ch == ')' && t1[4].mate == 3
+
+    // Division vs regex and template literal interpolation.
+    let s2 = "const q = a / b / realFn();\nconst msg = `hi $${tplFn(\"ok\")}!`;\n"
+    let t2 = lex_tokens(s2, .JsTs)
+    assert lex_words(s2, t2) == ["const", "q", "a", "b", "realFn", "const", "msg", "tplFn"]
+    assert lex_texts(s2, t2) == ["hi ", "ok", "!"]
+
+    // JSX text apostrophe does not open a string.
+    let s3 = "const el = <Card title=\"x\">don't {realFn()}</Card>;\n"
+    let t3 = lex_tokens(s3, .JsTs)
+    assert lex_words(s3, t3) == ["const", "el", "realFn"]
+    assert check_lex_invariants(s3, .JsTs) == .Pass
+}
+
+test "lex_tokens: Blood raw strings, nested comments, and interpolation" {
+    let s = "/* outer /* inner */ still comment */\npub fn demo() { let a = r#\"a\"b\"#; let r#type = \"x $${real_fn()}\"; }\n"
+    let t = lex_tokens(s, .Blood)
+    assert lex_words(s, t) == ["pub", "fn", "demo", "let", "a", "let", "type", "real_fn"]
+    assert lex_texts(s, t) == ["a\"b", "x ", ""]
+    assert t[0].line == 2
+    assert check_lex_invariants(s, .Blood) == .Pass
+}
+
+test "lex_tokens: Go raw strings, comments, runes, and bracket links" {
+    let s = "s := `a\"b` // hidden()\n/* multi\nline */ func TestX(t *testing.T) { r := `x\\`; ch := '\\n'; realFn(s, r, ch) }\n"
+    let t = lex_tokens(s, .Go)
+    assert lex_words(s, t) == ["s", "func", "TestX", "t", "testing", "T", "r", "ch", "realFn", "s", "r", "ch"]
+    assert lex_texts(s, t) == ["a\"b", "x\\"]
+    assert check_lex_invariants(s, .Go) == .Pass
+
+    // Exact `mate`/`up` on `(t *testing.T)` and `{ ... }`.
+    let open_p: u64 = 0
+    let open_b: u64 = 0
+    for i in 0..t.len() {
+        if t[i].kind == .Mark && t[i].ch == '(' && open_p == 0 { open_p = i }
+        if t[i].kind == .Mark && t[i].ch == '{' && open_b == 0 { open_b = i }
+    }
+    assert open_p > 0 && t[open_p].mate < t.len() && t[t[open_p].mate].ch == ')'
+    assert t[open_p + 1].up == open_p
+    assert open_b > open_p && t[open_b].mate == t.len() - 1 && t[t.len() - 1].mate == open_b
+    assert t[open_b + 1].up == open_b
+
+    // Go rune literals (ASCII, UTF-8, octal, hex, unicode).
+    let runes = "a := 'x'; b := 'é'; c := '\\377'; d := '\\x41'; e := '\\u1234'; f := '\\U0001F600'"
+    let tr = lex_tokens(runes, .Go)
+    assert lex_words(runes, tr) == ["a", "b", "c", "d", "e", "f"]
+    assert lex_texts(runes, tr).is_empty()
+}
+
+test "lex_tokens: Rust lifetimes, char literals, raw strings, attributes, and nested comments" {
+    let s = "fn f<'a>(x: &'a str) -> &'a str {\n    let s = r#\"a\"b\"#;\n    s\n}\n#[ignore]\nfn t<'a, 'b: 'a>(x: &'a str, y: &'b str) {\n    /* outer /* inner */ still */\n    'outer: loop { break 'outer; }\n    real_fn('a', '\\'', '\\u{1F600}', b'x', b\"ab\", br#\"c\"d\"#);\n}\n"
+    let t = lex_tokens(s, .Rust)
+    assert check_lex_invariants(s, .Rust) == .Pass
+    assert lex_texts(s, t) == ["a\"b", "ab", "c\"d"]
+    assert lex_words(s, t) == [
+        "fn", "f", "a", "x", "a", "str", "a", "str", "let", "s", "s",
+        "ignore", "fn", "t", "a", "b", "a", "x", "a", "str", "y", "b", "str",
+        "outer", "loop", "break", "outer", "real_fn",
+    ]
+
+    // Verify `#[ignore]` bracket links (`[` mates `]` and `ignore.up == idx('[')`).
+    let ignore_idx: u64 = 0
+    for i in 0..t.len() {
+        if t[i].kind == .Word && std.bytes.eq(std.bytes.of_str(s)[t[i].inner_start..t[i].inner_end], "ignore") {
+            ignore_idx = i
+            break
+        }
+    }
+    assert ignore_idx > 1
+    let lb = t[ignore_idx].up
+    assert lb == ignore_idx - 1 && t[lb].ch == '[' && t[lb].mate == ignore_idx + 1
+    assert t[ignore_idx + 1].ch == ']' && t[ignore_idx + 1].mate == lb && t[lb].up == t.len()
+
+    // Verify `fn f<'a>(x: &'a str)` parens & body braces have exact `mate`/`up`.
+    let f_lp: u64 = 0
+    for i in 0..t.len() {
+        if t[i].kind == .Mark && t[i].ch == '(' { f_lp = i; break }
+    }
+    assert f_lp > 0 && t[f_lp].mate < t.len() && t[t[f_lp].mate].ch == ')'
+    assert t[f_lp + 1].up == f_lp
+
+    // Rust macro `$x` must never be paired as brackets.
+    let m = "macro_rules! m { ($$x:expr) => { $$x + $$y } }"
+    let tm = lex_tokens(m, .Rust)
+    assert check_lex_invariants(m, .Rust) == .Pass
+    for i in 0..tm.len() {
+        if tm[i].kind == .Mark && tm[i].ch == '$' { assert tm[i].mate == i }
+    }
+}
+
+test "lex_tokens: Shell comments, quotes, heredocs, and bracket links" {
+    let s = "foo() { echo \"a\" 'b' $$x $$y; } # hidden\ncat <<'EOF'\nfake()\nEOF\nreal\n"
+    let t = lex_tokens(s, .Shell)
+    assert check_lex_invariants(s, .Shell) == .Pass
+    assert lex_words(s, t) == ["foo", "echo", "x", "y", "cat", "real"]
+    assert lex_texts(s, t) == ["a", "b"]
+    for i in 0..t.len() {
+        if t[i].kind == .Mark && t[i].ch == '$' { assert t[i].mate == i }
+    }
+}
+
+test "lex_tokens: bsafe.prop crash-free, monotonic-offset, and bracket-symmetry fuzz across all 6 languages" {
+    let langs = [LexLang.Python, .JsTs, .Blood, .Go, .Rust, .Shell]
+    let pieces = [
+        "(", ")", "[", "]", "{", "}", "<", ">", "=>", "::", ":=", ":", ";", ",", ".", "\n",
+        "\"", "'", "`", "\"\"\"", "'''", "f\"", "f\"{", "f'''", "rf\"", "r#\"", "br#\"", "b'", "'a", "'a'", "'\\n'", "'\\u{1F}'",
+        "$${", "$$x", "//", "/*", "*/", "#", "\\", "/", "/a'b/", "pass#x", "fn", "def", "func", "target", "123", "<<EOF\n", "\nEOF\n",
+    ]
+    let saw_matched: u64 = 0
+    let saw_text: u64 = 0
+    let start = std.perf.now_ns()
+
+    // 1. Structured polyglot fuzz: 1,200 inputs (200 per language across all 6 languages).
+    for li in 0..langs.len() {
+        let lang = langs[li]
+        let r = bsafe.prop.prop_check("lex_tokens polyglot $lang", 41 + li, 200, { mut rng =>
+            let count = rng.range_u64(0, 28)
+            let buf = std.bytes.Bytes.with_capacity(160)
+            for _ in 0..count {
+                buf.push_str(pieces[rng.range_u64(0, pieces.len())])
+                if rng.range_u64(0, 3) == 0 { buf.push_byte(' ') }
+            }
+            buf.to_str() ?? ""
+        }, bsafe.prop.shrink_str, { s =>
+            let toks = lex_tokens(s, lang)
+            for i in 0..toks.len() {
+                if toks[i].mate < toks.len() && toks[i].mate != i { saw_matched += 1 }
+                if toks[i].kind == .Text { saw_text += 1 }
+            }
+            check_lex_invariants(s, lang)
+        })
+        bsafe.prop.assert_prop(r)
+    }
+
+    // 2. Arbitrary raw bytes (including NUL and invalid UTF-8): 600 inputs (100 per language).
+    for li in 0..langs.len() {
+        let lang = langs[li]
+        let r = bsafe.prop.prop_check_bytes("lex_tokens raw bytes $lang", 101 + li, 100, 96, { data =>
+            check_lex_invariants(data, lang)
+        })
+        bsafe.prop.assert_prop(r)
+    }
+
+    let elapsed_us = (std.perf.now_ns() - start) / 1000
+    provide { std.sys.Host } { std.sys.Stdio.eprintln("lex_tokens prop: 1800 inputs across 6 languages in $elapsed_us us") }
+    assert saw_matched > 100 && saw_text > 100
+    assert elapsed_us < 2_000_000
 }
